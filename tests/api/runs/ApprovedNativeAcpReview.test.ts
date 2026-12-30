@@ -1,7 +1,10 @@
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
-import { loadApprovedNativeAcpReview, loginApprovedNativeAcp, NATIVE_ACP_REVIEW_FILENAME } from '../../../src/api/runs/ApprovedNativeAcpReview';
+import {
+  loadApprovedNativeAcpReview, loginApprovedNativeAcp, NATIVE_ACP_REVIEW_FILENAME, readNativeAcpReviewDocument,
+  writeNativeAcpReviewDocument, type NativeAcpReviewDocument,
+} from '../../../src/api/runs/ApprovedNativeAcpReview';
 import { nativeAcpDeviceStorageRoot, nativeAcpScopeStorageDirectory } from '../../../src/api/runs/InstalledAcpDevices';
 import { LocalStorageLock } from '../../../src/api/runs/PiDurableStorageLock';
 import { createReviewedAcpInstallation } from '../../../src/api/runs/createReviewedAcpInstallation';
@@ -63,6 +66,63 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     await rm(f.filename);
     expect(await approved.authorizeTaskWorkspace?.(workspace)).toBe(false);
     expect(await approved.resolveContext(f.scope, signal)).toBeUndefined();
+  }));
+
+  it('hands the owner Pod grant source to the installation and never invents one', () => withReview(async f => {
+    await f.write();
+    expect(await f.load()).not.toHaveProperty('podGrants');
+    const podGrants = { listAutonomyGrants: vi.fn(async () => []) };
+    const approved = (await loadApprovedNativeAcpReview({
+      storageRoot: path.dirname(f.filename), deviceId: f.scope.deviceId, taskCredentials: { forRef: f.forRef }, resolvePod: f.resolvePod, podGrants,
+    }))!;
+    expect(approved.podGrants).toBe(podGrants);
+  }));
+
+  it('carries the owner routine scope of one workspace and refuses an unknown or widening declaration', () => withReview(async f => {
+    const routine = { workspaceWrite: true, readCommands: [ 'ls', 'git' ], testCommands: [ 'vitest run' ], superagentControl: true };
+    const withRoutine = (value: unknown) => ({
+      ...f.document, scopes: [{ ...f.document.scopes[0], workspaces: [{ ...f.document.scopes[0].workspaces[0], routine: value }] }],
+    });
+    const signal = new AbortController().signal;
+    const request = { scope: f.scope, workspace: f.workspace, executor: 'agy' as const, signal, runId: 'r', attemptId: 'a', threadId: 't' };
+    await f.write(withRoutine(routine));
+    const approved = (await f.load())!;
+    expect(await approved.resolveWorkspace(request)).toEqual({ workdir: f.directory, routine });
+    // A changed declaration is not picked up mid-run; until reloaded nothing is answered directly.
+    await f.write(withRoutine({ ...routine, workspaceRead: true }));
+    expect(await approved.resolveWorkspace(request)).toEqual({ workdir: f.directory });
+    for (const invalid of [ { network: true }, { readCommands: [ 'curl' ] }, { testCommands: [ 'bun install' ] }, { workspaceWrite: 1 } ]) {
+      await f.write(withRoutine(invalid));
+      await expect(f.load(), JSON.stringify(invalid)).rejects.toThrow(/routine workspace/u);
+    }
+  }));
+
+  it('names the account of one workspace and keeps a loaded review on the account it was loaded with', () => withReview(async f => {
+    const withAccount = (account: unknown) => ({
+      ...f.document, scopes: [{ ...f.document.scopes[0], workspaces: [{ ...f.document.scopes[0].workspaces[0], account }] }],
+    });
+    const signal = new AbortController().signal;
+    const request = { scope: f.scope, workspace: f.workspace, executor: 'agy' as const, signal, runId: 'r', attemptId: 'a', threadId: 't' };
+    await f.write(withAccount('公司 1'));
+    const approved = (await f.load())!;
+    expect(await approved.resolveWorkspace(request)).toEqual({ workdir: f.directory, account: '公司 1' });
+    await f.write(withAccount('personal'));
+    expect(await approved.resolveWorkspace(request)).toEqual({ workdir: f.directory, account: '公司 1' });
+    expect(await (await f.load())!.resolveWorkspace(request)).toEqual({ workdir: f.directory, account: 'personal' });
+    for (const invalid of [ '', ' work', '../work', 'a/b', 'a\nb', '“x”', 'x'.repeat(41), 1, null ]) {
+      await f.write(withAccount(invalid));
+      await expect(f.load(), JSON.stringify(invalid)).rejects.toThrow();
+    }
+  }));
+
+  it('starts AGY with the proxy of its review', () => withReview(async f => {
+    const load = async (proxy?: unknown) => {
+      await f.write({ ...f.document, executors: [{ ...f.document.executors[0], proxy }] });
+      return (await f.load())!.executors[0];
+    };
+    expect(await load()).toMatchObject({ id: 'agy', proxy: undefined });
+    expect(await load('http://127.0.0.1:7897')).toMatchObject({ id: 'agy', proxy: 'http://127.0.0.1:7897' });
+    await expect(load('http://user:secret@127.0.0.1:7897')).rejects.toThrow('without a user name, password');
   }));
 
   it('rejects a shared, symlinked or device-mismatched review', () => withReview(async f => {
@@ -176,11 +236,141 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     const canonicalCli = await realpath(cli);
     expect(descriptor.companions).toMatchObject([{ executable: canonicalCli }]);
     // The environment comes from the already bound descriptor, not a fresh read of the review.
-    expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor)).toEqual({
+    expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor, path.join(f.directory, 'login'))).toEqual({
       CLAUDE_CONFIG_DIR: path.join(f.directory, 'home', '.claude'),
+      CLAUDE_SECURESTORAGE_CONFIG_DIR: path.join(f.directory, 'login'),
+      CLAUDE_CODE_TMPDIR: path.join(f.directory, 'home', 'tmp'),
       CLAUDE_CODE_EXECUTABLE: canonicalCli,
     });
     expect(claude.rejectSessionMcp).toBe(true);
+  }));
+
+  it('writes a private review that reads back and starts Claude with its reviewed model', () => withReview(async f => {
+    const root = path.dirname(f.filename);
+    const adapter = path.join(path.dirname(f.directory), 'claude-agent-acp');
+    const cli = path.join(path.dirname(f.directory), 'claude');
+    for (const executable of [ adapter, cli ]) await writeFile(executable, '', { mode: 0o700 });
+    const document = { ...f.document, executors: [{
+      id: 'claude', version: '1.0.0', model: 'fixture-model', proxy: 'http://127.0.0.1:7897', startCheck: { executable: cli, sha256: 'd'.repeat(64) },
+      adapter: { executable: adapter, sha256: 'b'.repeat(64) }, cli: { executable: cli, sha256: 'c'.repeat(64) },
+    }], scopes: [{ ...f.document.scopes[0], workspaces: [{ ...f.document.scopes[0].workspaces[0], executor: 'claude' }] }],
+    } as NativeAcpReviewDocument;
+    expect(await readNativeAcpReviewDocument(root)).toBeUndefined();
+    await writeNativeAcpReviewDocument(root, document);
+    expect(await readNativeAcpReviewDocument(root)).toEqual(document);
+    const claude = (await f.load())!.executors[0];
+    if ('acquire' in claude) throw new Error('The local adapter review must keep its direct file binding');
+    expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), claude.resolveDescriptor(), path.join(f.directory, 'login')))
+      .toMatchObject({ ANTHROPIC_MODEL: 'fixture-model' });
+    expect(claude.resolveDescriptor().startCheck).toEqual({ executable: cli, sha256: 'd'.repeat(64) });
+    expect(claude.proxy).toBe('http://127.0.0.1:7897');
+    // A refused replacement leaves the current approval, and no partial file, in place.
+    await expect(writeNativeAcpReviewDocument(root, { ...document, deviceId: '' })).rejects.toThrow();
+    expect(await readNativeAcpReviewDocument(root)).toEqual(document);
+    expect(await readdir(root)).toEqual([ NATIVE_ACP_REVIEW_FILENAME ]);
+  }));
+
+  it('parses and binds a reviewed dsh executor with its dependency root', () => withReview(async f => {
+    const node = path.join(path.dirname(f.directory), 'node');
+    const entry = path.join(path.dirname(f.directory), 'app', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+    await writeFile(node, '', { mode: 0o700 });
+    await mkdir(path.dirname(entry), { recursive: true });
+    await writeFile(entry, '', { mode: 0o700 });
+    const dsh = {
+      id: 'dsh', version: '0.2.1-rc.2',
+      node: { executable: node, sha256: 'd'.repeat(64) },
+      entry: { executable: entry, sha256: 'e'.repeat(64) },
+    };
+    const document = {
+      ...f.document,
+      executors: [...f.document.executors, dsh],
+      scopes: [{ ...f.document.scopes[0], workspaces: [
+        ...f.document.scopes[0].workspaces, { ...f.document.scopes[0].workspaces[0], executor: 'dsh' },
+      ] }],
+    };
+    await f.write(document);
+    const approved = (await f.load())!;
+    const executor = approved.executors.find(item => item.id === 'dsh')!;
+    if ('acquire' in executor) throw new Error('The local dsh review must keep its direct file binding');
+    expect(executor.id).toBe('dsh');
+    const descriptor = executor.resolveDescriptor();
+    expect(descriptor).toMatchObject({
+      id: 'dsh-acp',
+      executable: await realpath(node),
+      args: [ await realpath(entry), '--profile', 'acp' ],
+      version: { args: [ await realpath(entry), '--version' ], expected: '0.2.1-rc.2' },
+      companions: [{ executable: await realpath(entry) }],
+    });
+    expect(executor.readOnlyPaths).toContain(path.join(path.dirname(f.directory), 'app', 'node_modules'));
+    expect(executor.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor, path.join(f.directory, 'login'))).toMatchObject({ DSH_HOME: path.join(f.directory, 'home', '.dsh') });
+    expect(executor.loginArgs).toBeUndefined();
+    expect(executor.rejectSessionMcp).toBe(true);
+    const signal = new AbortController().signal;
+    expect(await approved.authorizeTaskWorkspace?.({ scope: f.scope, workspace: f.workspace, executor: 'dsh', signal })).toBe(true);
+    // A directory that is not approved for this scope/executor stays rejected.
+    const other = path.join(path.dirname(f.directory), 'unapproved-directory');
+    await mkdir(other);
+    expect(await approved.authorizeTaskWorkspace?.({ scope: f.scope, workspace: f.workspace, executor: 'dsh', signal })).toBe(true);
+    expect(await approved.resolveWorkspace({
+      scope: f.scope, workspace: f.workspace, executor: 'dsh', threadId: 't', runId: 'r', attemptId: 'a', signal,
+    })).toEqual({ workdir: f.directory });
+    expect(await approved.resolveWorkspace({
+      scope: f.scope, workspace: f.scope.podIri + 'unapproved/', executor: 'dsh',
+      threadId: 't', runId: 'r', attemptId: 'a', signal,
+    })).toBeUndefined();
+  }));
+
+  it('rejects unknown fields, malformed paths or digests in a dsh review entry', () => withReview(async f => {
+    const node = path.join(path.dirname(f.directory), 'node');
+    const entry = path.join(path.dirname(f.directory), 'app', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+    const dsh = {
+      id: 'dsh', version: '0.2.1-rc.2',
+      node: { executable: node, sha256: 'd'.repeat(64) },
+      entry: { executable: entry, sha256: 'e'.repeat(64) },
+    };
+    for (const invalid of [
+      { ...dsh, extra: true },
+      { ...dsh, node: { ...dsh.node, executable: 'node' } },
+      { ...dsh, entry: { ...dsh.entry, executable: '../bin.js' } },
+    ]) {
+      await f.write({ ...f.document, executors: [...f.document.executors, invalid] });
+      await expect(f.load()).rejects.toThrow(/Invalid native ACP|Expected an absolute reviewed path/u);
+    }
+    for (const digest of ['bad', 'A'.repeat(64)]) {
+      await f.write({
+        ...f.document,
+        executors: [...f.document.executors, { ...dsh, entry: { ...dsh.entry, sha256: digest } }],
+      });
+      await expect(f.load()).rejects.toThrow('Invalid native ACP executable digest');
+    }
+  }));
+
+  it('loads a pinned Codex review and refuses anything it does not know', () => withReview(async f => {
+    const base = path.dirname(f.directory);
+    const files = {
+      node: path.join(base, 'node'), cli: path.join(base, 'codex'),
+      entry: path.join(base, 'app', 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js'),
+    };
+    await mkdir(path.dirname(files.entry), { recursive: true });
+    for (const file of Object.values(files)) await writeFile(file, '', { mode: 0o700 });
+    const pin = (executable: string) => ({ executable, sha256: 'd'.repeat(64) });
+    const codex = { id: 'codex', version: '1.0.0', node: pin(files.node), entry: pin(files.entry), cli: pin(files.cli), model: 'fixture-model' };
+    const load = async (executor: unknown) => {
+      await f.write({ ...f.document, executors: [ ...f.document.executors, executor ] });
+      return (await f.load())!;
+    };
+    const executor = (await load(codex)).executors.find(item => item.id === 'codex')!;
+    if ('acquire' in executor) throw new Error('The local Codex review must keep its direct file binding');
+    expect(executor.resolveDescriptor()).toMatchObject({ id: 'codex-acp', companions: [ pin(await realpath(files.entry)), pin(await realpath(files.cli)) ] });
+    expect(executor.proxy).toBeUndefined();
+    const proxied = (await load({ ...codex, proxy: 'http://127.0.0.1:7897/' })).executors.find(item => item.id === 'codex')!;
+    expect(proxied).toMatchObject({ proxy: 'http://127.0.0.1:7897' });
+    for (const proxy of [ '', 7897, '127.0.0.1:7897', 'socks5://127.0.0.1:7897', 'http://user:secret@127.0.0.1:7897', 'http://127.0.0.1:7897/path', 'http://127.0.0.1:7897?a=b' ]) {
+      await expect(load({ ...codex, proxy })).rejects.toThrow('A proxy is an http:// or https:// address without');
+    }
+    await expect(load({ ...codex, extra: true })).rejects.toThrow('unknown field');
+    await expect(load({ ...codex, cli: { ...codex.cli, extra: true } })).rejects.toThrow('unknown field');
+    await expect(load({ ...codex, cli: undefined })).rejects.toThrow('Invalid native ACP');
   }));
 
   it('revokes one executor without disabling the other or its Pod projection context', () => withReview(async f => {

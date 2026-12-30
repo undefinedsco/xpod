@@ -3,8 +3,17 @@ import { Bell, Inbox, RefreshCw, X } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import type { ShellAttentionItem } from '@undefineds.co/extension-sdk';
 import { InlineNotice, StatusDot } from '@undefineds.co/shared-ui';
+import { ApprovalDetail } from '../pages/tasks/ApprovalDetail';
+import { useXpodSolidRuntime } from '../solid/useXpodSolidRuntime';
 import { isDeviceApprovalAttention } from './shell-state';
 import { useShellState } from './useShellState';
+
+function DeviceApprovalDetail({ runId, approvalId }: { runId: string; approvalId: string }) {
+  const runtime = useXpodSolidRuntime();
+  const podIri = runtime.currentPod?.podUrl;
+  if (!runtime.webId || !podIri) return null;
+  return <ApprovalDetail runtime={runtime} webId={runtime.webId} podIri={podIri} runId={runId} approvalId={approvalId} />;
+}
 
 export function ApprovalCard({ item }: { item: ShellAttentionItem }) {
   const { decide } = useShellState();
@@ -22,6 +31,8 @@ export function ApprovalCard({ item }: { item: ShellAttentionItem }) {
   }
   return <div className="space-y-2 rounded-md border border-border p-3 text-sm leading-normal">
     <p className="font-medium">{item.title}</p>
+    {device && item.deviceApprovalId && item.deviceRunId &&
+      <DeviceApprovalDetail runId={item.deviceRunId} approvalId={item.deviceApprovalId} />}
     <p className="text-xs leading-normal text-muted-foreground">风险：{({ low: '低', medium: '中', high: '高' } as Record<string, string>)[item.risk || ''] || item.risk || '未说明'}{item.expiresAt ? ` · 有效至 ${new Date(item.expiresAt).toLocaleString('zh-CN')}` : ''}</p>
     <div className="flex flex-wrap gap-2">
       <button disabled={busy} onClick={() => void resolve('approved')} className="rounded bg-primary px-2 py-1 text-primary-foreground">只这一次</button>

@@ -422,6 +422,42 @@ async function consentScenario(
   }
 }
 
+it('records the offered binding when Consent paints between the observation and the approval', async () => {
+  const dom = new JSDOM('<main>Consent</main>', { url: 'https://app.example/.account/oidc/consent/' });
+  vi.stubGlobal('window', dom.window);
+  vi.stubGlobal('fetch', async () => new Response('fixture asset'));
+  let surfaceLooks = 0;
+  let approvals = 0;
+  const locator = (overrides: Record<string, unknown> = {}) => ({
+    first() { return this; }, last() { return this; }, nth() { return this; }, locator() { return this; },
+    isVisible: async () => false, isEnabled: async () => false, count: async () => 0, innerText: async () => '',
+    evaluate: async () => false, evaluateAll: async () => [], ...overrides,
+  });
+  const approve = locator({ isVisible: async () => true, isEnabled: async () => true, count: async () => 1,
+    evaluate: async () => { approvals += 1; return true; } });
+  const page = {
+    bringToFront: async () => undefined, url: () => 'https://app.example/.account/oidc/consent/',
+    on: () => undefined, off: () => undefined, getByText: () => locator(),
+    // The first look at the surface is a moment too early.
+    locator: (selector: string) => locator(selector === '[data-pod-sign-in-state="consent"]'
+      ? { isVisible: async () => (surfaceLooks += 1) > 1 } : {}),
+    getByRole: (role: string, query?: { name?: RegExp }) =>
+      role === 'button' && query?.name === OIDC_PRIMARY_ACTION_NAME ? approve : locator(),
+    evaluate: async (fn: (arg: unknown) => unknown, arg: unknown) => fn(arg), waitForTimeout: async () => undefined,
+  } as unknown as Page;
+  try {
+    const trace = await completeOidcLogin(page, { email: 'fixture@example.test', password: 'not-used' }, {
+      baseUrl: 'https://app.example/', timeoutMs: 2_000, ready: async () => approvals > 0,
+    });
+    expect(approvals).toBe(1);
+    expect(trace.consentSingleBindingOffered).toBe(true);
+    expect(trace.consentBindingOptionCount).toBe(1);
+  } finally {
+    vi.unstubAllGlobals();
+    dom.window.close();
+  }
+});
+
 it('sets and retains the explicit remember-client choice before approval', async () => {
   const { trace, state } = await consentScenario(true, { folded: true });
   expect(state.summaryClicks).toBe(1);

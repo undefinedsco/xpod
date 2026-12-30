@@ -1,7 +1,7 @@
 import type { StorageBinding } from '@undefineds.co/solid-sdk';
 import { AccountStorageBindingsError, fetchAccountStorageBindings } from '../auth/account-storage-bindings';
 import type { Controls } from '../context/AuthContextValue';
-import { resolveCurrentTargetStorage } from './consent-first-pod';
+import { fetchAccountStorageRoot, resolveCurrentTargetStorage } from './consent-first-pod';
 import { resolveCurrentProvisionTarget } from './pod';
 import { storageUrlBelongsToRoot } from './provision-scope';
 
@@ -26,10 +26,12 @@ export interface ResolveFirstPodCurrentBindingsOptions {
  *
  * A durable binding on a different root (e.g. a Cloud Pod seen from a Local
  * node) never proves the current target, so it must not resume the pending
- * authorization. When no durable pair names the current root, the Account's own
- * WebIDs are the Local lookup candidates; if the Account advertised no durable
- * pair *and* no readable WebID control, the answer is `unreadable` rather than
- * "no storage". Every failed read fails closed.
+ * authorization. When a Local/edge scope is known, its root is authoritative;
+ * with no Local scope, the Account Pod inventory's server-provided storage root
+ * narrows the Account's bindings to the current target. That server read failing
+ * (including a missing control or invalid root) is `unreadable`, never "no
+ * storage". An Account with no durable pairs at all is `none` without an extra
+ * read. Every failed read fails closed.
  */
 export async function resolveFirstPodCurrentBindings(
   options: ResolveFirstPodCurrentBindingsOptions,
@@ -56,14 +58,34 @@ export async function resolveFirstPodCurrentBindings(
 
   const durable = storageRoot
     ? accountBindings.filter((binding) => storageUrlBelongsToRoot(binding.storageUrl, storageRoot))
-    : accountBindings;
+    : [];
   if (durable.length > 0) {
     return { status: 'ready', bindings: durable };
   }
-  // No current target: there is no local deployment whose own SP could already
-  // hold this Account's storage, so nothing more can be proven.
+  // Without a Local/edge scope, the Account's Pod inventory names the current
+  // server root when bindings exist. An empty Account inventory proves nothing
+  // to look up, so it remains `none` without another read.
   if (!storageRoot) {
-    return { status: 'none', bindings: [] };
+    if (accountBindings.length === 0) {
+      return { status: 'none', bindings: [] };
+    }
+    const podControlUrl = typeof options.controls?.account?.pod === 'string'
+      ? options.controls.account.pod.trim()
+      : '';
+    if (!podControlUrl) {
+      return { status: 'unreadable', bindings: [] };
+    }
+    let accountStorageRoot: string;
+    try {
+      accountStorageRoot = await fetchAccountStorageRoot(podControlUrl, options.idpIndex, fetchImpl);
+    } catch {
+      return { status: 'unreadable', bindings: [] };
+    }
+    const current = accountBindings.filter((binding) =>
+      storageUrlBelongsToRoot(binding.storageUrl, accountStorageRoot));
+    return current.length > 0
+      ? { status: 'ready', bindings: current }
+      : { status: 'none', bindings: [] };
   }
 
   const accountWebIdUrl = typeof options.controls?.account?.webId === 'string'

@@ -51,11 +51,11 @@ export class UsageTrackingStore<T extends ResourceStore = ResourceStore> extends
       return super.addResource(container, representation, conditions);
     }
 
-    const previousSize = await this.getExistingSize(container);
+    // LDP POST creates a new member. Reading the parent would charge its listing as replaced bytes.
     const limit = await this.resolveBandwidthLimit(context);
     const { wrapped, sizePromise } = this.measureRepresentation(representation, limit);
     const change = await super.addResource(container, wrapped, conditions);
-    await this.applyMeasuredWriteUsage(context, previousSize, representation, sizePromise);
+    await this.applyMeasuredWriteUsage(context, 0, representation, sizePromise);
     return change;
   }
 

@@ -334,6 +334,72 @@ describe('RdfQuerySparqlEngine', () => {
     expect(quads[0].object.value).toBe('Alice');
     expect(quads[0].graph.value).toBe('https://pod.example/alice/public.ttl');
   });
+
+  it('collapses multi-OPTIONAL per-subject bind-joins into bounded SPO prefetches with exact results', async () => {
+    const index = new RdfQuadIndex({ path: ':memory:' });
+    const rdfEngine = new SolidRdfEngine({ index });
+    await rdfEngine.open();
+    const threadIri = 'https://pod.example/alice/.data/chat/c1/index.ttl#t1';
+    const docIri = 'https://pod.example/alice/.data/chat/c1/2026/12/22/messages.ttl';
+    const messageCount = 30;
+    const ttlLines: string[] = [];
+    for (let i = 0; i < messageCount; i += 1) {
+      const m = `<${docIri}#m${i}>`;
+      ttlLines.push(
+        `<${threadIri}> <http://rdfs.org/sioc/ns#has_member> ${m} .`,
+        `${m} a <http://www.w3.org/ns/pim/meeting#Message> .`,
+        `${m} <http://rdfs.org/sioc/ns#content> "Message ${i}" .`,
+        `${m} <https://undefineds.co/ns#messageType> "${i % 2 === 0 ? 'user' : 'assistant'}" .`,
+        `${m} <https://undefineds.co/ns#messageStatus> "completed" .`,
+        `${m} <http://purl.org/dc/terms/created> "2026-12-22T00:00:${String(i).padStart(2, '0')}Z"^^<http://www.w3.org/2001/XMLSchema#dateTime> .`,
+      );
+      if (i % 3 === 0) {
+        ttlLines.push(`${m} <http://rdfs.org/sioc/ns#richContent> "{\\"v\\":${i}}" .`);
+      }
+    }
+    await rdfEngine.replaceSource(new Parser().parse(ttlLines.join('\n')), {
+      source: docIri,
+      workspace: 'https://pod.example/alice/',
+    });
+
+    const querySpy = vi.spyOn(rdfEngine, 'query');
+    const sparql = new RdfQuerySparqlEngine(rdfEngine);
+    const stream = await sparql.queryBindings(`
+      SELECT ?s ?content ?role ?status ?created ?rich ?maker ?meta ?tool ?callId ?deleted ?replaced
+      WHERE {
+        <${threadIri}> <http://rdfs.org/sioc/ns#has_member> ?s .
+        OPTIONAL { ?s <http://rdfs.org/sioc/ns#content> ?content }
+        OPTIONAL { ?s <https://undefineds.co/ns#messageType> ?role }
+        OPTIONAL { ?s <https://undefineds.co/ns#messageStatus> ?status }
+        OPTIONAL { ?s <http://purl.org/dc/terms/created> ?created }
+        OPTIONAL { ?s <http://rdfs.org/sioc/ns#richContent> ?rich }
+        OPTIONAL { ?s <http://xmlns.com/foaf/0.1/maker> ?maker }
+        OPTIONAL { ?s <https://undefineds.co/ns#metadata> ?meta }
+        OPTIONAL { ?s <https://undefineds.co/ns#toolName> ?tool }
+        OPTIONAL { ?s <https://undefineds.co/ns#toolCallId> ?callId }
+        OPTIONAL { ?s <https://schema.org/dateDeleted> ?deleted }
+        OPTIONAL { ?s <http://purl.org/dc/terms/isReplacedBy> ?replaced }
+      }
+      ORDER BY ASC(?created)
+    `, 'https://pod.example/alice/.data/');
+
+    const rows = [];
+    for await (const row of stream) {
+      rows.push(row);
+    }
+
+    expect(rows).toHaveLength(messageCount);
+    expect(rows[0].get('content')?.value).toBe('Message 0');
+    expect(rows[0].get('rich')?.value).toBe('{"v":0}');
+    expect(rows[1].get('content')?.value).toBe('Message 1');
+    expect(rows[1].get('rich')).toBeUndefined();
+    expect(rows[29].get('content')?.value).toBe('Message 29');
+    // Without subject prefetch, 30 messages * 11 OPTIONALs triggers > 600 rdfEngine.query calls.
+    // With subject prefetch, each message subject is fetched at most once.
+    expect(querySpy.mock.calls.length).toBeLessThan(80);
+
+    await sparql.close();
+  });
 });
 
 async function bindingValues(

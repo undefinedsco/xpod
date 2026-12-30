@@ -1,6 +1,6 @@
 import { InternalServerError, PromptFactory } from '@solid/community-server';
 import type { interactionPolicy } from 'oidc-provider';
-import { RememberedClientGrantStore, XPOD_DESKTOP_CLIENT_ID } from './RememberedClientGrantStore';
+import { isRememberedClientId, RememberedClientGrantStore } from './RememberedClientGrantStore';
 
 /** Runs after the existing account and WebID checks, before any consent checks. */
 export class RememberedClientPromptFactory extends PromptFactory {
@@ -31,7 +31,7 @@ export class RememberedClientPromptFactory extends PromptFactory {
         const { oidc } = ctx;
         const accountId = oidc.session?.accountId;
         const clientId = oidc.client?.clientId;
-        if (!accountId || clientId !== XPOD_DESKTOP_CLIENT_ID || oidc.result?.consent) {
+        if (!accountId || !isRememberedClientId(clientId) || oidc.result?.consent) {
           return false;
         }
         // Provider lookup tolerates clock skew, but its token endpoint rejects

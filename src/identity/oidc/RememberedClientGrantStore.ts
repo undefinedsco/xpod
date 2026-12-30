@@ -2,8 +2,26 @@ import type { ExpiringStorage } from '@solid/community-server';
 import type { Grant, Provider } from 'oidc-provider';
 
 import desktopClient from './xpod-desktop-client.json';
+import linxWebCnClient from './linx-web-cn-client.json';
+import linxWebCoClient from './linx-web-co-client.json';
 
 export const XPOD_DESKTOP_CLIENT_ID = desktopClient.client_id;
+export const LINX_WEB_CN_CLIENT_ID = linxWebCnClient.client_id;
+export const LINX_WEB_CO_CLIENT_ID = linxWebCoClient.client_id;
+
+export const FIRST_PARTY_REMEMBERED_CLIENTS = [
+  desktopClient,
+  linxWebCnClient,
+  linxWebCoClient,
+] as const;
+
+export const REMEMBERED_CLIENT_IDS: ReadonlySet<string> = new Set(
+  FIRST_PARTY_REMEMBERED_CLIENTS.map((client) => client.client_id),
+);
+
+export function isRememberedClientId(clientId: unknown): clientId is string {
+  return typeof clientId === 'string' && REMEMBERED_CLIENT_IDS.has(clientId);
+}
 
 export interface RememberedClientGrant {
   accountId: string;

@@ -1,0 +1,22 @@
+// Transitional server CLI adapter; implementation belongs to @undefineds.co/xpod-cli.
+export {
+  DEVICE_ROLES,
+  deviceCommand,
+  executeDeviceApprove,
+  executeDeviceConnect,
+  executeDeviceDisconnect,
+  executeDeviceList,
+  executeDeviceStatus,
+  type DeviceApproveOptions,
+  type DeviceApproveResult,
+  type DeviceConnectOptions,
+  type DeviceConnectResult,
+  type DeviceDisconnectOptions,
+  type DeviceDisconnectResult,
+  type DeviceListEntry,
+  type DeviceListOptions,
+  type DeviceListResult,
+  type DeviceRole,
+  type DeviceStatusOptions,
+  type DeviceStatusResult,
+} from '@undefineds.co/xpod-cli/host';

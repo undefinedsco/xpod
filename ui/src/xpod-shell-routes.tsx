@@ -14,6 +14,7 @@ const DeviceServicesPage = lazy(() => import('./pages/device/DevicePages').then(
 const DeviceRuntimePage = lazy(() => import('./pages/device/DevicePages').then(m => ({ default: m.DeviceRuntimePage })));
 const DeviceLogsPage = lazy(() => import('./pages/device/DevicePages').then(m => ({ default: m.DeviceLogsPage })));
 const TasksPage = lazy(() => import('./pages/tasks/TasksPage'));
+const InviteLandingPage = lazy(() => import('./pages/invite/InviteLandingPage'));
 const loading = (element: React.ReactNode) => <RouteLoadingBoundary>{element}</RouteLoadingBoundary>;
 const localRoutes: RouteObject[] = [
   { path: 'device', element: <SubjectWorkspace subject="device" />, children: [
@@ -41,12 +42,16 @@ const webIdRoutes: RouteObject[] = [{
   ],
 }];
 /** The host surrounds login gates so device/settings work before WebID sign-in. */
-export const xpodShellRoutes: RouteObject[] = [{
-  element: <XpodProductLayout product="settings" />,
-  children: [
-    ...localRoutes, ...webIdRoutes,
-    ...Object.entries(legacyProductRedirects).map(([path, to]) => ({ path: path.slice(1), element: path === '/settings/pod' ? <PodManagementTaskRoute to={to} /> : <Navigate to={to} replace /> })),
-    { index: true, element: <Navigate to={XPOD_DEFAULT_RETURN_PATH} replace /> },
-    { path: '*', element: <Navigate to={XPOD_DEFAULT_RETURN_PATH} replace /> },
-  ],
-}];
+export const xpodShellRoutes: RouteObject[] = [
+  // Public invite preview route stays outside WebIdAuthBoundary so unauthenticated visitors see metadata safely.
+  { path: '/invite/:token', element: loading(<InviteLandingPage />) },
+  {
+    element: <XpodProductLayout product="settings" />,
+    children: [
+      ...localRoutes, ...webIdRoutes,
+      ...Object.entries(legacyProductRedirects).map(([path, to]) => ({ path: path.slice(1), element: path === '/settings/pod' ? <PodManagementTaskRoute to={to} /> : <Navigate to={to} replace /> })),
+      { index: true, element: <Navigate to={XPOD_DEFAULT_RETURN_PATH} replace /> },
+      { path: '*', element: <Navigate to={XPOD_DEFAULT_RETURN_PATH} replace /> },
+    ],
+  },
+];

@@ -8,6 +8,7 @@ import {
   parsePimStorageFromProfile,
   type StoredCredentials,
 } from '@undefineds.co/xpod-client';
+import { memoryAccountSessionStore } from './helpers/memory-account-session-store';
 
 function scriptedPrompts(answers: readonly string[]) {
   const queue = [...answers];
@@ -252,7 +253,9 @@ describe('runLoginFlow interactive experience', () => {
       checkServerImpl: async () => true,
       passwordLoginImpl: async (_email, password) => {
         loginAttempts += 1;
-        return password === 'right-pass' ? 'account-token' : null;
+        return password === 'right-pass'
+          ? { ok: true as const, value: 'account-token' }
+          : { ok: false as const, reason: 'forbidden' as const, status: 403, message: 'Invalid email/password combination.' };
       },
       getAccountControlsImpl: async () => ({ clientCredentials: 'https://id.undefineds.cn/.account/cc/' }),
       getAccountDataImpl: async () => ({
@@ -265,10 +268,10 @@ describe('runLoginFlow interactive experience', () => {
         clientCredentials: {},
       }),
       createClientCredentialsImpl: async (_t, _u, webId) => ({
-        id: 'cc-123',
-        secret: 'sec-456',
-        webId,
+        ok: true as const,
+        value: { id: 'cc-123', secret: 'sec-456', webId },
       }),
+      accountSessionStore: memoryAccountSessionStore(),
       saveCredentialsImpl: (creds) => { saved = creds; },
       discoverPodRootImpl: async () => 'https://pods.undefineds.cn/alice-work/',
     });

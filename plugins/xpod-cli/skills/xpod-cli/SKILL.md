@@ -77,6 +77,99 @@ or agent-facing workflows that depend on the CLI.
 - Update tests with the command-surface change. Existing AI-specific
   `config` tests should not keep the old top-level meaning alive.
 
+## Multi-Device Mesh Onboarding & External Harness Dispatch
+
+Use this workflow when bringing a second machine onto the same Xpod account or
+letting an external harness (Claude Code, Codex, Antigravity, Cursor, Gemini CLI)
+dispatch tasks across machines without copying long-lived credentials.
+
+1. **Install & verify the standalone CLI** (zero Node/Bun prerequisite, SHA-256 verified):
+   - Preview without writing: `sh scripts/install-xpod.sh --dry-run`
+   - Install with optional digest pin:
+     `XPOD_EXPECTED_SHA256=<64-hex> curl -fsSL https://raw.githubusercontent.com/undefinedsco/xpod/main/scripts/install-xpod.sh | sh`
+   - Optional overrides: `XPOD_RELEASE_TAG`, `XPOD_INSTALL_DIR`, `XPOD_INSTALL_BASE_URL`.
+2. **Sign in on Machine 1**:
+   - Interactive / browser: `xpod login` (or headless: `xpod login --device`).
+   - Verify active identity: `xpod auth status --json`.
+3. **Enroll Machine 2** (never copy Machine 1's `$SOLID_HOME/auth/credentials.json`):
+   - **Path A — SSH push-install & auto-approve**:
+     - Preview plan: `xpod mesh enroll <user@host> --dry-run --json`
+     - Execute: `xpod mesh enroll <user@host> --device-name "<name>"`
+     - Installs/verifies `xpod`, sends a short-lived single-use invite over SSH stdin
+       (never on remote argv), mints a **separate revocable** per-device credential
+       via Machine 1's account session, and approves the join automatically.
+   - **Path B — No-SSH single-use invite**:
+     - On Machine 1: `xpod mesh invite --device-name "<name>" --expires-in 600`
+     - The server stores only the SHA-256 hash of the single-use invite token.
+     - Paste the printed `xpod mesh join --url ... --invite ...` command on Machine 2
+       (or pipe via `--invite-stdin`), then approve the emitted short code as the
+       inviting owner.
+4. **Discover executors and dispatch from an external harness (human session)**:
+   - List verified execution devices, runners, and workspaces:
+     `xpod task executors --json`
+   - Create and immediately start a device-bound task (calls `POST /api/tasks` +
+     `POST /api/tasks/run` with `X-Xpod-Pod-Url`):
+     `xpod task run --device <deviceId> --runner <pi:pi|acp:agy> --workspace <file:///...> --instruction '<task>' --json`
+   - Offer a task to a device that runs `xpod worker` (no local Xpod service needed) with
+     `xpod task dispatch --instruction '<task>' --execution-device <deviceId> --runner acp:claude`
+     plus either `--workspace <approved workspace IRI>` or
+     `--repository <repository IRI> [--base <branch or commit>]` (never both). It writes the
+     task into the owner's own Pod (`PATCH <podUrl>/.data/task/index.ttl`) with the owner's
+     `xpod auth login`; the worker on that device takes it. With `--repository` the device
+     makes its own copy and saves the changes as a new branch `xpod/<task title>` in the
+     registered source repository (`xpod worker repo add <dir>` on that device); no local
+     path is ever written into the task.
+   - Inside a Run, `xpod task dispatch` is the same command carrying an `xpod_inv_v1.*`
+     invocation token through the invocation proxy; never pass human `xpod login` sessions
+     to the invocation proxy or weaken its token boundary. The proxy builds its
+     worker tasks from its own checked fields and does not carry `--repository` or `--base`.
+
+## Decoupled Headless Runner & Device Management
+
+Use `xpod runner` to run a decoupled headless AI runner against a remote Pod using
+only the `api` module (no local CSS or Pod storage):
+
+- Start the headless runner (foreground by default; `--port` never defaults to 3000):
+  `xpod runner start [--cloud <gatewayUrl>] [--data <dir>] [--device-id <id>] [--port <n>] [--foreground|--no-foreground] [--json]`
+- Inspect local runner state, `deviceId`, and detected ACP CLIs (`pi`, `agy`, `claude`, `codex`, `codebuddy`, `dsh`):
+  `xpod runner status [--data <dir>] [--json]`
+
+Use `xpod device` to inspect, pair, configure, and disconnect devices bound to your Pod:
+
+- Inspect local health, execution catalogue, task credentials, and Cloud Pod bindings:
+  `xpod device status [--url <localUrl>] [--cloud <cloudUrl>] [--pod-url <podUrl>] [--json]`
+- List devices, confirmed pairings, pending requests, and registered candidates:
+  `xpod device list [--url <gatewayUrl>] [--pod-url <podUrl>] [--json]`
+- Pair this machine to your Cloud Pod (`--role workstation|controller|observer`):
+  `xpod device connect [--cloud <cloudUrl>] [--local <localUrl>] [--pod-url <podUrl>] [--device-id <id>] [--role <role>] [--label <name>] [--activate-grant] [--wait] [--json]`
+- Approve/confirm a pending pairing UUID, device ID, or 8-char device login code:
+  `xpod device approve <target> [--url <cloudUrl>] [--pod-url <podUrl>] [--device-id <id>] [--json]`
+- Revoke and remove a device pairing (aliases: `unpair`, `remove`):
+  `xpod device disconnect <target> [--url <cloudUrl>] [--pod-url <podUrl>] [--json]`
+- Inspect or configure the local ACP subagent concurrency limit (`auto` or integer `1`–`64`):
+  `xpod device concurrency [auto|<1..64>] [--url <localUrl>] [--pod-url <podUrl>] [--json]`
+
+## Host Harness Session Scanning & LinX Pod Sync
+
+Use `xpod sessions` to scan local AI coding harness logs (Claude Code, Codex,
+Antigravity, OpenCode, Pi) and sync secret-redacted sessions into your Pod so
+LinX renders them natively:
+
+- Offline read-only scan:
+  `xpod sessions scan [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages] [--max-messages <n>] [--json]`
+- Sync redacted sessions (default `--with-messages`, last 20 turns; `--metadata-only` / `--no-messages` omits message bodies; `--watch` also accepts remote continuations unless `--no-accept-continue` is passed):
+  `xpod sessions sync [--harness <ids>] [--cwd <path>] [--limit <n>] [--with-messages|--no-messages|--metadata-only] [--max-messages <n>] [--watch] [--interval <sec>] [--accept-continue|--no-accept-continue] [--url <gateway>] [--pod-url <podUrl>] [--host-name <name>] [--device-id <id>] [--dry-run] [--json]`
+- List synced sessions from your Pod:
+  `xpod sessions list [--harness <id>] [--host <hostId>] [--limit <n>] [--url <gateway>] [--pod-url <podUrl>] [--json]`
+- Continue a local host harness session directly (bypassing SuperAgent; guarded against active writes):
+  `xpod sessions continue <sessionId> <prompt> [--mode resume|fork] [--harness <id>] [--cwd <path>] [--active-window <sec>] [--sync] [--url <gateway>] [--pod-url <podUrl>] [--device-id <id>] [--dry-run] [--json]`
+- Run the host-device pull-worker for remote cross-device session continuation jobs:
+  `xpod sessions worker [--device-id <id>] [--url <gateway>] [--pod-url <podUrl>] [--wait <sec>] [--max-concurrent <n>] [--once] [--json]`
+
+See `docs/host-harness-sessions.md` for the Harness→Device/Session hierarchy,
+worker toggle metadata (`surfaceRole: "worker"`, `hideableAsWorker: true`),
+searchable Pod metadata index, and redaction/size bounds.
+
 ## Verification
 
 - Run `bun run build:ts` after TypeScript CLI changes.

@@ -1649,15 +1649,14 @@ describe('SuperAgent End-to-End Native Xpod Container Wiring', () => {
 
     expect(outcome.woken).toBe(true);
     expect(createTask).toHaveBeenCalledTimes(1);
-    expect(createTask.mock.calls[0][0].executionDeviceId).toBeUndefined();
     expect(createTask.mock.calls[0][0]).toMatchObject({
       runner: 'acp:claude',
+      executionDeviceId: 'device-b',
       agentId: 'superagent',
       metadata: {
         reverseWake: {
           controllerGeneration: 2,
           controllerInstanceId: 'controller-b',
-          targetExecutionDeviceId: 'device-b',
         },
       },
     });

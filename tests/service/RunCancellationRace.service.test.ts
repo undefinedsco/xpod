@@ -23,34 +23,58 @@ describe('Run cancellation versus stale Task transitions', () => {
   it.each(['start', 'finish'] as const)('keeps cancellation when %s was already prepared before Stop', async phase => {
     const store = new InMemoryStore<StoreContext>();
     const run = seed(phase === 'start' ? 'queued' : 'running');
+    if (phase === 'finish') run.leaseOwner = 'race-worker';
     await store.saveRun(run, context);
     const stale = { ...run };
     const reached = deferred(); const release = deferred();
-    const save = store.saveRun.bind(store);
-    vi.spyOn(store, 'saveRun').mockImplementation(async (value, ctx) => {
-      if (value === stale && value.status === (phase === 'start' ? 'running' : 'failed')) {
-        reached.resolve(); await release.promise;
-      }
-      await save(value, ctx);
-    });
+    if (phase === 'start') {
+      const start = store.startClaimedRun.bind(store);
+      vi.spyOn(store, 'startClaimedRun').mockImplementation(async (input, ctx) => {
+        expect(input.runId).toBe(run.id);
+        reached.resolve();
+        await release.promise;
+        return start(input, ctx);
+      });
+    } else {
+      const finish = store.finishOwnedRun.bind(store);
+      vi.spyOn(store, 'finishOwnedRun').mockImplementation(async (proposed, owner, ctx) => {
+        expect(proposed).toMatchObject({ id: run.id, status: 'failed', error: 'obsolete failure' });
+        expect(owner).toBe('race-worker');
+        reached.resolve();
+        await release.promise;
+        return finish(proposed, owner, ctx);
+      });
+    }
     const sessions: string[] = [];
     Object.assign(store, { saveRunApprovalSession: async (session: { status: string }) => {
       sessions.push(session.status); return 'https://pod.test/alice/.data/sessions/one.ttl#session';
     } });
     const materializer = new TaskMaterializer({ store, executeRuns: false }) as unknown as {
       markRunStarted(run: RunRecordData, context: StoreContext, diagnostic: { stage: 'mark_run_started' }): Promise<boolean>;
-      finishRun(run: RunRecordData, status: RunRecordData['status'], context: StoreContext, error?: string): Promise<void>;
+      finishRun(run: RunRecordData, status: RunRecordData['status'], context: StoreContext, error?: string): Promise<boolean>;
     };
     const transition = phase === 'start'
       ? materializer.markRunStarted(stale, context, { stage: 'mark_run_started' })
       : materializer.finishRun(stale, 'failed', context, 'obsolete failure');
-    await reached.promise;
-    const stopped = await cancelRun({ store, runId: run.id, context, resourceIri: () => `https://pod.test/alice/.data/${run.id}` });
-    release.resolve();
+    await Promise.race([reached.promise, transition.then(() => {
+      throw new Error('Transition finished before the conditional write');
+    })]);
+    let stopped: RunRecordData;
+    try {
+      stopped = await cancelRun({ store, runId: run.id, context, resourceIri: () => `https://pod.test/alice/.data/${run.id}` });
+    } finally {
+      release.resolve();
+    }
     const result = await transition;
-    if (phase === 'start') expect(result).toBe(false);
     expect(await store.loadRun(run.id, context)).toMatchObject({ status: 'cancelled', cancelRequestedAt: stopped.cancelRequestedAt });
-    expect(stale).toMatchObject({ status: 'cancelled', cancelRequestedAt: stopped.cancelRequestedAt });
+    if (phase === 'start') {
+      // Rejected conditional starts must leave the caller's stale snapshot untouched.
+      expect(result).toBe(false);
+      expect(stale).toEqual(run);
+    } else {
+      expect(result).toBe(true);
+      expect(stale).toMatchObject({ status: 'cancelled', cancelRequestedAt: stopped.cancelRequestedAt });
+    }
     expect(stale.error).toBeUndefined();
     expect(sessions.every(status => status === 'completed')).toBe(true);
     const steps = await store.loadRunSteps(run.id, context);

@@ -1,9 +1,13 @@
 import './runtime/configure-drizzle-solid';
 export { LocalPodDeletionHttpHandler } from './http/LocalPodDeletionHttpHandler';
+export { LoopbackServerInitializer } from './http/LoopbackServerInitializer';
+export { SafeIntermediateCreateExtractor } from './authorization/SafeIntermediateCreateExtractor';
 import { RepresentationPartialConvertingStore } from './storage/RepresentationPartialConvertingStore';
 import { MinioDataAccessor } from './storage/accessors/MinioDataAccessor';
 import { SolidRdfDataAccessor } from './storage/accessors/SolidRdfDataAccessor';
 import { MixDataAccessor } from './storage/accessors/MixDataAccessor';
+export { BoundedReadCache, type ReadCacheOptions, type ReadCacheStats } from './storage/accessors/ReadCache';
+export { ResourceWriteLock } from './storage/ResourceWriteLock';
 export type {
   LocalRdfAuthorityJournal,
   LocalRdfIndexAccessor,
@@ -48,9 +52,11 @@ import { QuotaAdminHttpHandler } from './http/quota/QuotaAdminHttpHandler';
 import { SparqlUpdateResourceStore } from './storage/SparqlUpdateResourceStore';
 import { XpodSparqlUpdatePatcher } from './storage/patch/XpodSparqlUpdatePatcher';
 import { HierarchyLockingResourceStore } from './storage/HierarchyLockingResourceStore';
+import { RequestScopedAuthorizationManager } from './authorization/RequestScopedAuthorizationManager';
 import { StorageETagHandler } from './storage/conditions/StorageETagHandler';
 import { StoragePutOperationHandler } from './http/StoragePutOperationHandler';
 import { HeadSafeResponseWriter } from './http/HeadSafeResponseWriter';
+import { LoggingErrorHandler } from './http/LoggingErrorHandler';
 import { FinalizingWebSocketServerConfigurator } from './http/FinalizingWebSocketServerConfigurator';
 import { ClusterIngressRouter } from './http/ClusterIngressRouter';
 import { ClusterWebSocketConfigurator } from './http/ClusterWebSocketConfigurator';
@@ -60,8 +66,10 @@ import { RouterHttpHandler } from './http/RouterHttpHandler';
 import { RouterHttpRoute } from './http/RouterHttpRoute';
 import { TracingHandler } from './http/TracingHandler';
 import { TerminalHttpHandler } from './http/terminal/TerminalHttpHandler';
+import { DeviceNotificationClient } from './notifications/DeviceNotificationClient';
 import { DeviceNotificationHub } from './notifications/DeviceNotificationHub';
 import { DeviceNotificationResourceListener } from './notifications/DeviceNotificationResourceListener';
+import { ResourceChangeBridgeListener } from './notifications/ResourceChangeBridge';
 import { DeviceNotificationWebSocketServer } from './http/DeviceNotificationWebSocketServer';
 import { DeviceNotificationTicketHandler } from './api/handlers/DeviceNotificationTicketHandler';
 import { registerDeviceNotificationRuntime } from './api/handlers/DeviceNotificationRuntime';
@@ -208,9 +216,11 @@ export {
   SparqlUpdateResourceStore,
   XpodSparqlUpdatePatcher,
   HierarchyLockingResourceStore,
+  RequestScopedAuthorizationManager,
   StorageETagHandler,
   StoragePutOperationHandler,
   HeadSafeResponseWriter,
+  LoggingErrorHandler,
   FinalizingWebSocketServerConfigurator,
   SubgraphQueryEngine,
   SubgraphSparqlHttpHandler,
@@ -225,8 +235,10 @@ export {
   TracingHandler,
   EdgeNodeCertificateHttpHandler,
   TerminalHttpHandler,
+  DeviceNotificationClient,
   DeviceNotificationHub,
   DeviceNotificationResourceListener,
+  ResourceChangeBridgeListener,
   DeviceNotificationWebSocketServer,
   DeviceNotificationTicketHandler,
   registerDeviceNotificationRuntime,

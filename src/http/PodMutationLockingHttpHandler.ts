@@ -2,8 +2,10 @@ import {
   BadRequestHttpError, ConflictHttpError, HttpHandler,
   type ExpiringReadWriteLocker, type HttpHandlerInput, type PodStore, type ResourceIdentifier,
 } from '@solid/community-server';
+import { checkHierarchyWait, metadataRequestContext } from '../storage/MetadataRequestContext';
 import { PodDeletionOperationRepository } from '../identity/drizzle/PodDeletionOperationRepository';
 import { podMutationLockIdentifier, podMutationNamespaceLockIdentifier } from '../provision/PodMutationLock';
+import { createRequestDisconnectedGuard } from './requestDisconnected';
 
 /** Keeps the complete Pod mutation pipeline inside the Pod deletion barrier. */
 export class PodMutationLockingHttpHandler extends HttpHandler {
@@ -46,7 +48,7 @@ export class PodMutationLockingHttpHandler extends HttpHandler {
     // A server-root registration still covers every descendant Pod.
     const expected = found?.baseUrl === this.root.href ? undefined : found;
     const revision = expected ? undefined : await this.operations.namespaceDeletionRevision(this.root.href);
-    await this.withReadLock(podMutationNamespaceLockIdentifier(this.root.href), async () => {
+    await this.withReadLock(input, podMutationNamespaceLockIdentifier(this.root.href), async () => {
       if (!expected) {
         if (await this.operations.blocksNamespaceMutation(this.root.href)) {
           throw new ConflictHttpError('POD_DELETE_IN_PROGRESS');
@@ -57,7 +59,7 @@ export class PodMutationLockingHttpHandler extends HttpHandler {
         await this.source.handleSafe(input);
         return;
       }
-      await this.withReadLock(podMutationLockIdentifier(expected.baseUrl), async () => {
+      await this.withReadLock(input, podMutationLockIdentifier(expected.baseUrl), async () => {
         const current = await this.podStore.findByBaseUrl(expected.baseUrl);
         if (!current || current.id !== expected.id || current.accountId !== expected.accountId) {
           throw new ConflictHttpError('POD_INCARNATION_CHANGED');
@@ -70,11 +72,28 @@ export class PodMutationLockingHttpHandler extends HttpHandler {
     });
   }
 
-  private async withReadLock(identifier: ResourceIdentifier, action: () => Promise<void>): Promise<void> {
-    await this.resourceLocker.withReadLock(identifier, async (maintainLock) => {
-      const renewal = typeof maintainLock === 'function' ? setInterval(maintainLock, 1_000) : undefined;
-      try { await action(); } finally { if (renewal) { clearInterval(renewal); } }
-    });
+  private async withReadLock(input: HttpHandlerInput, identifier: ResourceIdentifier, action: () => Promise<void>): Promise<void> {
+    const current = metadataRequestContext.getStore();
+    const disconnectGuard = createRequestDisconnectedGuard(input.request, input.response);
+    const state = {
+      metadataCache: current?.metadataCache ?? new Map(),
+      authorizationDataCache: current?.authorizationDataCache,
+      disconnected: disconnectGuard.disconnected,
+    };
+    // The locker owns release even when cancellation coincides with a successful
+    // Redis claim. Never race the claim or interrupt a mutation already in progress.
+    try {
+      await metadataRequestContext.run({ ...state, waitingForHierarchy: true }, async () => {
+        checkHierarchyWait();
+        await this.resourceLocker.withReadLock(identifier, async (maintainLock) => {
+          checkHierarchyWait();
+          const renewal = typeof maintainLock === 'function' ? setInterval(maintainLock, 1_000) : undefined;
+          try { await metadataRequestContext.run(state, action); } finally { if (renewal) { clearInterval(renewal); } }
+        });
+      });
+    } finally {
+      disconnectGuard.dispose();
+    }
   }
 
   private async findPod(target: URL): Promise<{ baseUrl: string; id: string; accountId: string } | undefined> {

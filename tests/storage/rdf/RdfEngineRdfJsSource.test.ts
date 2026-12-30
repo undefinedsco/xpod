@@ -171,6 +171,71 @@ describe('RdfEngineRdfJsSource', () => {
     });
     expect(engine.query).not.toHaveBeenCalled();
   });
+
+  it('caches a bound subject after multiple predicates and serves subsequent match + countQuads from memory', async () => {
+    const s = namedNode('https://pod.example/alice/.data/chat/c1/2026/12/22/messages.ttl#m1');
+    const g = namedNode('https://pod.example/alice/.data/chat/c1/2026/12/22/messages.ttl');
+    const p1 = namedNode('http://rdfs.org/sioc/ns#content');
+    const p2 = namedNode('https://undefineds.co/ns#messageType');
+    const p3 = namedNode('https://undefineds.co/ns#messageStatus');
+    const pMissing = namedNode('https://undefineds.co/ns#toolName');
+    const engine = fakeEngine([
+      { subject: s, predicate: p1, object: literal('hello'), graph: g },
+      { subject: s, predicate: p2, object: literal('user'), graph: g },
+      { subject: s, predicate: p3, object: literal('completed'), graph: g },
+    ]);
+    const source = new RdfEngineRdfJsSource(engine, { subjectPrefetchThreshold: 1 });
+
+    const q1 = await streamToArray(source.match(s, p1, null, null));
+    const q2 = await streamToArray(source.match(s, p2, null, null));
+    const q3 = await streamToArray(source.match(s, p3, null, null));
+    const qMissing = await streamToArray(source.match(s, pMissing, null, null));
+    const c1 = await source.countQuads(s, p1, null, null);
+    const cMissing = await source.countQuads(s, pMissing, null, null);
+
+    expect(q1.map((q) => q.object.value)).toEqual(['hello']);
+    expect(q2.map((q) => q.object.value)).toEqual(['user']);
+    expect(q3.map((q) => q.object.value)).toEqual(['completed']);
+    expect(qMissing).toEqual([]);
+    expect(c1).toBe(1);
+    expect(cMissing).toBe(0);
+    // All 6 operations (4 matches + 2 countQuads) resolved from 1 single SPO query!
+    expect(engine.query).toHaveBeenCalledTimes(1);
+  });
+
+  it('falls back to exact predicate queries when a hub subject exceeds the cache quad cap', async () => {
+    const hub = namedNode('https://pod.example/alice/.data/chat/c1/index.ttl#this');
+    const g = namedNode('https://pod.example/alice/.data/chat/c1/index.ttl');
+    const pTitle = namedNode('http://purl.org/dc/terms/title');
+    const oversizedRows = Array.from({ length: 257 }, (_, i) => ({
+      subject: hub,
+      predicate: namedNode(`http://example.org/p${i}`),
+      object: literal(`v${i}`),
+      graph: g,
+    }));
+    const baseResult = await fakeEngine([]).query({ patterns: [] } as RdfQuery);
+    const engine = fakeEngine([]);
+    engine.query
+      .mockResolvedValueOnce({ ...baseResult, bindings: oversizedRows })
+      .mockResolvedValueOnce({
+        ...baseResult,
+        bindings: [{ subject: hub, predicate: pTitle, object: literal('Huge Chat'), graph: g }],
+      });
+
+    const source = new RdfEngineRdfJsSource(engine, { subjectPrefetchThreshold: 1 });
+    const quads = await streamToArray(source.match(hub, pTitle, null, null));
+
+    expect(quads.map((q) => q.object.value)).toEqual(['Huge Chat']);
+    expect(engine.query).toHaveBeenCalledTimes(2);
+    // Subsequent call on the oversized hub goes straight to exact predicate query without re-prefetching.
+    engine.query.mockResolvedValueOnce({
+      ...baseResult,
+      bindings: [{ subject: hub, predicate: pTitle, object: literal('Huge Chat'), graph: g }],
+    });
+    const quads2 = await streamToArray(source.match(hub, pTitle, null, null));
+    expect(quads2.map((q) => q.object.value)).toEqual(['Huge Chat']);
+    expect(engine.query).toHaveBeenCalledTimes(3);
+  });
 });
 
 function fakeEngine(bindings: RdfBindingRow[]): RdfEngineLike & {

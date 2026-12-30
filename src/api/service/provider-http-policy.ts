@@ -175,3 +175,21 @@ function isUnsafeIpv6(value: string): boolean {
     low & 0xff,
   ].join('.'));
 }
+
+export function normalizeProviderProxyUrl(value: string | undefined | null): string | undefined {
+  if (value === undefined || value === null || !value.trim()) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(value.trim());
+  } catch {
+    throw new Error('invalid_proxy_url');
+  }
+  if (!['http:', 'https:'].includes(parsed.protocol)
+    || !parsed.hostname
+    || parsed.username
+    || parsed.password
+    || parsed.hash) {
+    throw new Error('invalid_proxy_url');
+  }
+  return parsed.href.replace(/\/$/u, '');
+}

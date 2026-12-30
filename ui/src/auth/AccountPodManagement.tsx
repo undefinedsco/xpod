@@ -1,11 +1,10 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button } from '@undefineds.co/shared-ui';
 import type { StorageBinding } from '@undefineds.co/solid-sdk';
 import { useAuth } from '../context/AuthContextValue';
 import { fetchAccountStorageBindings } from './account-storage-bindings';
-import { createFirstPodAndWaitForBinding, deriveFirstPodNameCandidate, type FirstPodCreationStage } from '../utils/consent-first-pod';
+import { CreatePodForm, useManagementFetch } from './CreatePodForm';
 import { storedAccountTokenHeaders } from '../utils/account-session';
-import { resolveProvisionCodeForCurrentScope } from '../utils/pod';
 import {
   clearConsentContinuation, confirmConsentInteractionAtAuthority, consumeConfirmedConsentContinuation,
   consumeManagementContinuation, isAccountReturnTo, readConfirmedConsentContinuation,
@@ -31,27 +30,10 @@ function interactionScopedCancelUrl(
 }
 
 
-const CREATE_STAGE_COPY: Record<FirstPodCreationStage, string> = {
-  submitting: '正在提交创建请求…',
-  submitted: '请求已提交，正在读取结果…',
-  'binding-confirmed': '身份绑定已确认…',
-};
-
-/** 阶段文案：没有阶段的旧调用回退为"正在创建…"。 */
-function createStageLabel(stage: FirstPodCreationStage | null): string {
-  return stage ? CREATE_STAGE_COPY[stage] : '正在创建…';
-}
-
 export function AccountPodManagement() {
   const account = useAuth();
   const [bindings, setBindings] = useState<StorageBinding[] | null>(null);
   const [listError, setListError] = useState('');
-  const [podName, setPodName] = useState('');
-  const [creating, setCreating] = useState(false);
-  // §5.2 第 6 步：创建过程如实分阶段显示，不合并成一个模糊的"进行中"
-  const [createStage, setCreateStage] = useState<FirstPodCreationStage | null>(null);
-  const [createError, setCreateError] = useState('');
-  const [createNotice, setCreateNotice] = useState('');
   const [consentResume, setConsentResume] = useState<ConsentContinuation | null>(null);
   const [managementResume, setManagementResume] = useState<ManagementContinuation | null>(null);
   const [resumeError, setResumeError] = useState('');
@@ -62,15 +44,7 @@ export function AccountPodManagement() {
   const controls = account.controls;
   const idpIndex = account.idpIndex;
   const accountFetch = account.accountFetch;
-  // Account controls retain their verified actor. Local preparation and public
-  // resources keep the existing transport; a Pod-create helper spans both.
-  const managementFetch = useCallback<typeof fetch>((input, init) => {
-    const url = new URL(input instanceof Request ? input.url : String(input), window.location.origin);
-    const authority = new URL(idpIndex, window.location.origin);
-    return accountFetch && url.origin === authority.origin && url.pathname.startsWith('/.account/')
-      ? accountFetch(input instanceof Request ? input : url.href, init)
-      : fetch(input, init);
-  }, [accountFetch, idpIndex]);
+  const managementFetch = useManagementFetch();
   const accountId = resolveAuthoritativeAccountId(controls, account.identity);
   const bindAccountCapability = account.bindAccountCapability;
   const loadBindings = useCallback(async () => {
@@ -232,44 +206,6 @@ export function AccountPodManagement() {
     window.location.assign(consumed.returnTo);
   }, [assertResumeSession, managementResume, resuming]);
 
-  const suggestedName = useMemo(() => deriveFirstPodNameCandidate([
-    account.identity?.webId,
-    account.identity?.username,
-    controls?.account?.username,
-  ]), [account.identity?.webId, account.identity?.username, controls?.account?.username]);
-
-  const createPod = async (event: React.FormEvent) => {
-    event.preventDefault();
-    const createPodUrl = controls?.account?.pod;
-    const username = (podName.trim() || suggestedName || '').trim();
-    if (creating) return;
-    if (!createPodUrl) { setCreateError('当前部署没有公布创建存储空间的入口。'); return; }
-    if (!username) { setCreateError('无法从当前账号推断 Pod 名称，请手动填写。'); return; }
-    const assertAccount = account.bindAccountCapability?.();
-    setCreating(true); setCreateStage(null); setCreateError(''); setCreateNotice('');
-    try {
-      await createFirstPodAndWaitForBinding({
-        assertCurrentAccount: assertAccount,
-        fetchImpl: managementFetch,
-        createPodUrl,
-        headers: storedAccountTokenHeaders(),
-        provisionCode: await resolveProvisionCodeForCurrentScope(),
-        trustedAccountIndex: idpIndex,
-        username,
-        onStage: setCreateStage,
-      });
-      assertAccount?.();
-      setPodName('');
-      setCreateNotice('存储空间已创建。');
-      await loadBindings();
-    } catch (error: unknown) {
-      setCreateError(error instanceof Error ? error.message : '无法创建存储空间，请重试。');
-    } finally {
-      setCreating(false);
-      setCreateStage(null);
-    }
-  };
-
   // A continuation belongs only to the Account that confirmed it. Deriving the
   // visible banner from the current authoritative Account id makes a switched or
   // absent Account hide the task immediately, without clearing state in an effect.
@@ -322,24 +258,6 @@ export function AccountPodManagement() {
       ) : null}
     </div>
 
-    <form onSubmit={createPod} className="space-y-2 rounded-lg border border-border p-3">
-      <label className="block text-sm font-medium" htmlFor="pod-management-name">创建存储空间</label>
-      <p className="text-xs text-muted-foreground">创建是一次显式操作：不会因为登录或授权而自动发生。</p>
-      <div className="flex flex-wrap gap-2">
-        <input
-          id="pod-management-name"
-          className="h-10 min-w-48 flex-1 rounded-md border border-input bg-background px-3"
-          value={podName}
-          placeholder={suggestedName || 'my-pod'}
-          disabled={creating}
-          onChange={(event) => setPodName(event.currentTarget.value)}
-        />
-        <Button type="submit" disabled={creating}>
-          {creating ? createStageLabel(createStage) : '创建'}
-        </Button>
-      </div>
-      {createError ? <div role="alert" className="text-sm text-destructive">{createError}</div> : null}
-      {createNotice ? <div role="status" className="text-sm text-muted-foreground">{createNotice}</div> : null}
-    </form>
+    <CreatePodForm onCreated={loadBindings} />
   </>;
 }

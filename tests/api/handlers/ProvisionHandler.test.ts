@@ -1086,6 +1086,27 @@ describe('ProvisionStatusHandler', () => {
 
     const body = JSON.parse((response.end as any).mock.calls[0][0]);
     expect(body.publicRoute).toEqual({ configured: false, available: false });
+    expect(body.issue).toEqual(expect.objectContaining({ code: 'public-route-missing' }));
+  });
+
+  it('serves a read-only /provision/public-route without refreshing or calling Cloud', async () => {
+    const fetchImpl = vi.fn();
+    registerProvisionStatusRoute(mockServer, {
+      cloudUrl: 'https://id.undefineds.co',
+      nodeId: 'abc123',
+      nodeToken: 'token',
+      publicUrl: 'https://abc123.undefineds.site',
+      readPublicRoute: () => ({ configured: false, available: false }),
+      fetchImpl: fetchImpl as any,
+    });
+
+    const response = createMockResponse();
+    await routes['GET /provision/public-route']({}, response, {});
+
+    const body = JSON.parse((response.end as any).mock.calls[0][0]);
+    expect(body.publicRoute).toEqual({ configured: false, available: false });
+    expect(body.issue).toEqual(expect.objectContaining({ code: 'public-route-missing' }));
+    expect(fetchImpl).not.toHaveBeenCalled();
   });
 
   it('reports every access point a client can rank, without node-internal fields', async () => {

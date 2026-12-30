@@ -20,13 +20,17 @@ function createWindowsJoinPath(packageRoot: string) {
   };
 }
 
+const REQUEST_SCOPED_AUTH_MANAGER_CONFIG =
+  'https://linkedsoftwaredependencies.org/bundles/npm/@undefineds.co/xpod/^0.0.0/config/authorization/request-scoped-manager.json';
 const ACP_AUTH_IMPORTS = [
   'css:config/ldp/authorization/acp.json',
   'css:config/util/auxiliary/acr.json',
+  REQUEST_SCOPED_AUTH_MANAGER_CONFIG,
 ];
 const ACL_AUTH_IMPORTS = [
   'css:config/ldp/authorization/webacl.json',
   'css:config/util/auxiliary/acl.json',
+  REQUEST_SCOPED_AUTH_MANAGER_CONFIG,
 ];
 const ALLOW_ALL_AUTH_IMPORTS = [
   'css:config/ldp/authorization/allow-all.json',
@@ -252,6 +256,8 @@ describe('runtime bootstrap helpers', () => {
 
     expect(runtimeEnv.CSS_BASE_URL).toBe('http://localhost:5710/');
     expect(runtimeEnv.API_PORT).toBe('5712');
+    expect(runtimeEnv).not.toHaveProperty('API_HOST');
+    expect(runtimeEnv.XPOD_INTERNAL_GATEWAY_HOST).toBe(state.bindHost);
     expect(shorthand.edition).toBe('server');
     expect(shorthand.nodeId).toBe('node-1');
     expect(shorthand.nodeToken).toBe('node-token');
@@ -479,7 +485,7 @@ describe('runtime bootstrap helpers', () => {
     });
     const shorthand = buildRuntimeShorthand(runtimeEnv, { mode: 'local' }, state, {});
 
-    expect(runtimeEnv.CSS_TOKEN_ENDPOINT).toBe('http://localhost:5821/.oidc/token');
+    expect(runtimeEnv.CSS_TOKEN_ENDPOINT).toBe('http://127.0.0.1:5821/.oidc/token');
     expect(shorthand.oidcIssuer).toBeUndefined();
   });
 

@@ -26,13 +26,34 @@ const { quad, defaultGraph } = DataFactory;
 export interface RdfEngineRdfJsSourceOptions {
   accessScope?: RdfAccessScope;
   signal?: AbortSignal;
+  /**
+   * Number of distinct predicate lookups on the same (subject, graph) before
+   * prefetching all quads of that subject in one capped SPO query.
+   * Default 2 avoids extra work on single-predicate hub lookups while collapsing
+   * multi-predicate / multi-OPTIONAL bind-joins from O(N*P) queries to O(N).
+   * Pass 1 when the SPARQL query is known to have multiple OPTIONAL clauses.
+   */
+  subjectPrefetchThreshold?: number;
 }
 
+const MAX_CACHED_SUBJECT_QUADS = 256;
+const MAX_CACHED_SUBJECTS_PER_QUERY = 2048;
+
+type SubjectCacheEntry =
+  | { kind: 'complete'; quads: Quad[] }
+  | { kind: 'oversized' };
+
 export class RdfEngineRdfJsSource implements Source {
+  private readonly subjectPrefetchThreshold: number;
+  private readonly seenPredicatesBySubjectGraph = new Map<string, Set<string>>();
+  private readonly subjectQuadsCache = new Map<string, Promise<SubjectCacheEntry>>();
+
   public constructor(
     private readonly rdfEngine: RdfEngineLike,
     private readonly options: RdfEngineRdfJsSourceOptions = {},
-  ) {}
+  ) {
+    this.subjectPrefetchThreshold = Math.max(1, options.subjectPrefetchThreshold ?? 2);
+  }
 
   public match(
     subject?: Term | null,
@@ -40,7 +61,7 @@ export class RdfEngineRdfJsSource implements Source {
     object?: Term | null,
     graph?: Term | null,
   ): Stream {
-    return new RdfEngineMatchIterator(this.rdfEngine, {
+    return new RdfEngineMatchIterator(this, {
       subject,
       predicate,
       object,
@@ -54,12 +75,80 @@ export class RdfEngineRdfJsSource implements Source {
     object?: Term | null,
     graph?: Term | null,
   ): Promise<number> {
-    return executeCount(this.rdfEngine, {
-      subject,
-      predicate,
-      object,
-      graph,
-    }, this.options);
+    assertNotAborted(this.options.signal);
+    const terms: MatchTerms = { subject, predicate, object, graph };
+    const cached = await this.tryResolveFromSubjectCache(terms);
+    if (cached !== null) {
+      assertNotAborted(this.options.signal);
+      return cached.length;
+    }
+    return executeCount(this.rdfEngine, terms, this.options);
+  }
+
+  /** @internal */
+  public async resolveMatch(terms: MatchTerms): Promise<Quad[]> {
+    assertNotAborted(this.options.signal);
+    const cached = await this.tryResolveFromSubjectCache(terms);
+    if (cached !== null) {
+      assertNotAborted(this.options.signal);
+      return cached;
+    }
+    return executeMatch(this.rdfEngine, terms, this.options);
+  }
+
+  private async tryResolveFromSubjectCache(terms: MatchTerms): Promise<Quad[] | null> {
+    if (!isCacheableBoundSubject(terms.subject)) {
+      return null;
+    }
+    const cacheKey = subjectGraphCacheKey(terms.subject, terms.graph);
+    const existing = this.subjectQuadsCache.get(cacheKey);
+    if (existing) {
+      const entry = await existing;
+      return entry.kind === 'complete' ? filterQuads(entry.quads, terms) : null;
+    }
+
+    if (this.subjectQuadsCache.size >= MAX_CACHED_SUBJECTS_PER_QUERY) {
+      return null;
+    }
+
+    // Track distinct bound predicates touched for this (subject, graph). Once
+    // the threshold is reached (1 for multi-OPTIONAL queries, 2 by default),
+    // fetch all quads of the subject once (capped at MAX_CACHED_SUBJECT_QUADS)
+    // so subsequent predicate matches and countQuads hit memory with 0 DB calls.
+    if (!isUnboundMatchTerm(terms.predicate)) {
+      let seen = this.seenPredicatesBySubjectGraph.get(cacheKey);
+      if (!seen) {
+        seen = new Set<string>();
+        this.seenPredicatesBySubjectGraph.set(cacheKey, seen);
+      }
+      seen.add(termIdentityKey(terms.predicate));
+      if (seen.size < this.subjectPrefetchThreshold) {
+        return null;
+      }
+    } else if (this.subjectPrefetchThreshold > 1) {
+      // Unbound predicate lookup: let it execute directly and populate cache if small.
+      return null;
+    }
+
+    const prefetchPromise = executeMatch(
+      this.rdfEngine,
+      { subject: terms.subject, predicate: null, object: null, graph: terms.graph },
+      this.options,
+      MAX_CACHED_SUBJECT_QUADS + 1,
+    ).then<SubjectCacheEntry>((quads) => (
+      quads.length > MAX_CACHED_SUBJECT_QUADS
+        ? { kind: 'oversized' }
+        : { kind: 'complete', quads }
+    ));
+
+    this.subjectQuadsCache.set(cacheKey, prefetchPromise);
+    try {
+      const entry = await prefetchPromise;
+      return entry.kind === 'complete' ? filterQuads(entry.quads, terms) : null;
+    } catch (error) {
+      this.subjectQuadsCache.delete(cacheKey);
+      throw error;
+    }
   }
 }
 
@@ -75,7 +164,7 @@ class RdfEngineMatchIterator extends BufferedIterator<Quad> {
   private readonly abort: () => void;
 
   public constructor(
-    private readonly rdfEngine: RdfEngineLike,
+    private readonly source: RdfEngineRdfJsSource,
     private readonly terms: MatchTerms,
     private readonly options: RdfEngineRdfJsSourceOptions,
   ) {
@@ -91,7 +180,7 @@ class RdfEngineMatchIterator extends BufferedIterator<Quad> {
     }
     this.started = true;
 
-    executeMatch(this.rdfEngine, this.terms, this.options)
+    this.source.resolveMatch(this.terms)
       .then((quads) => {
         for (const item of quads) {
           this._push(item);
@@ -119,6 +208,7 @@ async function executeMatch(
   rdfEngine: RdfEngineLike,
   terms: MatchTerms,
   options: RdfEngineRdfJsSourceOptions,
+  limit?: number,
 ): Promise<Quad[]> {
   // A graph term that names a container - or names nothing at all - is a *prefix*
   // the facts must fall under, not a graph the rows belong to. Reporting it back
@@ -133,6 +223,7 @@ async function executeMatch(
   const result = await queryWithAbort(rdfEngine, applyRdfAccessScope({
     patterns: [matchPattern(terms)],
     select,
+    ...(limit !== undefined ? { limit } : {}),
   }, options.accessScope), options.signal);
   assertNotAborted(options.signal);
   return result.bindings.map((row) => {
@@ -269,4 +360,42 @@ function createAbortError(signal?: AbortSignal): Error {
   return signal?.reason instanceof Error
     ? signal.reason
     : new DOMException('RDF/JS source match aborted', 'AbortError');
+}
+
+function isCacheableBoundSubject(term: Term | null | undefined): term is Quad_Subject {
+  return Boolean(term && (term.termType === 'NamedNode' || term.termType === 'BlankNode'));
+}
+
+function termIdentityKey(term: Term): string {
+  if (term.termType === 'Literal') {
+    return `L:${term.value}\0${term.language}\0${term.datatype.value}`;
+  }
+  return `${term.termType[0]}:${term.value}`;
+}
+
+function subjectGraphCacheKey(subject: Quad_Subject, graph: Term | null | undefined): string {
+  const graphKey = isUnboundMatchTerm(graph) ? '*' : termIdentityKey(graph);
+  return `${termIdentityKey(subject)}\u0001${graphKey}`;
+}
+
+function termsEqual(left: Term, right: Term): boolean {
+  if (left.termType !== right.termType || left.value !== right.value) {
+    return false;
+  }
+  if (left.termType === 'Literal' && right.termType === 'Literal') {
+    return left.language === right.language && left.datatype.value === right.datatype.value;
+  }
+  return true;
+}
+
+function filterQuads(quads: readonly Quad[], terms: MatchTerms): Quad[] {
+  const filterPredicate = !isUnboundMatchTerm(terms.predicate);
+  const filterObject = !isUnboundMatchTerm(terms.object);
+  if (!filterPredicate && !filterObject) {
+    return [...quads];
+  }
+  return quads.filter((item) => (
+    (!filterPredicate || termsEqual(item.predicate, terms.predicate as Term))
+    && (!filterObject || termsEqual(item.object, terms.object as Term))
+  ));
 }

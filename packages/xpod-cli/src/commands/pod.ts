@@ -1,16 +1,20 @@
 import type { CommandModule } from 'yargs';
 import {
-  createPod,
+  createAccountPod,
   discoverPodRootFromWebId,
-  getAccountData,
   getStoredAuthStatus,
   loadCredentials,
-  login,
   normalizeBaseUrl,
 } from '@undefineds.co/xpod-client';
+import {
+  issueCliCredentials,
+  podCreateFailureError,
+  resolveAccountSession,
+  type AccountSession,
+} from '../lib/account-session';
 import { formatUnreachableServerMessage, resolveLoginServerUrl } from '../lib/login-server';
-import { promptPassword, promptText } from '../lib/prompt';
-import { handleCliError, writeJsonResult } from '../lib/output';
+import { promptConfirm } from '../lib/prompt';
+import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
 
 interface PodArgs {
   url?: string;
@@ -24,54 +28,29 @@ interface PodAuthArgs extends PodArgs {
 
 interface PodCreateArgs extends PodAuthArgs {
   name: string;
+  switch?: boolean;
 }
 
-async function resolveAccountSession(input: {
-  explicitUrl?: string;
-  storedUrl?: string;
-  email?: string;
-  password?: string;
-  json?: boolean;
-}): Promise<{ baseUrl: string; token: string }> {
-  const resolved = await resolveLoginServerUrl({
-    explicitUrl: input.explicitUrl ?? input.storedUrl,
-  });
+function isInteractive(json: boolean | undefined): boolean {
+  return Boolean(process.stdin.isTTY && process.stdout.isTTY) && json !== true;
+}
+
+async function openAccountSession(argv: PodAuthArgs, storedUrl?: string): Promise<AccountSession> {
+  const json = argv.json === true;
+  const resolved = await resolveLoginServerUrl({ explicitUrl: argv.url ?? storedUrl });
   if (!resolved.reachable) {
-    handleCliError(new Error(formatUnreachableServerMessage(resolved)), input.json === true, 'server_unreachable');
+    handleCliError(new CliCommandError('server_unreachable', formatUnreachableServerMessage(resolved), 1), json);
   }
-  const baseUrl = resolved.url;
-
-  const interactive = Boolean(process.stdin.isTTY && process.stdout.isTTY) && !input.json;
-  let email = input.email?.trim() || '';
-  let password = input.password || '';
-
-  if ((!email || !password) && !interactive) {
-    handleCliError(
-      new Error('Creating or managing account-level Pods requires --email and --password in non-interactive mode.'),
-      input.json === true,
-      'auth_required',
-    );
+  try {
+    return await resolveAccountSession({
+      baseUrl: resolved.url,
+      email: argv.email,
+      password: argv.password,
+      interactive: isInteractive(argv.json),
+    });
+  } catch (error) {
+    handleCliError(error, json);
   }
-
-  if (!email) {
-    console.log(`Server: ${baseUrl}`);
-    email = (await promptText('Email: ')).trim();
-    if (!email) {
-      handleCliError(new Error('Email is required.'), input.json === true, 'missing_email');
-    }
-  }
-  if (!password) {
-    password = await promptPassword('Password: ');
-    if (!password) {
-      handleCliError(new Error('Password is required.'), input.json === true, 'missing_password');
-    }
-  }
-
-  const token = await login(email, password, baseUrl);
-  if (!token) {
-    handleCliError(new Error(`Sign-in failed for ${baseUrl}. Check your email and password.`), input.json === true, 'auth_failed');
-  }
-  return { baseUrl, token };
 }
 
 const podCreateCommand: CommandModule<PodArgs, PodCreateArgs> = {
@@ -82,34 +61,76 @@ const podCreateCommand: CommandModule<PodArgs, PodCreateArgs> = {
       .positional('name', { type: 'string', demandOption: true, description: 'New Pod name' })
       .option('email', { type: 'string', description: 'Account email (prompts if omitted)' })
       .option('password', { type: 'string', description: 'Account password (prompts if omitted)' })
+      .option('switch', { type: 'boolean', description: 'Switch the CLI to the new Pod (asks when interactive; --no-switch skips)' })
       .option('json', { type: 'boolean', default: false, description: 'Output JSON envelope' }),
   handler: async (argv) => {
+    const json = argv.json === true;
     const creds = loadCredentials();
-    const { baseUrl, token } = await resolveAccountSession({
-      explicitUrl: argv.url,
-      storedUrl: creds?.url,
-      email: argv.email,
-      password: argv.password,
-      json: argv.json,
-    });
-
-    const data = await getAccountData(token, baseUrl);
-    if (!data?.controls.pod) {
-      handleCliError(new Error(`Server at ${baseUrl} does not expose a Pod creation endpoint.`), argv.json === true, 'pod_create_unsupported');
+    const session = await openAccountSession(argv, creds?.url);
+    const { baseUrl, token, data } = session;
+    if (!data.controls.pod) {
+      handleCliError(new CliCommandError('pod_create_unsupported', `Server at ${baseUrl} does not expose a Pod creation endpoint.`, 1), json);
     }
 
-    const result = await createPod(token, data.controls.pod, argv.name);
-    if (!result) {
-      handleCliError(new Error(`Failed to create Pod "${argv.name}".`), argv.json === true, 'pod_create_failed');
+    const created = await createAccountPod(token, data.controls.pod, argv.name);
+    if (!created.ok) {
+      handleCliError(podCreateFailureError(created, baseUrl, argv.name), json);
+    }
+    const result = created.value;
+
+    // Ask only in an interactive terminal; scripts opt in with --switch.
+    const asking = argv.switch === undefined && isInteractive(argv.json);
+    let switchNow = argv.switch === true;
+    if (asking) {
+      console.log('Pod created:');
+      console.log(`  Pod URL: ${result.podUrl}`);
+      console.log(`  WebID:   ${result.webId}`);
+      switchNow = await promptConfirm('Switch the CLI to the new Pod now?', true);
     }
 
-    if (argv.json) {
-      writeJsonResult(result);
+    let credentialsPath: string | undefined;
+    let switchError: unknown;
+    if (switchNow) {
+      try {
+        if (!data.controls.clientCredentials) {
+          throw new CliCommandError('credentials_unsupported', `Server at ${baseUrl} does not expose a client credentials endpoint, cannot switch to the new Pod.`, 1);
+        }
+        const issued = await issueCliCredentials({
+          baseUrl,
+          token,
+          credentialsEndpoint: data.controls.clientCredentials,
+          webId: result.webId,
+          podRoot: result.podUrl,
+          accountWebIds: Object.keys(data.webIds),
+        });
+        credentialsPath = issued.credentialsPath;
+      } catch (error) {
+        // The Pod already exists; surface the failed switch after reporting the Pod.
+        switchError = error;
+      }
+    }
+    const switched = switchNow && !switchError;
+
+    if (json) {
+      if (switchError) handleCliError(switchError, true);
+      writeJsonResult({ ...result, switched, credentialsPath });
       return;
     }
-    console.log('Pod created:');
-    console.log(`  Pod URL: ${result.podUrl}`);
-    console.log(`  WebID:   ${result.webId}`);
+    if (!asking) {
+      console.log('Pod created:');
+      console.log(`  Pod URL: ${result.podUrl}`);
+      console.log(`  WebID:   ${result.webId}`);
+    }
+    if (switchError) {
+      handleCliError(switchError, false);
+    }
+    if (switched) {
+      console.log(`\nSwitched the CLI to the new Pod. Credentials saved to ${credentialsPath}.`);
+    } else if (!asking) {
+      console.log('\nTo use it, run again with --switch, or `xpod login --web-id <WebID>`.');
+    } else {
+      console.log('\nNot switched. To use it later: `xpod login --web-id <WebID>`.');
+    }
   },
 };
 
@@ -153,18 +174,7 @@ const podListCommand: CommandModule<PodArgs, PodAuthArgs> = {
       handleCliError(new Error('Not signed in. Run `xpod login` first.'), argv.json === true, 'auth_required');
     }
 
-    const { baseUrl, token } = await resolveAccountSession({
-      explicitUrl: argv.url,
-      storedUrl: creds?.url,
-      email: argv.email,
-      password: argv.password,
-      json: argv.json,
-    });
-
-    const data = await getAccountData(token, baseUrl);
-    if (!data) {
-      handleCliError(new Error('Failed to read account information.'), argv.json === true, 'account_read_failed');
-    }
+    const { baseUrl, data } = await openAccountSession(argv, creds?.url);
 
     const podEntries = Object.entries(data.pods);
     if (argv.json) {

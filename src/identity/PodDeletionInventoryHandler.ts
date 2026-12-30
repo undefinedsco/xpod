@@ -17,7 +17,7 @@ export class PodDeletionInventoryHandler extends JsonInteractionHandler implemen
         else if (input.accountId && await this.lifecycle.canAuthorizeDeletion(storageUrl, podId, input.accountId)) { podDeletionAuthorizationControls[storageUrl] = control; }
       }
     }
-    return { ...result, json: { ...result.json, podDeletionControls, podDeletionAuthorizationControls } };
+    return { ...result, json: { ...result.json, storageRoot: this.lifecycle.storageRoot, podDeletionControls, podDeletionAuthorizationControls } };
   }
   public override async canHandle(input: JsonInteractionHandlerInput): Promise<void> { await this.source.canHandle(input); }
   public async handle(input: JsonInteractionHandlerInput): Promise<JsonRepresentation> {

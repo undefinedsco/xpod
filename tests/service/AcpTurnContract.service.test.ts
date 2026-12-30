@@ -2,7 +2,7 @@ import * as path from 'node:path';
 import * as fs from 'node:fs';
 import { afterAll, describe, it, expect, vi } from 'vitest';
 import { AcpRunner } from '../../src/api/chatkit/runtime/AcpRunner';
-import { AcpAgentRuntime, type AcpPermissionBridge, type AcpPermissionRequest } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
+import { AcpAgentRuntime, OWNER_PERMISSION_WAIT_MS, type AcpPermissionBridge, type AcpPermissionRequest } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
 import { sanitizeRuntimeEnv } from '../../src/runtime/safe-env';
 import type { AgentRuntimeEvent } from '../../src/api/runs/AgentRuntimeTypes';
 import { AgentProcessSupervisor, type AgentProcessPolicy } from '../../src/api/runs/AgentProcessSupervisor';
@@ -439,6 +439,47 @@ describe('ACP turn and permission contract', () => {
     expect(responseWritten).toHaveBeenCalledWith(seen[0], { outcome: 'selected', optionId: 'allow_once' });
   }, 20_000);
 
+  it('keeps the turn for as long as its permission request may wait for the owner', async () => {
+    const timers = vi.spyOn(globalThis, 'setTimeout');
+    let waits: unknown[] = [];
+    const runtime = new AcpAgentRuntime({ permissionBridge: {
+      requestPermission: async () => {
+        waits = timers.mock.calls.map(([ , ms ]) => ms);
+        return { outcome: 'selected', optionId: 'allow_once' };
+      },
+    } });
+    try {
+      await collect(runtime, { threadId: 'thread-permission-wait', prompt: 'hello', config: runnerConfig('acp-permission-agent.js') });
+    } finally {
+      timers.mockRestore();
+    }
+    expect(waits.at(-1)).toBeGreaterThan(OWNER_PERMISSION_WAIT_MS);
+  }, 20_000);
+
+  it('gives the bridge the tool call state announced before an id-only permission request', async () => {
+    const seen: AcpPermissionRequest[] = [];
+    const bridge: AcpPermissionBridge = {
+      requestPermission: async (request) => {
+        seen.push(request);
+        return { outcome: 'selected', optionId: 'reject_once' };
+      },
+    };
+    const runtime = new AcpAgentRuntime({ permissionBridge: bridge });
+    await collect(runtime, {
+      threadId: 'thread-permission-announced',
+      prompt: 'hello',
+      config: runnerConfig('acp-permission-agent.js', [ 'announced-tool-call' ]),
+    });
+
+    expect(seen).toHaveLength(1);
+    expect(seen[0].toolCall).toEqual({
+      toolCallId: 'call_fixture_1', title: 'bash', kind: 'other', status: 'in_progress', rawInput: { command: 'git status' },
+    });
+    // The agent's own words before the request, marked as runtime-observed rather than agent-supplied fields.
+    expect(seen[0].recentAgentText).toBe('I will check the repository status.');
+    expect(seen[0].workspaceRoots).toBeUndefined();
+  }, 20_000);
+
   it('turns a rejecting bridge into the official reject outcome, not a grant', async () => {
     const bridge: AcpPermissionBridge = {
       requestPermission: () => ({ outcome: 'selected', optionId: 'reject_once' }),
@@ -473,13 +514,19 @@ describe('ACP turn and permission contract', () => {
   it('cancels a caller-aborted turn via session/cancel and reports a distinguishable cancellation', async () => {
     const runtime = new AcpAgentRuntime({ cancelGraceMs: 1_000 });
     const controller = new AbortController();
-    setTimeout(() => controller.abort(), 150);
+    // An abort during the handshake is a silent cancellation by design, so only
+    // abort once the agent has the prompt; a fixed delay races process startup.
+    const promptFile = path.join(testDataDir, 'caller-abort-prompt.marker');
+    fs.mkdirSync(testDataDir, { recursive: true });
+    fs.rmSync(promptFile, { force: true });
+    const aborting = waitFor(() => fs.existsSync(promptFile), 15_000).then(() => controller.abort());
     const events = await collect(runtime, {
       threadId: 'thread-abort',
       prompt: 'hello',
-      config: runnerConfig('acp-slow-agent.js', [ 'silent' ], { idleMs: 10_000 }),
+      config: runnerConfig('acp-slow-agent.js', [ 'silent', promptFile ], { idleMs: 10_000 }),
       signal: controller.signal,
     });
+    await aborting;
 
     const errors = events.filter((event) => event.type === 'error').map((event) => (event as any).message as string);
     expect(errors).toHaveLength(1);

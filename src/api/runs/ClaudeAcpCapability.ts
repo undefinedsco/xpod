@@ -22,6 +22,12 @@ export interface ReviewedClaudeAcpBundle {
    * supplies the explicit executable path instead of a sibling convention.
    */
   readonly cliSource?: 'installed';
+  /** The model the approved Claude starts with; its own default when absent. */
+  readonly model?: string;
+  /** The owner's check that must pass before every start of this Claude. */
+  readonly startCheck?: AgentExecutablePin;
+  /** The proxy this Claude connects through; the host's proxy settings when absent. */
+  readonly proxy?: string;
 }
 
 function reviewedCliSource(bundle: ReviewedClaudeAcpBundle): 'installed' | undefined {
@@ -89,6 +95,7 @@ export function claudeAcpDescriptor(bundle: ReviewedClaudeAcpBundle): AgentExecu
     args: [],
     version: { args: ['--version'], expected: version },
     companions: [{ ...cli, executable: cliPath }],
+    ...(bundle.startCheck && { startCheck: bundle.startCheck }),
   };
 }
 

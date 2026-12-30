@@ -1,6 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { Readable } from 'stream';
+import { Readable, Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { resolveColdFileBackend } from './ColdFileBackendRegistry';
+import { ColdStorageUnavailableError, type ColdFileObjectSource, type ColdFileObjects } from './ColdFileObjects';
+import { isColdFileEligible } from './coldFileEligibility';
+import type { HierarchyLockingResourceStore } from '../HierarchyLockingResourceStore';
 import { getLoggerFor } from 'global-logger-factory';
 import arrayifyStream from 'arrayify-stream';
 import { DataFactory, Parser, Writer, termToId } from 'n3';
@@ -12,6 +17,9 @@ import {
   RepresentationMetadata,
   INTERNAL_QUADS,
   FoundHttpError,
+  HttpError,
+  ConflictHttpError,
+  PreconditionFailedHttpError,
   HH,
   DC,
   NotFoundHttpError,
@@ -54,6 +62,8 @@ import type {
 import { metadataRequestContext } from '../MetadataRequestContext';
 import { isDirectDataRead } from '../ResourceReadContext';
 import { getStorageVersion, storageVersionReadContext } from '../StorageVersion';
+import { ResourceWriteLock } from '../ResourceWriteLock';
+import { BoundedReadCache, estimateQuadBytes, type ReadCacheOptions, type ReadCacheStats } from './ReadCache';
 import type { SparqlVoidOptions } from '../sparql/SubgraphQueryEngine';
 import type { SolidFsChange, SolidFsManifest } from '../../solidfs/types';
 import type { RdfSearchReconciliationIntentSink } from '../../search/RdfSearchIntentSink';
@@ -134,6 +144,9 @@ interface LocalRdfAuthorityJournalPatchDraft {
   txId?: string;
 }
 
+const localBody = DataFactory.namedNode('urn:undefineds:xpod:storage:local-body');
+const coldBodyVersion = DataFactory.namedNode('urn:undefineds:xpod:storage:cold-body-version');
+
 /**
  * MixDataAccessor - Routes data to appropriate storage based on content type
  * 
@@ -155,7 +168,12 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
   private readonly presignedRedirectEnabled: boolean;
   private readonly mirrorContainersToUnstructured: boolean;
   private readonly textSearchIndexingEnabled: boolean;
+  private readonly coldFiles?: ColdFileObjects;
+  private readonly coldBackend: string;
   private readonly rdfSearchIntentSink?: RdfSearchReconciliationIntentSink;
+  private readonly localRdfMirrorCreations = new Map<string, Promise<void>>();
+  private readonly writeLock = new ResourceWriteLock();
+  private readCache?: BoundedReadCache;
 
   constructor(
     structuredDataAccessor: DataAccessor,
@@ -167,7 +185,15 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     rdfFileMapper?: FileIdentifierMapper,
     localRdfAuthorityJournal?: LocalRdfAuthorityJournal,
     rdfSearchIntentSink?: RdfSearchReconciliationIntentSink,
+    readCacheEnabled = false,
+    coldDiskPath = process.env.XPOD_COLD_DISK_MOUNT,
   ) {
+    const coldBackend = resolveColdFileBackend({
+      coldDiskPath,
+      objectSource: unstructuredDataAccessor as DataAccessor & ColdFileObjectSource,
+    });
+    this.coldBackend = coldBackend.id;
+    this.coldFiles = coldBackend.objects;
     this.structuredDataAccessor = structuredDataAccessor;
     this.unstructuredDataAccessor = unstructuredDataAccessor;
     this.rdfFileDataAccessor = rdfFileDataAccessor;
@@ -177,6 +203,19 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     this.mirrorContainersToUnstructured = mirrorContainersToUnstructured;
     this.textSearchIndexingEnabled = textSearchIndexingEnabled;
     this.rdfSearchIntentSink = rdfSearchIntentSink;
+    this.readCache = readCacheEnabled ? new BoundedReadCache() : undefined;
+  }
+
+  public configureReadCache(options: ReadCacheOptions | false): void {
+    this.readCache = options === false ? undefined : new BoundedReadCache(options);
+  }
+
+  public getReadCacheStats(): ReadCacheStats | undefined {
+    return this.readCache?.getStats();
+  }
+
+  public invalidateReadCache(identifier: ResourceIdentifier): void {
+    this.invalidateMetadataCache(identifier);
   }
 
   /**
@@ -195,7 +234,17 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
 
   public async getData(identifier: ResourceIdentifier): Promise<Guarded<Readable>> {
     const metadata = await this.getMetadata(identifier);
+    const coldVersion = metadata.get(coldBodyVersion)?.value;
+    if (coldVersion) {
+      const cold = this.requireColdFiles();
+      const version = this.coldObjectVersion(coldVersion);
+      if (this.presignedRedirectEnabled && !isDirectDataRead() && cold.getPresignedUrl) {
+        throw new FoundHttpError(await this.withColdStorageStatus(() => cold.getPresignedUrl!(identifier.path, version, 60)));
+      }
+      return guardStream(await this.withColdStorageStatus(() => cold.get(identifier.path, version)));
+    }
     if (this.isUnstructured(metadata)) {
+      if (metadata.get(localBody)) return this.rdfFileDataAccessor.getData(identifier);
       // When presigned redirect is enabled and the unstructured accessor supports it,
       // generate a presigned URL and throw FoundHttpError to trigger a 302 redirect.
       if (this.presignedRedirectEnabled && !isDirectDataRead()) {
@@ -207,6 +256,15 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
         }
       }
       return await this.unstructuredDataAccessor.getData(identifier);
+    }
+    if (this.readCache) {
+      const cachedQuads = this.readCache.getQuads(identifier.path);
+      if (cachedQuads) {
+        return guardStream(Readable.from(cachedQuads));
+      }
+      const epoch = this.readCache.captureEpoch(identifier.path);
+      const stream = await this.structuredDataAccessor.getData(identifier);
+      return await this.readAndCacheQuads(identifier.path, stream, this.readCache, epoch);
     }
     return await this.structuredDataAccessor.getData(identifier);
   }
@@ -224,25 +282,18 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     }
 
     if (this.isByLineRdfIdentifier(identifier)) {
-      try {
-        let sourceMetadata = new RepresentationMetadata(identifier);
-        if (storageVersionReadContext.getStore()) {
-          try {
-            sourceMetadata = await this.getMetadata(identifier);
-          } catch (error) {
-            if (!NotFoundHttpError.isInstance(error)) throw error;
-            // A file awaiting indexing remains readable, but cannot supply a storage revision.
-          }
+      let sourceMetadata = new RepresentationMetadata(identifier);
+      if (storageVersionReadContext.getStore()) {
+        try {
+          sourceMetadata = await this.getMetadata(identifier);
+        } catch (error) {
+          if (!NotFoundHttpError.isInstance(error)) throw error;
+          // A file awaiting indexing remains readable, but cannot supply a storage revision.
         }
-        const metadata = await this.getLocalRdfMetadata(identifier, sourceMetadata);
-        return {
-          data: await this.rdfFileDataAccessor.getData(identifier),
-          metadata,
-        };
-      } catch (error) {
-        if (!NotFoundHttpError.isInstance(error)) {
-          throw error;
-        }
+      }
+      const document = await this.openLocalRdfFile(identifier, sourceMetadata);
+      if (document) {
+        return document;
       }
     }
 
@@ -251,18 +302,12 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
       throw new NotFoundHttpError();
     }
 
-    try {
-      return {
-        data: await this.rdfFileDataAccessor.getData(identifier),
-        metadata: await this.getLocalRdfMetadata(identifier, metadata),
-      };
-    } catch (error) {
-      if (!NotFoundHttpError.isInstance(error)) {
-        throw error;
-      }
+    const document = await this.openLocalRdfFile(identifier, metadata);
+    if (document) {
+      return document;
     }
 
-    await this.refreshLocalRdfMirror(identifier);
+    await this.createLocalRdfMirror(identifier);
 
     return {
       data: await this.rdfFileDataAccessor.getData(identifier),
@@ -281,6 +326,15 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
       return new RepresentationMetadata(cached.metadata);
     }
 
+    if (this.readCache) {
+      const sharedCached = this.readCache.getMetadata(cacheKey);
+      if (sharedCached && (!storageVersionReadContext.getStore() || getStorageVersion(sharedCached))) {
+        cache?.set(cacheKey, { kind: 'hit', metadata: new RepresentationMetadata(sharedCached) });
+        return sharedCached;
+      }
+    }
+
+    const metadataEpoch = this.readCache?.captureEpoch(cacheKey);
     try {
       const metadata = await this.structuredDataAccessor.getMetadata(identifier);
 
@@ -288,8 +342,9 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
         metadata.contentType = INTERNAL_QUADS;
       }
 
+      this.readCache?.setMetadata(cacheKey, metadata, metadataEpoch);
       cache?.set(cacheKey, { kind: 'hit', metadata: new RepresentationMetadata(metadata) });
-      return metadata;
+      return new RepresentationMetadata(metadata);
     } catch (error) {
       if (NotFoundHttpError.isInstance(error)) {
         cache?.set(cacheKey, { kind: 'miss' });
@@ -307,11 +362,13 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     identifier: ResourceIdentifier,
     metadata: RepresentationMetadata,
   ): Promise<void> {
-    if (this.mirrorContainersToUnstructured && this.isUnstructured(metadata)) {
-      await this.unstructuredDataAccessor.writeContainer(identifier, metadata);
-    }
-    await this.structuredDataAccessor.writeContainer(identifier, metadata);
-    this.invalidateMetadataCache(identifier);
+    await this.writeLock.withLock(identifier.path, async () => {
+      if (this.mirrorContainersToUnstructured && this.isUnstructured(metadata)) {
+        await this.unstructuredDataAccessor.writeContainer(identifier, metadata);
+      }
+      await this.structuredDataAccessor.writeContainer(identifier, metadata);
+      this.invalidateMetadataCache(identifier);
+    });
   }
 
   public async writeDocument(
@@ -319,19 +376,52 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     data: Guarded<Readable>,
     metadata: RepresentationMetadata,
   ): Promise<void> {
-    if (this.isUnstructured(metadata)) {
-      await this.writeUnstructuredDocument(identifier, data, metadata);
+    await this.writeLock.withLock(identifier.path, async () => {
+      if (metadata.get(coldBodyVersion) || metadata.get(localBody)) {
+        metadata = new RepresentationMetadata(metadata);
+        metadata.removeAll(coldBodyVersion);
+        metadata.removeAll(localBody);
+      }
+      const previous = await this.readExistingMetadata(identifier);
+      const coldVersion = previous?.get(coldBodyVersion)?.value;
+      const eligible = this.isUnstructured(metadata) && isColdFileEligible(identifier.path, metadata.contentType);
+      if (this.coldFiles && eligible && (!previous || coldVersion)) {
+        await this.withColdStorageStatus(() => this.writeColdDocument(identifier, data, metadata, coldVersion));
+        return;
+      }
+      if (coldVersion) {
+        throw new ConflictHttpError('Change the storage placement before replacing a cold file with a different resource type');
+      }
+      if (this.isUnstructured(metadata)) {
+        const local = previous?.get(localBody)
+          || (!previous && this.coldFiles && this.unstructuredDataAccessor !== this.rdfFileDataAccessor);
+        if (local) {
+          metadata = new RepresentationMetadata(metadata);
+          metadata.set(localBody, DataFactory.literal('true'));
+        }
+        await this.writeUnstructuredDocument(
+          identifier, data, metadata, local ? this.rdfFileDataAccessor : this.unstructuredDataAccessor,
+        );
+        this.invalidateMetadataCache(identifier);
+        return;
+      }
+      await this.writeRdfDocument(identifier, data, metadata);
       this.invalidateMetadataCache(identifier);
-      return;
-    }
-    await this.writeRdfDocument(identifier, data, metadata);
-    this.invalidateMetadataCache(identifier);
+    });
   }
 
   public async writeMetadata(identifier: ResourceIdentifier, metadata: RepresentationMetadata): Promise<void> {
-    // Metadata always goes to structured storage
-    await this.structuredDataAccessor.writeMetadata(identifier, metadata);
-    this.invalidateMetadataCache(identifier);
+    await this.writeLock.withLock(identifier.path, async () => {
+      const previous = await this.readExistingMetadata(identifier);
+      for (const predicate of [coldBodyVersion, localBody]) {
+        metadata.removeAll(predicate);
+        const value = previous?.get(predicate);
+        if (value?.termType === 'Literal') metadata.set(predicate, value);
+      }
+      // Metadata always goes to structured storage
+      await this.structuredDataAccessor.writeMetadata(identifier, metadata);
+      this.invalidateMetadataCache(identifier);
+    });
   }
 
   /** Sweep graph-only provisioning facts after resource/source lifecycle deletion. */
@@ -342,31 +432,49 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     if (!accessor.deletePodRdfGraphs) {
       throw new Error('Structured accessor does not support Pod-scoped graph cleanup');
     }
-    await accessor.deletePodRdfGraphs(identifier);
-    this.invalidateMetadataCache(identifier);
+    await this.writeLock.withLock(identifier.path, async () => {
+      await accessor.deletePodRdfGraphs!(identifier);
+      this.readCache?.invalidatePrefix(identifier.path);
+      this.invalidateMetadataCache(identifier);
+    });
   }
 
   public async deleteResource(identifier: ResourceIdentifier): Promise<void> {
-    const metadata = await this.getMetadata(identifier);
-    
-    // RDF by-line resources are mirrored to local file storage so shell tools
-    // can operate on real files; remove that mirror together with the index.
-    if (this.isLocalMirroredRdf(identifier, metadata)) {
-      await this.deleteRdfFileResourceIfPresent(identifier);
-      // Blob writes may have created a separate object-store container marker,
-      // even though the container's authoritative metadata is RDF.
-      if (isContainerIdentifier(identifier) && this.unstructuredDataAccessor !== this.rdfFileDataAccessor) {
-        await this.deleteUnstructuredResourceIfPresent(identifier);
+    await this.writeLock.withLock(identifier.path, async () => {
+      const metadata = await this.getMetadata(identifier);
+
+      const version = metadata.get(coldBodyVersion)?.value;
+      if (version) {
+        const coldFiles = this.requireColdFiles();
+        const objectVersion = this.coldObjectVersion(version);
+        await this.structuredDataAccessor.deleteResource(identifier);
+        this.invalidateMetadataCache(identifier);
+        await coldFiles.delete(identifier.path, objectVersion).catch((error: unknown) => {
+          this.logger.error(`Unable to reclaim deleted cold body for ${identifier.path}: ${error}`);
+        });
+        return;
       }
-      await this.deleteSearchIndexes(identifier);
-    } else if (this.isUnstructured(metadata)) {
-      await this.deleteUnstructuredResourceIfPresent(identifier);
-      await this.deleteSearchIndexes(identifier);
-    }
-    
-    // Always delete from structured storage (contains metadata)
-    await this.structuredDataAccessor.deleteResource(identifier);
-    this.invalidateMetadataCache(identifier);
+
+      // RDF by-line resources are mirrored to local file storage so shell tools
+      // can operate on real files; remove that mirror together with the index.
+      if (this.isLocalMirroredRdf(identifier, metadata)) {
+        await this.deleteRdfFileResourceIfPresent(identifier);
+        // Blob writes may have created a separate object-store container marker,
+        // even though the container's authoritative metadata is RDF.
+        if (isContainerIdentifier(identifier) && this.unstructuredDataAccessor !== this.rdfFileDataAccessor) {
+          await this.deleteUnstructuredResourceIfPresent(identifier);
+        }
+        await this.deleteSearchIndexes(identifier);
+      } else if (this.isUnstructured(metadata)) {
+        if (metadata.get(localBody)) await this.deleteRdfFileResourceIfPresent(identifier);
+        else await this.deleteUnstructuredResourceIfPresent(identifier);
+        await this.deleteSearchIndexes(identifier);
+      }
+
+      // Always delete from structured storage (contains metadata)
+      await this.structuredDataAccessor.deleteResource(identifier);
+      this.invalidateMetadataCache(identifier);
+    });
   }
 
   /** Whether this document can commit a direct native source-file update. */
@@ -392,15 +500,29 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
         { code: 'rdf.sparql.update_authority_required' },
       );
     }
-    const prepared = await this.prepareRdfSparqlUpdate(query, baseIri, accessScope, options);
-    const writtenIdentifiers = await this.executePreparedRdfSparqlUpdate(
-      prepared,
-      baseIri,
-      accessScope,
-    );
-    for (const writtenIdentifier of writtenIdentifiers) {
-      this.invalidateMetadataCache(writtenIdentifier);
-    }
+    await this.writeLock.withLock(baseIri, async () => {
+      const prepared = await this.prepareRdfSparqlUpdate(query, baseIri, accessScope, options);
+      const extraLockKeys = prepared.graphs
+        .map((graph) => graph.sourceUri)
+        .filter((uri) => uri !== baseIri);
+      const runUpdate = async (): Promise<ResourceIdentifier[]> => {
+        const writtenIdentifiers = await this.executePreparedRdfSparqlUpdate(
+          prepared,
+          baseIri,
+          accessScope,
+        );
+        for (const writtenIdentifier of writtenIdentifiers) {
+          this.invalidateMetadataCache(writtenIdentifier);
+        }
+        this.invalidateMetadataCache({ path: baseIri });
+        return writtenIdentifiers;
+      };
+      if (extraLockKeys.length > 0) {
+        await this.writeLock.withLocks(extraLockKeys, runUpdate);
+      } else {
+        await runUpdate();
+      }
+    });
   }
 
   private async prepareRdfSparqlUpdate(
@@ -531,39 +653,48 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     }
   }
 
-  private async writeLocalRdfAuthority(identifier: ResourceIdentifier, quads: Quad[]): Promise<void> {
+  private async writeLocalRdfAuthority(
+    identifier: ResourceIdentifier,
+    quads: Quad[],
+    serialized?: string,
+  ): Promise<string> {
     await this.ensureRdfFileParentContainers(identifier);
+    const text = serialized ?? await this.serializeQuadsForLocalFile(identifier, quads);
     await this.rdfFileDataAccessor.writeDocument(
       identifier,
-      guardStream(Readable.from([ await this.serializeQuadsForLocalFile(identifier, quads) ])),
+      guardStream(Readable.from([ text ])),
       this.createLocalRdfMetadata(identifier, new RepresentationMetadata(identifier)),
     );
+    return text;
   }
 
   private async writeLocalRdfAuthorityPatches(patches: LocalRdfAuthorityPatch[]): Promise<void> {
-    const applied: LocalRdfAuthorityPatch[] = [];
+    const applied: Array<{ patch: LocalRdfAuthorityPatch; authorityQuads: Quad[]; serializedText: string }> = [];
     const journalPatches: LocalRdfAuthorityJournalPatch[] = [];
     const journalDrafts = await this.prepareLocalRdfAuthorityJournalPatches(patches);
     try {
       for (let index = 0; index < patches.length; index += 1) {
         const patch = patches[index];
         const authorityQuads = patch.nextQuads.map((quad) => this.toDefaultGraphQuad(quad));
-        await this.writeLocalRdfAuthority(patch.identifier, authorityQuads);
-        applied.push(patch);
+        const serializedText = await this.writeLocalRdfAuthority(patch.identifier, authorityQuads);
+        applied.push({ patch, authorityQuads, serializedText });
         const operation = await this.recordLocalRdfAuthorityJournalPatch(journalDrafts[index]);
         if (operation) {
           journalPatches.push({ patch, operation });
         }
       }
 
-      for (const patch of applied) {
-        const authorityQuads = patch.nextQuads.map((quad) => this.toDefaultGraphQuad(quad));
-        await this.writeStructuredRdfIndex(patch.identifier, authorityQuads, new RepresentationMetadata(patch.identifier));
+      for (const entry of applied) {
+        await this.writeStructuredRdfIndex(
+          entry.patch.identifier,
+          entry.authorityQuads,
+          new RepresentationMetadata(entry.patch.identifier),
+        );
         await this.syncTextSearchIndex(
-          patch.identifier,
-          await this.serializeQuadsForLocalFile(patch.identifier, authorityQuads),
+          entry.patch.identifier,
+          entry.serializedText,
           {},
-          authorityQuads,
+          entry.authorityQuads,
         );
       }
 
@@ -572,7 +703,7 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
       }
     } catch (error) {
       await this.markLocalRdfAuthorityJournalFailure(journalPatches, error);
-      const rollbackFailures = await this.rollbackLocalRdfAuthorityPatches(applied);
+      const rollbackFailures = await this.rollbackLocalRdfAuthorityPatches(applied.map((entry) => entry.patch));
       if (rollbackFailures.length === 0) {
         await this.markLocalRdfAuthorityRollbackComplete(journalPatches, error);
       }
@@ -692,11 +823,11 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
       try {
         if (patch.previousExists) {
           const authorityQuads = patch.previousQuads.map((quad) => this.toDefaultGraphQuad(quad));
-          await this.writeLocalRdfAuthority(patch.identifier, authorityQuads);
+          const serializedText = await this.writeLocalRdfAuthority(patch.identifier, authorityQuads);
           await this.writeStructuredRdfIndex(patch.identifier, authorityQuads, new RepresentationMetadata(patch.identifier));
           await this.syncTextSearchIndex(
             patch.identifier,
-            await this.serializeQuadsForLocalFile(patch.identifier, authorityQuads),
+            serializedText,
             {},
             authorityQuads,
           );
@@ -749,61 +880,65 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
       throw new Error(`Cannot sync non RDF document into RDF index: ${identifier.path}`);
     }
 
-    const source = data ?? await this.rdfFileDataAccessor.getData(identifier);
-    const localContentType = contentType ?? this.localRdfContentType(identifier);
-    const text = await this.readStreamText(source);
-    const targetPath = data && options?.sourcePath && this.rdfFileMapper
-      ? (await this.rdfFileMapper.mapUrlToFilePath(identifier, false, localContentType)).filePath
-      : undefined;
-    const readsAuthority = targetPath && path.resolve(targetPath) === path.resolve(options!.sourcePath!);
-    if (data && !readsAuthority) {
-      await this.ensureRdfFileParentContainers(identifier);
-      const localMetadata = this.createLocalRdfMetadata(identifier, new RepresentationMetadata(identifier));
-      localMetadata.contentType = localContentType;
-      await this.rdfFileDataAccessor.writeDocument(
-        identifier,
-        guardStream(Readable.from([ text ])),
-        localMetadata,
-      );
-    }
-    const quads = await this.parseLocalRdf(identifier, text, localContentType);
-    let metadata: RepresentationMetadata;
-    try {
-      metadata = await this.structuredDataAccessor.getMetadata(identifier);
-    } catch (error) {
-      if (!NotFoundHttpError.isInstance(error)) throw error;
-      metadata = new RepresentationMetadata(identifier);
-    }
-    const fileMetadata = await this.getExistingLocalRdfMetadata(identifier);
-    const modified = fileMetadata.get(DC.terms.modified)?.value;
-    const modifiedAt = modified ? new Date(modified) : undefined;
-    await this.writeStructuredRdfIndex(identifier, quads, metadata, {
-      ...options,
-      contentType: localContentType,
-      ...(modifiedAt && Number.isFinite(modifiedAt.getTime()) ? { modifiedAt } : {}),
+    await this.writeLock.withLock(identifier.path, async () => {
+      const source = data ?? await this.rdfFileDataAccessor.getData(identifier);
+      const localContentType = contentType ?? this.localRdfContentType(identifier);
+      const text = await this.readStreamText(source);
+      const targetPath = data && options?.sourcePath && this.rdfFileMapper
+        ? (await this.rdfFileMapper.mapUrlToFilePath(identifier, false, localContentType)).filePath
+        : undefined;
+      const readsAuthority = targetPath && path.resolve(targetPath) === path.resolve(options!.sourcePath!);
+      if (data && !readsAuthority) {
+        await this.ensureRdfFileParentContainers(identifier);
+        const localMetadata = this.createLocalRdfMetadata(identifier, new RepresentationMetadata(identifier));
+        localMetadata.contentType = localContentType;
+        await this.rdfFileDataAccessor.writeDocument(
+          identifier,
+          guardStream(Readable.from([ text ])),
+          localMetadata,
+        );
+      }
+      const quads = await this.parseLocalRdf(identifier, text, localContentType);
+      let metadata: RepresentationMetadata;
+      try {
+        metadata = await this.structuredDataAccessor.getMetadata(identifier);
+      } catch (error) {
+        if (!NotFoundHttpError.isInstance(error)) throw error;
+        metadata = new RepresentationMetadata(identifier);
+      }
+      const fileMetadata = await this.getExistingLocalRdfMetadata(identifier);
+      const modified = fileMetadata.get(DC.terms.modified)?.value;
+      const modifiedAt = modified ? new Date(modified) : undefined;
+      await this.writeStructuredRdfIndex(identifier, quads, metadata, {
+        ...options,
+        contentType: localContentType,
+        ...(modifiedAt && Number.isFinite(modifiedAt.getTime()) ? { modifiedAt } : {}),
+      });
+      await this.syncTextSearchIndex(identifier, text, {
+        ...options,
+        contentType: localContentType,
+      }, quads);
+      this.invalidateMetadataCache(identifier);
     });
-    await this.syncTextSearchIndex(identifier, text, {
-      ...options,
-      contentType: localContentType,
-    }, quads);
-    this.invalidateMetadataCache(identifier);
   }
 
   public async deleteLocalRdfIndex(identifier: ResourceIdentifier): Promise<void> {
-    try {
-      const sourceScopedAccessor = this.sourceScopedStructuredAccessor();
-      if (sourceScopedAccessor) {
-        await sourceScopedAccessor.deleteRdfSourceDocument(identifier);
-      } else {
-        await this.structuredDataAccessor.deleteResource(identifier);
+    await this.writeLock.withLock(identifier.path, async () => {
+      try {
+        const sourceScopedAccessor = this.sourceScopedStructuredAccessor();
+        if (sourceScopedAccessor) {
+          await sourceScopedAccessor.deleteRdfSourceDocument(identifier);
+        } else {
+          await this.structuredDataAccessor.deleteResource(identifier);
+        }
+        await this.deleteSearchIndexes(identifier);
+        this.invalidateMetadataCache(identifier);
+      } catch (error) {
+        if (!NotFoundHttpError.isInstance(error)) {
+          throw error;
+        }
       }
-      await this.deleteSearchIndexes(identifier);
-      this.invalidateMetadataCache(identifier);
-    } catch (error) {
-      if (!NotFoundHttpError.isInstance(error)) {
-        throw error;
-      }
-    }
+    });
   }
 
   public async moveLocalRdfIndex(
@@ -811,21 +946,23 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     nextIdentifier: ResourceIdentifier,
     options: LocalRdfMoveOptions = {},
   ): Promise<number> {
-    const sourceScopedAccessor = this.sourceScopedStructuredAccessor();
-    if (!sourceScopedAccessor?.moveRdfSourceDocument) {
-      return 0;
-    }
+    return this.writeLock.withLocks([previousIdentifier.path, nextIdentifier.path], async () => {
+      const sourceScopedAccessor = this.sourceScopedStructuredAccessor();
+      if (!sourceScopedAccessor?.moveRdfSourceDocument) {
+        return 0;
+      }
 
-    const moved = await sourceScopedAccessor.moveRdfSourceDocument(
-      options.previousSource ?? previousIdentifier.path,
-      this.rdfSourceInput(nextIdentifier, options),
-    );
-    if (moved > 0) {
-      await this.moveSearchIndexes(previousIdentifier, nextIdentifier, options, sourceScopedAccessor);
-      this.invalidateMetadataCache(previousIdentifier);
-      this.invalidateMetadataCache(nextIdentifier);
-    }
-    return moved;
+      const moved = await sourceScopedAccessor.moveRdfSourceDocument(
+        options.previousSource ?? previousIdentifier.path,
+        this.rdfSourceInput(nextIdentifier, options),
+      );
+      if (moved > 0) {
+        await this.moveSearchIndexes(previousIdentifier, nextIdentifier, options, sourceScopedAccessor);
+        this.invalidateMetadataCache(previousIdentifier);
+        this.invalidateMetadataCache(nextIdentifier);
+      }
+      return moved;
+    });
   }
 
   private async writeRdfDocument(
@@ -906,6 +1043,60 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     }
 
     await this.structuredDataAccessor.writeDocument(identifier, guardStream(Readable.from(quads)), structuredMetadata);
+  }
+
+  /** Open the local RDF file, or return undefined when it does not exist yet. */
+  private async openLocalRdfFile(
+    identifier: ResourceIdentifier,
+    sourceMetadata: RepresentationMetadata,
+  ): Promise<LocalRdfDocument | undefined> {
+    let document: LocalRdfDocument | undefined;
+    try {
+      const metadata = await this.getLocalRdfMetadata(identifier, sourceMetadata);
+      document = { data: await this.rdfFileDataAccessor.getData(identifier), metadata };
+    } catch (error) {
+      if (!NotFoundHttpError.isInstance(error)) {
+        throw error;
+      }
+    }
+
+    const creation = this.localRdfMirrorCreations.get(identifier.path);
+    if (!creation) {
+      return document;
+    }
+    // Another first read is still writing this file: what was opened here can be empty or partial.
+    document?.data.destroy();
+    // The first read reports its own failure; this one then retries the creation itself.
+    await creation.catch(() => undefined);
+    return this.openLocalRdfFile(identifier, sourceMetadata);
+  }
+
+  /**
+   * Create a missing mirror once for all concurrent first reads. Reads only share a read lock, and the
+   * file is not written atomically, so a second writer would truncate it under a reader. For an ACR that
+   * reads as a document without policies and denies the Pod owner.
+   */
+  private async createLocalRdfMirror(identifier: ResourceIdentifier): Promise<void> {
+    let creation = this.localRdfMirrorCreations.get(identifier.path);
+    if (!creation) {
+      creation = this.refreshMissingLocalRdfMirror(identifier)
+        .finally(() => this.localRdfMirrorCreations.delete(identifier.path));
+      this.localRdfMirrorCreations.set(identifier.path, creation);
+    }
+    await creation;
+  }
+
+  private async refreshMissingLocalRdfMirror(identifier: ResourceIdentifier): Promise<void> {
+    try {
+      // An earlier creation can have finished after this read found no file.
+      (await this.rdfFileDataAccessor.getData(identifier)).destroy();
+      return;
+    } catch (error) {
+      if (!NotFoundHttpError.isInstance(error)) {
+        throw error;
+      }
+    }
+    await this.refreshLocalRdfMirror(identifier);
   }
 
   private async refreshLocalRdfMirror(identifier: ResourceIdentifier): Promise<void> {
@@ -1234,6 +1425,145 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
       .join('');
   }
 
+  /** Internal maintenance operation. The caller must supply the active Pod store. */
+  public async migrateToColdStorage(
+    store: Pick<HierarchyLockingResourceStore, 'withMutationLocks'>,
+    identifier: ResourceIdentifier,
+    expectedVersion: string,
+  ): Promise<void> {
+    await this.withColdStorageStatus(() => store.withMutationLocks(identifier, () =>
+      this.writeLock.withLock(identifier.path, async () => {
+        const metadata = await this.structuredDataAccessor.getMetadata(identifier);
+        if (getStorageVersion(metadata) !== expectedVersion) {
+          throw new PreconditionFailedHttpError('Resource changed before cold storage migration');
+        }
+        if (metadata.get(coldBodyVersion)) return;
+        if (!this.isUnstructured(metadata) || !isColdFileEligible(identifier.path, metadata.contentType)) {
+          throw new ConflictHttpError('Resource is not eligible for cold storage');
+        }
+        const cold = this.requireColdFiles();
+        const source = metadata.get(localBody) ? this.rdfFileDataAccessor : this.unstructuredDataAccessor;
+        const original = await source.getData(identifier);
+        const hash = createHash('sha256');
+        const measured = new Transform({
+          transform(chunk: Buffer, _encoding, callback): void {
+            hash.update(chunk);
+            callback(null, chunk);
+          },
+        });
+        const version = await this.uploadColdBody(cold, identifier.path, original, measured);
+        try {
+          const copied = await cold.get(identifier.path, version);
+          const copiedHash = createHash('sha256');
+          for await (const chunk of copied) copiedHash.update(chunk);
+          if (hash.digest('hex') !== copiedHash.digest('hex')) {
+            throw new Error('Cold storage copy verification failed');
+          }
+        } catch (error) {
+          await cold.delete(identifier.path, version).catch((cleanupError: unknown) => {
+            this.logger.error(`Unable to reclaim unverified copy for ${identifier.path}: ${cleanupError}`);
+          });
+          throw error;
+        }
+        const next = new RepresentationMetadata(metadata);
+        next.removeAll(localBody);
+        next.set(coldBodyVersion, DataFactory.literal(`${this.coldBackend}:${version}`));
+        await this.structuredDataAccessor.writeMetadata(identifier, next);
+        this.invalidateMetadataCache(identifier);
+        await source.deleteResource(identifier).catch((error: unknown) => {
+          this.logger.error(`Unable to reclaim migrated body for ${identifier.path}: ${error}`);
+        });
+      }),
+    ));
+  }
+
+  private async uploadColdBody(
+    backend: ColdFileObjects,
+    resource: string,
+    source: Readable,
+    measured: Transform,
+  ): Promise<string> {
+    const pumping = pipeline(source, measured);
+    const uploading = backend.put(resource, measured).catch((error: unknown) => {
+      measured.destroy();
+      throw error;
+    });
+    const [upload, transfer] = await Promise.allSettled([uploading, pumping]);
+    if (upload.status === 'rejected') throw upload.reason;
+    if (transfer.status === 'rejected') {
+      await backend.delete(resource, upload.value).catch((error: unknown) => {
+        this.logger.error(`Unable to reclaim incomplete cold body for ${resource}: ${error}`);
+      });
+      throw transfer.reason;
+    }
+    return upload.value;
+  }
+
+  private async withColdStorageStatus<T>(operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation();
+    } catch (error) {
+      if (error instanceof ColdStorageUnavailableError) {
+        throw new HttpError(503, 'ServiceUnavailableHttpError', error.message, { cause: error });
+      }
+      throw error;
+    }
+  }
+
+  private coldObjectVersion(pointer: string): string {
+    const prefix = `${this.coldBackend}:`;
+    if (!pointer.startsWith(prefix)) {
+      throw new HttpError(503, 'ServiceUnavailableHttpError', 'The configured cold storage backend differs from the authoritative backend');
+    }
+    return pointer.slice(prefix.length);
+  }
+
+  private requireColdFiles(): ColdFileObjects {
+    if (!this.coldFiles) throw new HttpError(503, 'ServiceUnavailableHttpError', 'The authoritative cold storage backend is unavailable');
+    return this.coldFiles;
+  }
+
+  private async readExistingMetadata(identifier: ResourceIdentifier): Promise<RepresentationMetadata | undefined> {
+    const cached = this.readCache?.getMetadata(identifier.path);
+    if (cached) {
+      return cached;
+    }
+    try {
+      return await this.structuredDataAccessor.getMetadata(identifier);
+    } catch (error) {
+      if (NotFoundHttpError.isInstance(error)) return undefined;
+      throw error;
+    }
+  }
+
+  private async writeColdDocument(
+    identifier: ResourceIdentifier,
+    data: Guarded<Readable>,
+    metadata: RepresentationMetadata,
+    previousVersion?: string,
+  ): Promise<void> {
+    const coldFiles = this.requireColdFiles();
+    const priorObject = previousVersion && this.coldObjectVersion(previousVersion);
+    let size = 0;
+    const measured = new Transform({
+      transform(chunk: Buffer, _encoding, callback): void {
+        size += chunk.length;
+        callback(null, chunk);
+      },
+    });
+    const version = await this.uploadColdBody(coldFiles, identifier.path, data, measured);
+    const next = new RepresentationMetadata(metadata);
+    next.set(coldBodyVersion, DataFactory.literal(`${this.coldBackend}:${version}`));
+    next.set(POSIX.terms.size, toLiteral(size, XSD.terms.integer), SOLID_META.terms.ResponseMetadata);
+    await this.structuredDataAccessor.writeMetadata(identifier, next);
+    this.invalidateMetadataCache(identifier);
+    if (priorObject) {
+      await coldFiles.delete(identifier.path, priorObject).catch((error: unknown) => {
+        this.logger.error(`Unable to reclaim replaced cold body for ${identifier.path}: ${error}`);
+      });
+    }
+  }
+
   /**
    * Write unstructured document: store data in unstructured accessor,
    * then save metadata in structured accessor.
@@ -1242,6 +1572,7 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     identifier: ResourceIdentifier,
     data: Guarded<Readable>,
     metadata: RepresentationMetadata,
+    bodyAccessor: DataAccessor,
   ): Promise<void> {
     const indexableText = this.textSearchIndexingEnabled && this.isSearchableUnstructuredText(identifier, metadata)
       ? await this.readStreamText(data)
@@ -1249,7 +1580,8 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     const writeData = indexableText === undefined ? data : guardStream(Readable.from([ indexableText ]));
 
     // Write the actual data to unstructured storage
-    await this.unstructuredDataAccessor.writeDocument(identifier, writeData, metadata);
+    if (metadata.get(localBody)) await this.ensureParentContainers(identifier, bodyAccessor);
+    await bodyAccessor.writeDocument(identifier, writeData, metadata);
     
     let updatedMetadata: RepresentationMetadata;
     if (typeof metadata.contentLength === 'number') {
@@ -1260,11 +1592,12 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
         SOLID_META.terms.ResponseMetadata,
       );
     } else {
-      updatedMetadata = await this.unstructuredDataAccessor.getMetadata(identifier);
+      updatedMetadata = await bodyAccessor.getMetadata(identifier);
 
+      if (metadata.get(localBody)) updatedMetadata.set(localBody, DataFactory.literal('true'));
       const removing: Quad[] = [];
       for (const quad of updatedMetadata.quads()) {
-        if (!/^http/.test(quad.predicate.value)) {
+        if (!/^http/.test(quad.predicate.value) && !quad.predicate.equals(localBody)) {
           removing.push(quad);
         }
       }
@@ -1280,7 +1613,7 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     } catch (error) {
       this.logger.error(`Error writing metadata for ${identifier.path}: ${error}`);
       // Rollback: delete the unstructured data
-      await this.unstructuredDataAccessor.deleteResource(identifier);
+      await bodyAccessor.deleteResource(identifier);
       if (indexableText !== undefined) {
         await this.deleteSearchIndexes(identifier);
       }
@@ -1373,7 +1706,57 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
     }
   }
 
+  private async readAndCacheQuads(
+    pathKey: string,
+    stream: Guarded<Readable>,
+    cache: BoundedReadCache,
+    expectedEpoch: number,
+  ): Promise<Guarded<Readable>> {
+    const iterator = stream[Symbol.asyncIterator]();
+    const collected: Quad[] = [];
+    let bytes = 64;
+    let oversized = false;
+
+    while (true) {
+      const next = await iterator.next();
+      if (next.done) {
+        break;
+      }
+      const quad = next.value as Quad;
+      collected.push(quad);
+      bytes += estimateQuadBytes(quad);
+      if (collected.length > cache.maxEntryQuads || bytes > cache.maxEntryBytes) {
+        oversized = true;
+        break;
+      }
+    }
+
+    if (!oversized) {
+      cache.setQuads(pathKey, collected, bytes, expectedEpoch);
+      return guardStream(Readable.from(collected.slice()));
+    }
+
+    // Record bypass without truncating the response stream.
+    cache.setQuads(pathKey, collected, bytes, expectedEpoch);
+    const passthrough = (async function* () {
+      for (const quad of collected) {
+        yield quad;
+      }
+      while (true) {
+        const next = await iterator.next();
+        if (next.done) {
+          break;
+        }
+        yield next.value;
+      }
+    })();
+    return guardStream(Readable.from(passthrough));
+  }
+
   private invalidateMetadataCache(identifier: ResourceIdentifier): void {
+    const parent = this.parentContainer(identifier);
+    this.readCache?.invalidate(identifier.path, parent.path);
+
     const cache = metadataRequestContext.getStore()?.metadataCache;
     if (!cache) {
       return;

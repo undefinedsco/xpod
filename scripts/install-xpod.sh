@@ -8,14 +8,18 @@
 #   curl -fsSL https://raw.githubusercontent.com/undefinedsco/xpod/main/scripts/install-xpod.sh | sh
 #
 # Optional environment overrides:
-#   XPOD_RELEASE_TAG       GitHub release tag to install (default: xpod-cli-0.1.0-preview.6)
+#   XPOD_RELEASE_TAG       GitHub release tag to install (default: xpod-cli-0.1.0-preview.10)
 #   XPOD_INSTALL_DIR       Target bin directory (default: $HOME/.local/bin)
 #   XPOD_INSTALL_BASE_URL  Override download base URL (e.g. local mirror or CI server)
+#   XPOD_EXPECTED_SHA256   Optional 64-hex SHA-256 pin that must match both SHA256SUMS.txt and the binary
+#
+# Flags:
+#   --dry-run              Print resolved platform, asset, URL, and install target without downloading or writing
 
 set -eu
 
 REPO="undefinedsco/xpod"
-DEFAULT_RELEASE_TAG="xpod-cli-0.1.0-preview.6"
+DEFAULT_RELEASE_TAG="xpod-cli-0.1.0-preview.10"
 RELEASE_TAG="${XPOD_RELEASE_TAG:-$DEFAULT_RELEASE_TAG}"
 INSTALL_DIR="${XPOD_INSTALL_DIR:-$HOME/.local/bin}"
 
@@ -87,6 +91,18 @@ sha256_file() {
 }
 
 main() {
+  dry_run=0
+  for arg in "$@"; do
+    case "$arg" in
+      --dry-run) dry_run=1 ;;
+      -h|--help)
+        say "Usage: sh install-xpod.sh [--dry-run]"
+        exit 0
+        ;;
+      *) fail "Unknown option: ${arg} (supported: --dry-run, --help)" ;;
+    esac
+  done
+
   os="$(detect_os)"
   arch="$(detect_arch "$os")"
   asset="xpod-${os}-${arch}"
@@ -97,15 +113,36 @@ main() {
     base_url="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
   fi
 
+  pinned_sha256="${XPOD_EXPECTED_SHA256:-}"
+  if [ -n "$pinned_sha256" ]; then
+    case "$pinned_sha256" in
+      *[!0-9a-f]*) fail "XPOD_EXPECTED_SHA256 must be a lowercase 64-hex SHA-256 digest" ;;
+    esac
+    [ "${#pinned_sha256}" -eq 64 ] || fail "XPOD_EXPECTED_SHA256 must be a lowercase 64-hex SHA-256 digest"
+  fi
+
+  if [ "$dry_run" -eq 1 ]; then
+    say "dry-run: os=${os} arch=${arch} asset=${asset}"
+    say "dry-run: release_tag=${RELEASE_TAG}"
+    say "dry-run: base_url=${base_url}"
+    say "dry-run: install_path=${INSTALL_DIR}/xpod"
+    [ -n "$pinned_sha256" ] && say "dry-run: expected_sha256=${pinned_sha256}"
+    exit 0
+  fi
+
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/xpod-install.XXXXXX")"
   trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
   say "Downloading ${asset} from ${base_url}..."
-  download "${base_url}/${asset}" "${tmp_dir}/${asset}" || fail "Failed to download ${base_url}/${asset}"
+  download "${base_url}/${asset}" "${tmp_dir}/${asset}" \
+    || fail "Failed to download ${base_url}/${asset} (release ${RELEASE_TAG} may not exist or may lack ${asset}; no other version is tried)"
   download "${base_url}/SHA256SUMS.txt" "${tmp_dir}/SHA256SUMS.txt" || fail "Failed to download ${base_url}/SHA256SUMS.txt"
 
   expected="$(awk -v target="$asset" '$2 == target { print $1; exit }' "${tmp_dir}/SHA256SUMS.txt")"
   [ -n "$expected" ] || fail "SHA256SUMS.txt does not contain an entry for ${asset}"
+  if [ -n "$pinned_sha256" ] && [ "$expected" != "$pinned_sha256" ]; then
+    fail "SHA256SUMS.txt entry for ${asset} does not match XPOD_EXPECTED_SHA256"
+  fi
 
   actual="$(sha256_file "${tmp_dir}/${asset}")"
   if [ "$actual" != "$expected" ]; then

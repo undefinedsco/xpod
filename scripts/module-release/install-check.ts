@@ -135,7 +135,7 @@ export async function installCheck(options: { cli: string; client: string; modul
       if (options.module === 'api') {
         const base = `http://127.0.0.1:${port}/`;
         const failure = await startUntilReady(runtime, [entry, 'api'], {
-          ...env, XPOD_EDITION: 'cloud', CSS_IDENTITY_DB_URL: 'sqlite::memory:', API_HOST: '127.0.0.1', API_PORT: String(port),
+          ...env, XPOD_EDITION: 'cloud', CSS_IDENTITY_DB_URL: 'sqlite::memory:', API_PORT: String(port),
           CSS_BASE_URL: base, CSS_ROOT_FILE_PATH: path.join(work, `api-data-${runtime}`), CSS_LOGGING_LEVEL: 'warn',
           XPOD_INNGEST_ENABLED: 'false', XPOD_NODE_ID: `module-release-${runtime}`,
         }, log, async () => JSON.stringify(await getJson(`${base}health`)) === '{"status":"ok"}');

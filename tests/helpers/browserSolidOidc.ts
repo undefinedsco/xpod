@@ -1015,6 +1015,7 @@ export async function completeOidcLogin(
       });
       const actionCount = await attributeOidcOperation('approval-observation', () => action.count());
       let clickedAction = false;
+      let consentUnobserved = false;
       for (let index = 0; index < actionCount; index += 1) {
         const candidate = action.nth(index);
         if (!await candidate.isVisible({ timeout: 250 }).catch(() => false)) continue;
@@ -1024,12 +1025,19 @@ export async function completeOidcLogin(
         // consent page that the caller needs to interact with itself.
         if (!options.requireCallbackEvidence
           && await attributeOidcOperation('approval-observation', async () => options.ready?.(page))) return trace;
+        // Consent can paint after this iteration looked for it. Approving it now would leave the trace
+        // without the binding it offered, so observe it in a new iteration first.
+        if (!consentVisible && await consentSurface.isVisible({ timeout: 100 }).catch(() => false)) {
+          consentUnobserved = true;
+          break;
+        }
         if (!await attributeOidcOperation('approval-action',
           () => clickNonPasswordOidcAction(candidate, options))) continue;
         recordDiagnostic(`automation-activated button ${safePath(page.url())}`);
         clickedAction = true;
         break;
       }
+      if (consentUnobserved) continue;
       if (clickedAction) {
         await page.waitForTimeout(350);
         continue;

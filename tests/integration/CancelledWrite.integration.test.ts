@@ -1,3 +1,4 @@
+import { AsyncResource } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -22,7 +23,7 @@ it.skipIf(!redisClient)('unwinds a disconnected queued mutation before the compe
   const response = Object.assign(new EventEmitter(), { setHeader: vi.fn(), destroyed: false });
   let pending: Promise<string> | undefined;
   try {
-    await locks.withReadLock(id, async () => {
+    await locks.withReadLock(id, AsyncResource.bind(async () => {
       await new TracingHandler().handle({ request, response } as unknown as HttpHandlerInput);
       const claim = vi.spyOn(locks, 'withWriteLock');
       pending = store.deleteResource(id).then(() => 'mutated', (e: Error) => e.name);
@@ -30,7 +31,7 @@ it.skipIf(!redisClient)('unwinds a disconnected queued mutation before the compe
       request.aborted = true;
       expect(await Promise.race([pending, sleep(500, 'still waiting')])).toBe('AbortError');
       await locks.withReadLock({ path: 'http://localhost/' }, () => undefined);
-    });
+    }));
     expect(deleteResource).not.toHaveBeenCalled();
   } finally {
     await pending;
@@ -58,17 +59,21 @@ for (const timing of ['grant', 'commit'] as const) {
       return run(renew);
     }));
     try {
-      await new TracingHandler().handle({ request, response } as unknown as HttpHandlerInput);
-      if (timing === 'grant') {
-        await expect(store.deleteResource(id)).rejects.toMatchObject({ name: 'AbortError' });
-        expect(deleteResource).not.toHaveBeenCalled();
-      } else {
-        await expect(store.deleteResource(id)).resolves.toEqual({});
-        expect(deleteResource).toHaveBeenCalledOnce();
-      }
-      for (const path of ['http://localhost/', 'http://localhost/pod/', id.path]) {
-        await locks.withReadLock({ path }, () => undefined);
-      }
+      // TracingHandler enters the caller's async context. Give this simulated
+      // HTTP request its own scope so later uploads inherit no closed response.
+      await AsyncResource.bind(async () => {
+        await new TracingHandler().handle({ request, response } as unknown as HttpHandlerInput);
+        if (timing === 'grant') {
+          await expect(store.deleteResource(id)).rejects.toMatchObject({ name: 'AbortError' });
+          expect(deleteResource).not.toHaveBeenCalled();
+        } else {
+          await expect(store.deleteResource(id)).resolves.toEqual({});
+          expect(deleteResource).toHaveBeenCalledOnce();
+        }
+        for (const path of ['http://localhost/', 'http://localhost/pod/', id.path]) {
+          await locks.withReadLock({ path }, () => undefined);
+        }
+      })();
     } finally {
       await locks.finalize();
     }
@@ -85,7 +90,7 @@ it.skipIf(!redisClient)('unwinds a disconnected representation read while the le
   const response = Object.assign(new EventEmitter(), { setHeader: vi.fn(), destroyed: false });
   let pending: Promise<string> | undefined;
   try {
-    await locks.withWriteLock(id, async () => {
+    await locks.withWriteLock(id, AsyncResource.bind(async () => {
       await new TracingHandler().handle({ request, response } as unknown as HttpHandlerInput);
       const claim = vi.spyOn(locks, 'withReadLock');
       pending = store.getRepresentation(id, {}).then(() => 'read', (e: Error) => e.name);
@@ -93,7 +98,7 @@ it.skipIf(!redisClient)('unwinds a disconnected representation read while the le
       response.destroyed = true;
       expect(await Promise.race([pending, sleep(500, 'still waiting')])).toBe('AbortError');
       await locks.withWriteLock({ path: 'http://localhost/' }, () => undefined);
-    });
+    }));
     expect(getRepresentation).not.toHaveBeenCalled();
   } finally {
     await pending;
@@ -111,6 +116,7 @@ for (const timing of ['before', 'during', 'premature-close'] as const) {
     const body = new BasicRepresentation(input, 'application/octet-stream', true);
     const commit = vi.fn();
     const backend = new UsageTrackingStore({
+      async hasResource() { return true; },
       async setRepresentation(_id: ResourceIdentifier, rep: typeof body) {
         if (timing !== 'before') {
           input.write(Buffer.from('partial'));
@@ -141,15 +147,16 @@ for (const timing of ['before', 'during', 'premature-close'] as const) {
   });
 }
 
-it.skipIf(!redisClient)('allows a subsequent PUT after the client disconnects mid-body through the metering pipeline', async () => {
+it.skipIf(!redisClient).each([ 'PUT', 'POST' ])('allows a subsequent %s after a metered mid-body disconnect', async method => {
   const { createServer, request } = await import('node:http');
   const { UsageTrackingStore } = await import('../../src/storage/quota/UsageTrackingStore');
   const locks = new UrlAwareRedisLocker({ redisClient, namespacePrefix: randomUUID(), attemptSettings_retryCount: 0 });
-  const id = { path: 'http://localhost/pod/receipt' };
+  const id = { path: method === 'POST' ? 'http://localhost/pod/inbox/' : 'http://localhost/pod/receipt' };
   const commits: string[] = [];
   const consumed = new EventEmitter();
   const backend = new UsageTrackingStore({
-    async setRepresentation(_id: ResourceIdentifier, rep: BasicRepresentation) {
+    async hasResource() { return true; },
+    async [method === 'POST' ? 'addResource' : 'setRepresentation'](_id: ResourceIdentifier, rep: BasicRepresentation) {
       let value = '';
       for await (const chunk of rep.data) {
         value += chunk.toString();
@@ -165,7 +172,11 @@ it.skipIf(!redisClient)('allows a subsequent PUT after the client disconnects mi
   const server = createServer(async (req, res) => {
     try {
       await new TracingHandler().handle({ request: req, response: res } as unknown as HttpHandlerInput);
-      await store.setRepresentation(id, new BasicRepresentation(req, 'application/octet-stream', true));
+      if (method === 'POST') {
+        await store.addResource(id, new BasicRepresentation(req, 'application/ld+json', true));
+      } else {
+        await store.setRepresentation(id, new BasicRepresentation(req, 'application/octet-stream', true));
+      }
       res.writeHead(204).end();
     } catch (error) {
       consumed.emit('failed', (error as Error).message);
@@ -176,8 +187,8 @@ it.skipIf(!redisClient)('allows a subsequent PUT after the client disconnects mi
   await once(server, 'listening');
   const address = server.address();
   if (!address || typeof address === 'string') throw new Error('Missing HTTP listener');
-  const url = 'http://127.0.0.1:' + address.port + '/pod/receipt';
-  const client = request(url, { method: 'PUT', headers: { 'content-length': 100 } });
+  const url = 'http://127.0.0.1:' + address.port + new URL(id.path).pathname;
+  const client = request(url, { method, headers: { 'content-length': 100 } });
   client.on('error', () => { /* The client is deliberately destroyed below. */ });
   try {
     const first = once(consumed, 'chunk', { signal: AbortSignal.timeout(3000) });
@@ -186,7 +197,7 @@ it.skipIf(!redisClient)('allows a subsequent PUT after the client disconnects mi
     await first;
     client.destroy();
     expect((await failed)[0]).toMatch(/abort|premature close/i);
-    const response = await fetch(url, { method: 'PUT', body: 'complete', signal: AbortSignal.timeout(3000) });
+    const response = await fetch(url, { method, body: 'complete', signal: AbortSignal.timeout(3000) });
     expect(response.status).toBe(204);
     expect(commits).toEqual(['complete']);
   } finally {

@@ -22,6 +22,8 @@ import { sql } from 'drizzle-orm';
 import { executeStatement, getIdentityDatabase } from '../../../src/identity/drizzle/db';
 import { RdfSearchReconciliationIntentSink } from '../../../src/search/RdfSearchIntentSink';
 import { RdfSearchReconciliationRepository, indexRebuildPodKey } from '../../../src/search/RdfSearchReconciliationRepository';
+import type { HierarchyLockingResourceStore } from '../../../src/storage/HierarchyLockingResourceStore';
+import { getStorageVersion } from '../../../src/storage/StorageVersion';
 import { MixDataAccessor } from '../../../src/storage/accessors/MixDataAccessor';
 import { SolidRdfDataAccessor } from '../../../src/storage/accessors/SolidRdfDataAccessor';
 import { SolidRdfEngine, UnsupportedSparqlQueryError } from '../../../src/storage/rdf';
@@ -123,6 +125,159 @@ describe('MixDataAccessor (local profile integration)', () => {
     await structuredAccessor.finalize().catch(() => {});
     // The temp dir cleanup might fail if handles are open, but it's safer than crashing the app.
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  });
+
+  describe('concurrent first reads of a provisioned ACR', () => {
+    const acr = { path: `${baseUrl}alice/.acr` };
+    const owner = DataFactory.quad(
+      DataFactory.namedNode(`${acr.path}#owner`),
+      DataFactory.namedNode('http://www.w3.org/ns/solid/acp#agent'),
+      DataFactory.namedNode('https://id.example/alice/profile/card#me'),
+      DataFactory.namedNode(acr.path),
+    );
+
+    // Local provisioning writes the index from another process and leaves no file.
+    beforeEach(async () => {
+      const metadata = new RepresentationMetadata(acr, { [RDF.type]: LDP.terms.Resource });
+      await structuredAccessor.initialize();
+      rdfEngine.put([
+        ...metadata.quads().map((quad) => DataFactory.quad(
+          quad.subject as any, quad.predicate as any, quad.object as any, DataFactory.namedNode(`meta:${acr.path}`),
+        )),
+        owner,
+      ]);
+    });
+
+    const read = async (): Promise<string> =>
+      Buffer.concat(await arrayifyStream<Buffer>((await accessor.getLocalRdfDocument(acr)).data)).toString();
+
+    it('never serves the file another first read is still writing', async () => {
+      const files = (accessor as any).rdfFileDataAccessor as FileDataAccessor;
+      const writeDocument = files.writeDocument.bind(files);
+      let created!: () => void;
+      let finish!: () => void;
+      const fileCreated = new Promise<void>((resolve) => { created = resolve; });
+      const mayFinish = new Promise<void>((resolve) => { finish = resolve; });
+      const write = vi.spyOn(files, 'writeDocument').mockImplementation(async (identifier, data, metadata) => {
+        const { filePath } = await mapper.mapUrlToFilePath(identifier, false, metadata.contentType);
+        await writeFile(filePath, '');
+        created();
+        await mayFinish;
+        return writeDocument(identifier, data, metadata);
+      });
+
+      const first = read();
+      await fileCreated;
+      const second = read();
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      finish();
+
+      expect(await first).toContain('https://id.example/alice/profile/card#me');
+      expect(await second).toBe(await first);
+      expect(write).toHaveBeenCalledTimes(1);
+    });
+
+    it('lets a waiting read create the file when the first one fails', async () => {
+      const files = (accessor as any).rdfFileDataAccessor as FileDataAccessor;
+      vi.spyOn(files, 'writeDocument').mockRejectedValueOnce(new Error('disk unavailable'));
+
+      const results = await Promise.allSettled([read(), read().catch(() => read())]);
+      expect(results[1]).toMatchObject({ status: 'fulfilled', value: expect.stringContaining('alice/profile/card#me') });
+    });
+
+    it('serves every concurrent reader the complete document', async () => {
+      const texts = await Promise.all(Array.from({ length: 25 }, read));
+      expect(new Set(texts).size).toBe(1);
+      expect(texts[0]).toContain('https://id.example/alice/profile/card#me');
+    });
+  });
+
+  it('commits eligible bodies by cold version and keeps text local', async () => {
+    const bodies = new Map<string, Buffer>();
+    let nextVersion = 0;
+    let rejectUpload = false;
+    let corruptUpload = false;
+    const local = new FileDataAccessor(mapper);
+    const remote = Object.assign(new FileDataAccessor(mapper), {
+      coldFileObjects: () => ({
+        async put(_resource: string, body: Readable): Promise<string> {
+          const data = Buffer.concat(await arrayifyStream<Buffer>(body));
+          if (rejectUpload) throw new Error('cold storage unavailable');
+          const key = String(++nextVersion);
+          bodies.set(key, corruptUpload ? Buffer.from('corrupted') : data);
+          return key;
+        },
+        async get(_resource: string, version: string): Promise<Readable> {
+          return Readable.from([bodies.get(version)!]);
+        },
+        async delete(_resource: string, version: string): Promise<void> {
+          bodies.delete(version);
+        },
+      }),
+    });
+    const tiered = new MixDataAccessor(
+      structuredAccessor, remote, false, true, local, false, undefined, undefined, undefined, false, '',
+    );
+    const root = { path: baseUrl };
+    await tiered.writeContainer(root, new RepresentationMetadata(root));
+    const image = { path: `${baseUrl}photo.png` };
+    const imageMeta = new RepresentationMetadata(image, 'image/png');
+    await tiered.writeDocument(image, guardStream(Readable.from([Buffer.from('first')])), imageMeta);
+    expect([...bodies.values()].map(String)).toEqual(['first']);
+
+    rejectUpload = true;
+    await expect(tiered.writeDocument(image, guardStream(Readable.from([Buffer.from('failed')])), imageMeta))
+      .rejects.toThrow('cold storage unavailable');
+    expect(Buffer.concat(await arrayifyStream<Buffer>(await tiered.getData(image))).toString()).toBe('first');
+
+    const legacy = { path: `${baseUrl}legacy.png` };
+    await accessor.writeDocument(legacy, guardStream(Readable.from([Buffer.from('legacy body')])),
+      new RepresentationMetadata(legacy, 'image/png'));
+    const revision = getStorageVersion(await tiered.getMetadata(legacy))!;
+    const migrationStore = {
+      withMutationLocks: async <T>(_id: ResourceIdentifier, action: () => Promise<T>): Promise<T> => action(),
+    } as Pick<HierarchyLockingResourceStore, 'withMutationLocks'>;
+    await expect(tiered.migrateToColdStorage(migrationStore, legacy, 'stale'))
+      .rejects.toThrow('Resource changed');
+    await expect(tiered.migrateToColdStorage(migrationStore, legacy, revision))
+      .rejects.toThrow('cold storage unavailable');
+    expect(getStorageVersion(await tiered.getMetadata(legacy))).toBe(revision);
+    rejectUpload = false;
+    corruptUpload = true;
+    await expect(tiered.migrateToColdStorage(migrationStore, legacy, revision))
+      .rejects.toThrow('Cold storage copy verification failed');
+    expect(getStorageVersion(await tiered.getMetadata(legacy))).toBe(revision);
+    expect([...bodies.values()].map(String)).toEqual(['first']);
+    corruptUpload = false;
+    await tiered.migrateToColdStorage(migrationStore, legacy, revision);
+    expect(Buffer.concat(await arrayifyStream<Buffer>(await tiered.getData(legacy))).toString()).toBe('legacy body');
+    await tiered.deleteResource(legacy);
+
+    await tiered.writeDocument(image, guardStream(Readable.from([Buffer.from('second')])), imageMeta);
+    expect([...bodies.values()].map(String)).toEqual(['second']);
+    expect(Buffer.concat(await arrayifyStream<Buffer>(await tiered.getData(image))).toString()).toBe('second');
+
+    const folder = { path: `${baseUrl}nested/` };
+    await structuredAccessor.writeContainer(folder, new RepresentationMetadata(folder));
+    const markdown = { path: `${folder.path}README.md` };
+    await tiered.writeDocument(markdown, guardStream(Readable.from([Buffer.from('# Local')])),
+      new RepresentationMetadata(markdown, 'text/markdown'));
+    expect(Buffer.concat(await arrayifyStream<Buffer>(await local.getData(markdown))).toString()).toBe('# Local');
+    await tiered.deleteResource(image);
+    expect(bodies.size).toBe(0);
+    await expect(tiered.getData(image)).rejects.toThrow(NotFoundHttpError);
+  });
+
+  it('reports unavailable cold authority without publishing metadata', async () => {
+    const local = new FileDataAccessor(mapper);
+    const tiered = new MixDataAccessor(
+      structuredAccessor, local, false, true, local, false, undefined, undefined, undefined, false,
+      path.join(workDir, 'missing-volume'),
+    );
+    const image = { path: `${baseUrl}offline.png` };
+    await expect(tiered.writeDocument(image, guardStream(Readable.from([Buffer.from('body')])),
+      new RepresentationMetadata(image, 'image/png'))).rejects.toMatchObject({ statusCode: 503 });
+    await expect(structuredAccessor.getMetadata(image)).rejects.toThrow(NotFoundHttpError);
   });
 
   it('crud operations use quadstore for containers and filesystem for unstructured files', async () => {

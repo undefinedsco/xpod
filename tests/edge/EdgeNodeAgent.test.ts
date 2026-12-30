@@ -28,6 +28,94 @@ describe('EdgeNodeAgent P2P raw TCP route advertisement', () => {
     vi.unstubAllGlobals();
   });
 
+  it('reports the public route state in heartbeat metadata and tolerates a failing reader', async () => {
+    const publicRoute = vi.fn()
+      .mockResolvedValueOnce({ configured: false, available: false })
+      .mockRejectedValue(new Error('api child down'));
+    agent = new EdgeNodeAgent();
+    await agent.start({
+      signalEndpoint: 'https://cluster.example/api/signal',
+      nodeId: 'node-1',
+      nodeToken: 'node-token',
+      baseUrl: 'https://node-1.pods.example/',
+      enableNetworkDetection: false,
+      intervalMs: 1000,
+      publicRoute,
+    });
+
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+    const first = JSON.parse((fetch as any).mock.calls[0][1].body);
+    expect(first.metadata.publicRoute).toEqual({ configured: false, available: false });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+    const second = JSON.parse((fetch as any).mock.calls[1][1].body);
+    expect(second.metadata?.publicRoute).toBeUndefined();
+  });
+
+  it('reports validated modelGateway capabilities in heartbeat metadata and tolerates invalid/failing suppliers', async () => {
+    const modelGatewaySupplier = vi.fn()
+      .mockResolvedValueOnce({
+        schemaVersion: '1',
+        tier: 'tier1',
+        nodeId: 'node-1',
+        online: true,
+        reportedAt: new Date().toISOString(),
+        ttlSeconds: 90,
+        health: { status: 'healthy', latencyMs: 12, lastCheckedAt: new Date().toISOString() },
+        models: [{ id: 'whisper-small', modalities: ['stt'], isolationMode: 'external-http-sidecar' }],
+      })
+      .mockResolvedValueOnce({
+        schemaVersion: '1',
+        tier: 'tier1',
+        nodeId: 'wrong-node',
+        online: true,
+        ttlSeconds: 90,
+        health: { status: 'healthy', lastCheckedAt: new Date().toISOString() },
+        models: [],
+      })
+      .mockRejectedValue(new Error('sidecar unreachable'));
+    agent = new EdgeNodeAgent();
+    await agent.start({
+      signalEndpoint: 'https://cluster.example/api/signal',
+      nodeId: 'node-1',
+      nodeToken: 'node-token',
+      baseUrl: 'https://node-1.pods.example/',
+      enableNetworkDetection: false,
+      intervalMs: 1000,
+      modelGatewaySupplier,
+    });
+
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+    const first = JSON.parse((fetch as any).mock.calls[0][1].body);
+    expect(first.metadata.capabilities.modelGateway).toMatchObject({
+      schemaVersion: '1',
+      tier: 'tier1',
+      nodeId: 'node-1',
+      online: true,
+    });
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(2);
+    });
+    const second = JSON.parse((fetch as any).mock.calls[1][1].body);
+    expect(second.metadata?.capabilities?.modelGateway).toBeUndefined();
+
+    await vi.advanceTimersByTimeAsync(1000);
+    await vi.waitFor(() => {
+      expect(fetch).toHaveBeenCalledTimes(3);
+    });
+    const third = JSON.parse((fetch as any).mock.calls[2][1].body);
+    expect(third.metadata?.capabilities?.modelGateway).toBeUndefined();
+  });
+
   it('advertises a managed raw TCP p2p route in heartbeat metadata when p2p is enabled', async () => {
     const signaling: P2PSignalingClient = {
       createP2PSession: vi.fn(),

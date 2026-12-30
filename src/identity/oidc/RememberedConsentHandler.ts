@@ -7,7 +7,7 @@ import {
   type ProviderFactory,
 } from '@solid/community-server';
 import { boolean, object } from 'yup';
-import { RememberedClientGrantStore, XPOD_DESKTOP_CLIENT_ID } from './RememberedClientGrantStore';
+import { isRememberedClientId, RememberedClientGrantStore } from './RememberedClientGrantStore';
 
 const rememberSchema = object({ remember: boolean().default(false) });
 
@@ -27,7 +27,7 @@ export class RememberedConsentHandler extends JsonInteractionHandler {
 
   public async handle(input: JsonInteractionHandlerInput): Promise<JsonRepresentation> {
     const interaction = input.oidcInteraction;
-    if (interaction?.grantId && interaction.params.client_id === XPOD_DESKTOP_CLIENT_ID) {
+    if (interaction?.grantId && isRememberedClientId(interaction.params.client_id)) {
       const provider = await this.providerFactory.getProvider();
       const grant = await provider.Grant.find(interaction.grantId);
       if (!grant || grant.isExpired) {
@@ -48,7 +48,7 @@ export class RememberedConsentHandler extends JsonInteractionHandler {
       const accountId = interaction.session?.accountId;
       const clientId = interaction.params.client_id;
       const grantId = interaction.result.consent.grantId ?? interaction.grantId;
-      if (accountId && clientId === XPOD_DESKTOP_CLIENT_ID && grantId) {
+      if (accountId && isRememberedClientId(clientId) && grantId) {
         const provider = await this.providerFactory.getProvider();
         const grant = await provider.Grant.find(grantId);
         if (grant?.accountId === accountId && grant.clientId === clientId) {

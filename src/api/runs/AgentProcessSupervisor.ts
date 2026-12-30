@@ -30,7 +30,7 @@
  * shared classes is out of scope, so the profiles, mount plan, env allowlist and probe are
  * owned here.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -60,6 +60,7 @@ export type SupervisorBlockCode =
   | 'probe-failed'
   | 'version-probe-failed'
   | 'version-mismatch'
+  | 'start-check-failed'
   | 'spawn-failed';
 
 /**
@@ -88,6 +89,11 @@ export interface AgentExecutableDescriptor extends AgentExecutablePin {
   readonly args: readonly string[];
   /** Pinned companion executables the adapter can launch. Mounted read-only. */
   readonly companions?: readonly AgentExecutablePin[];
+  /**
+   * The owner's own check, run outside the sandbox before every launch. It may wait until the
+   * host is ready; any exit code other than 0 refuses the launch.
+   */
+  readonly startCheck?: AgentExecutablePin;
 }
 
 /** Everything the supervisor needs to decide and perform one launch. */
@@ -97,6 +103,8 @@ export interface AgentProcessPolicy {
   readonly workdir: string;
   /** Native session directory. Must resolve inside `bindings.sessionRoot`; created if absent. */
   readonly sessionDir: string;
+  /** Login state this executor shares between workspaces. Must already exist; writable, and disjoint from every other path. */
+  readonly loginDir?: string;
   readonly bindings: {
     readonly workspaceRoot: string;
     readonly sessionRoot: string;
@@ -109,6 +117,10 @@ export interface AgentProcessPolicy {
   readonly readOnlyPaths?: readonly string[];
   /** Deny network access inside the sandbox. Defaults to `false` (Agents need model calls). */
   readonly isolateNetwork?: boolean;
+  /** The owner's proxy for this executor. It replaces the host's proxy settings, which apply when absent. */
+  readonly proxy?: string;
+  /** This launch uses a loopback service of the host, which a host proxy must not receive. */
+  readonly directLoopback?: boolean;
   /** Timeout for the isolation probe and the version probe. Defaults to 15s. */
   readonly probeTimeoutMs?: number;
   /** Bounded stderr tail kept for diagnostics. Defaults to 16 KiB. */
@@ -188,7 +200,7 @@ export interface AgentProcessSupervisorOptions {
   readonly capability?: SandboxCapability;
 }
 
-const PATH_FALLBACK = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
+export const PATH_FALLBACK = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin';
 const CANARY_CONTENT = 'xpod-supervisor-canary';
 
 /**
@@ -227,6 +239,31 @@ const HOST_NETWORK_ENV_KEYS = new Set([
   'http_proxy', 'https_proxy', 'all_proxy', 'no_proxy',
 ]);
 
+/** Keeps the host's own exclusions, whichever spelling they use, and sets both spellings. */
+export function directLoopbackEnv(host: Readonly<Record<string, string | undefined>>): Record<string, string> {
+  const extend = (value = ''): string => {
+    const entries = value.split(',').map(entry => entry.trim()).filter(Boolean);
+    // A lone `*` already excludes everything; some clients only accept it alone.
+    return entries.includes('*') ? value : [ ...new Set([ ...entries, '127.0.0.1', 'localhost' ]) ].join(',');
+  };
+  return { NO_PROXY: extend(host.NO_PROXY || host.no_proxy), no_proxy: extend(host.no_proxy || host.NO_PROXY) };
+}
+
+/** The proxy variables of one launch: the owner's proxy for this executor, or else the host's own settings. */
+function networkEnv(proxy: string | undefined): Record<string, string> {
+  if (proxy !== undefined) {
+    const proxied = [ 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY' ].flatMap(key => [ [ key, proxy ], [ key.toLowerCase(), proxy ] ]);
+    // The host's exclusions belong to its own proxy; only this device itself stays direct.
+    return { ...Object.fromEntries(proxied), ...directLoopbackEnv({}) };
+  }
+  const env: Record<string, string> = {};
+  for (const key of HOST_NETWORK_ENV_KEYS) {
+    const value = process.env[key];
+    if (value !== undefined) env[key] = value;
+  }
+  return env;
+}
+
 const AMBIENT_PROVIDER_KEYS = new Set<string>(AMBIENT_AI_PROVIDER_ENV_KEYS);
 
 /** Credential-shaped names are refused: native credential injection is out of scope here. */
@@ -239,6 +276,8 @@ const SHA256_PATTERN = /^[0-9a-f]{64}$/u;
 const EXECUTOR_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/u;
 
 const DEFAULT_PROBE_TIMEOUT_MS = 15_000;
+
+const START_CHECK_TIMEOUT_MS = 5 * 60_000;
 
 const DEFAULT_STDERR_BYTES = 16 * 1024;
 
@@ -299,6 +338,72 @@ const MACOS_SYSTEM_READ_PATHS: readonly string[] = [
   '/opt/homebrew',
   '/usr/local',
 ];
+
+/** Default developer directory used by the xcrun shims when none is selected. */
+const MACOS_DEFAULT_DEVELOPER_DIR = '/Library/Developer/CommandLineTools';
+
+interface MacosDeveloperToolReads {
+  /** Host files the shims read and the sandbox may read but never write. */
+  readonly literals: readonly string[];
+  /** Selected developer directory when it lies outside the verified system read paths. */
+  readonly subpaths: readonly string[];
+}
+
+let macosDeveloperToolReadsCache: MacosDeveloperToolReads | undefined;
+
+/**
+ * Read-only host state the macOS developer-tool shims (`/usr/bin/git`, `/usr/bin/make`, ...)
+ * need. Each shim resolves the real tool through xcrun, which caches lookups in
+ * `<DARWIN_USER_TEMP_DIR>/xcrun_db`. That directory comes from confstr and ignores TMPDIR, so
+ * the session TMPDIR cannot redirect it. Without read access every shim call tries to rebuild
+ * the cache, fails, and prints errors before running the tool. The cache is readable but never
+ * writable: a sandboxed writer could redirect host tool lookups into its own workspace. When
+ * the host has no cache yet, the shims still run and only print those errors.
+ */
+function macosDeveloperToolReads(): MacosDeveloperToolReads {
+  if (macosDeveloperToolReadsCache !== undefined) {
+    return macosDeveloperToolReadsCache;
+  }
+  const literals: string[] = [];
+  const subpaths: string[] = [];
+  if (process.platform === 'darwin') {
+    try {
+      const userTemp = execFileSync('/usr/bin/getconf', [ 'DARWIN_USER_TEMP_DIR' ], {
+        encoding: 'utf8',
+        timeout: 2_000,
+        stdio: [ 'ignore', 'pipe', 'ignore' ],
+      }).trim();
+      if (path.isAbsolute(userTemp)) {
+        literals.push(path.join(realpathAllowingMissing(userTemp), 'xcrun_db'));
+      }
+    } catch {
+      // No per-user temp directory: the shims fall back to their uncached lookup.
+    }
+    const developerDir = resolveMacosDeveloperDir();
+    if (developerDir !== undefined &&
+      !MACOS_SYSTEM_READ_PATHS.some((root) => isContainedIn(developerDir, realpathAllowingMissing(root)))) {
+      subpaths.push(developerDir);
+    }
+  }
+  macosDeveloperToolReadsCache = { literals, subpaths };
+  return macosDeveloperToolReadsCache;
+}
+
+function resolveMacosDeveloperDir(): string | undefined {
+  const candidates = [ process.env.DEVELOPER_DIR ];
+  try {
+    candidates.push(fs.readlinkSync('/var/db/xcode_select_link'));
+  } catch {
+    // Nothing selected with xcode-select: the shims use the default developer directory.
+  }
+  candidates.push(MACOS_DEFAULT_DEVELOPER_DIR);
+  for (const candidate of candidates) {
+    if (candidate && path.isAbsolute(candidate) && fs.existsSync(candidate)) {
+      return fs.realpathSync.native(candidate);
+    }
+  }
+  return undefined;
+}
 
 /**
  * Mach services the sandbox may look up.
@@ -376,6 +481,7 @@ interface PreparedPolicy {
   readonly sessionRoot: string;
   readonly workdir: string;
   readonly sessionDir: string;
+  readonly loginDir?: string;
   readonly sessionTmp: string;
   readonly readOnlyPaths: readonly string[];
   readonly env: Record<string, string>;
@@ -447,7 +553,7 @@ function truncate(text: string, limit = 2_000): string {
   return text.length <= limit ? text : `${text.slice(0, limit)}…`;
 }
 
-function sha256File(filePath: string): string {
+export function sha256File(filePath: string): string {
   const hash = crypto.createHash('sha256');
   const buffer = Buffer.allocUnsafe(1024 * 1024);
   const fd = fs.openSync(filePath, 'r');
@@ -625,11 +731,12 @@ async function captureCommand(
  *
  * Exported for audit and for the syntax test: a profile is never accepted as evidence of
  * isolation by itself. Deny-by-default, reads limited to verified system locations plus the
- * two bindings, and writes limited to the two bindings.
+ * declared bindings, and writes limited to those bindings.
  */
 export function buildSeatbeltProfile(input: {
   readonly workdir: string;
   readonly sessionDir: string;
+  readonly loginDir?: string;
   readonly readOnlyPaths: readonly string[];
   readonly executablePath: string;
   readonly isolateNetwork: boolean;
@@ -641,6 +748,7 @@ export function buildSeatbeltProfile(input: {
   const writable = [
     `(subpath "${quoteSbpl(input.workdir)}")`,
     `(subpath "${quoteSbpl(input.sessionDir)}")`,
+    ...(input.loginDir === undefined ? [] : [ `(subpath "${quoteSbpl(input.loginDir)}")` ]),
   ];
   const rules: string[] = [
     '(version 1)',
@@ -674,8 +782,21 @@ export function buildSeatbeltProfile(input: {
   if (extraReads.length > 0) {
     rules.push('; Program-declared read-only resources.', `(allow file-read* ${extraReads.join(' ')})`, '');
   }
+  const developerTools = macosDeveloperToolReads();
+  const developerDirs = developerTools.subpaths.map((candidate) => `(subpath "${quoteSbpl(candidate)}")`);
+  const developerToolReads = [
+    ...developerTools.literals.map((candidate) => `(literal "${quoteSbpl(candidate)}")`),
+    ...developerDirs,
+  ];
+  if (developerToolReads.length > 0) {
+    rules.push(
+      '; Developer-tool shims: the xcrun lookup cache and the selected developer directory, read-only.',
+      `(allow file-read* ${developerToolReads.join(' ')})`,
+      '',
+    );
+  }
   rules.push(
-    '; The task workspace and this executor\'s native session directory.',
+    '; The task workspace and this executor\'s native session and login directories.',
     `(allow file-read* ${writable.join(' ')})`,
     `(allow file-write* ${writable.join(' ')})`,
     '',
@@ -684,7 +805,7 @@ export function buildSeatbeltProfile(input: {
     `(allow file-map-executable (literal "${quoteSbpl(input.executablePath)}"))`,
     '',
     '; Standard devices.',
-    `(allow file-map-executable ${[ ...readSubpaths, ...extraReads, ...writable ].join(' ')})`,
+    `(allow file-map-executable ${[ ...readSubpaths, ...extraReads, ...developerDirs, ...writable ].join(' ')})`,
     `(allow file-read* ${deviceLiterals.join(' ')})`,
     `(allow file-write* ${deviceLiterals.join(' ')})`,
     '',
@@ -697,6 +818,7 @@ function buildBubblewrapArgs(
   input: {
     readonly workdir: string;
     readonly sessionDir: string;
+    readonly loginDir?: string;
     readonly sessionTmp: string;
     readonly executablePath: string;
     readonly readOnlyPaths: readonly string[];
@@ -735,6 +857,9 @@ function buildBubblewrapArgs(
   // approved entries under /tmp are not masked by it.
   args.push('--bind', input.workdir, input.workdir);
   args.push('--bind', input.sessionDir, input.sessionDir);
+  if (input.loginDir !== undefined) {
+    args.push('--bind', input.loginDir, input.loginDir);
+  }
   // The payload path is absolute, so bubblewrap treats it as the command (no shell parsing).
   args.push('--chdir', input.workdir);
   return args;
@@ -814,6 +939,10 @@ export class AgentProcessSupervisor {
       return prepared.block;
     }
     const plan = prepared.value;
+    const refused = await this.runStartCheck(policy, plan);
+    if (refused) {
+      return refused;
+    }
 
     const canaryDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpod-supervisor-canary-'));
     const canaryPath = path.join(canaryDir, 'canary.txt');
@@ -852,6 +981,34 @@ export class AgentProcessSupervisor {
       `(pid ${relaunched.value.pid}, verified by runtime probe)`,
     );
     return relaunched.value;
+  }
+
+  private async runStartCheck(
+    { descriptor: { startCheck }, proxy }: AgentProcessPolicy, plan: PreparedPolicy,
+  ): Promise<AgentProcessBlock | undefined> {
+    if (!startCheck) {
+      return undefined;
+    }
+    const pin = this.preparePin(startCheck);
+    if (!pin.ok) {
+      return pin.block;
+    }
+    const { realPath } = pin.value;
+    const writable = [ plan.workspaceRoot, plan.sessionRoot, ...(plan.loginDir === undefined ? [] : [ plan.loginDir ]) ];
+    if (writable.some((directory) => isContainedIn(realPath, directory))) {
+      return this.block('executable-in-writable-root', 'the start check is inside a writable binding', this.capability.technology);
+    }
+    // The check sees the owner's home and proxy settings, but none of this process's own configuration.
+    const env = { HOME: os.homedir(), PATH: PATH_FALLBACK, ...networkEnv(proxy) };
+    const result = await captureCommand(realPath, [], { cwd: path.dirname(realPath), env, timeoutMs: START_CHECK_TIMEOUT_MS })
+      .catch(() => undefined);
+    if (result?.code === 0 && !result.timedOut) {
+      return undefined;
+    }
+    return this.block(
+      'start-check-failed', result?.timedOut ? 'the start check did not finish in time' : 'the start check refused this launch',
+      this.capability.technology, result?.stderr,
+    );
   }
 
   private block(
@@ -915,21 +1072,29 @@ export class AgentProcessSupervisor {
         'workdir and sessionDir must be disjoint so the native session has its own binding',
       );
     }
+    const loginDir = policy.loginDir === undefined ? undefined : this.resolveRoot(policy.loginDir, 'loginDir');
+    if (loginDir && !loginDir.ok) {
+      return loginDir;
+    }
+    const writable = [ workdir.value, sessionDir.value ];
+    if (loginDir) {
+      if (writable.some((directory) => isContainedIn(directory, loginDir.value) || isContainedIn(loginDir.value, directory))) {
+        return this.invalid('path-overlap', 'loginDir must be disjoint from workdir and sessionDir');
+      }
+      writable.push(loginDir.value);
+    }
 
     const executable = this.preparePin(descriptor);
     if (!executable.ok) {
       return executable;
     }
-    if (
-      isContainedIn(executable.value.realPath, workdir.value) ||
-      isContainedIn(executable.value.realPath, sessionDir.value)
-    ) {
+    if (writable.some((directory) => isContainedIn(executable.value.realPath, directory))) {
       return this.invalid(
         'executable-in-writable-root',
         'the pinned executable must not live inside a writable binding; its bytes could change after hashing',
       );
     }
-    if (isContainedIn(launcher, workdir.value) || isContainedIn(launcher, sessionDir.value)) {
+    if (writable.some((directory) => isContainedIn(launcher, directory))) {
       return this.invalid('sandbox-unavailable', 'the sandbox launcher resolves inside a writable binding');
     }
 
@@ -942,7 +1107,7 @@ export class AgentProcessSupervisor {
       if (executablePaths.has(companionPath)) {
         return this.invalid('invalid-descriptor', 'companion executable pins must be distinct');
       }
-      if (isContainedIn(companionPath, workdir.value) || isContainedIn(companionPath, sessionDir.value)) {
+      if (writable.some((directory) => isContainedIn(companionPath, directory))) {
         return this.invalid('executable-in-writable-root', 'a pinned companion executable is inside a writable binding');
       }
       executablePaths.add(companionPath);
@@ -973,12 +1138,7 @@ export class AgentProcessSupervisor {
       } catch {
         return this.invalid('invalid-path', 'a declared readOnlyPath does not exist', readOnlyPath);
       }
-      if (
-        isContainedIn(realReadOnly, workdir.value) ||
-        isContainedIn(workdir.value, realReadOnly) ||
-        isContainedIn(realReadOnly, sessionDir.value) ||
-        isContainedIn(sessionDir.value, realReadOnly)
-      ) {
+      if (writable.some((directory) => isContainedIn(realReadOnly, directory) || isContainedIn(directory, realReadOnly))) {
         return this.invalid(
           'path-overlap',
           'a readOnlyPath overlaps a writable binding; mount order would change its semantics',
@@ -1012,6 +1172,7 @@ export class AgentProcessSupervisor {
         sessionRoot: sessionRoot.value,
         workdir: workdir.value,
         sessionDir: sessionDir.value,
+        ...(loginDir && { loginDir: loginDir.value }),
         sessionTmp,
         readOnlyPaths: [...readOnlyPaths],
         env: env.value,
@@ -1141,10 +1302,8 @@ export class AgentProcessSupervisor {
     const allowed = new Set<string>([ ...DEFAULT_ENV_ALLOWLIST, ...(policy.envAllowlist ?? []) ]);
     const env: Record<string, string> = {};
     if (!policy.isolateNetwork) {
-      for (const key of HOST_NETWORK_ENV_KEYS) {
-        const value = process.env[key];
-        if (value !== undefined) env[key] = value;
-      }
+      Object.assign(env, networkEnv(policy.proxy));
+      if (policy.directLoopback) Object.assign(env, directLoopbackEnv(env));
     }
     for (const [ key, value ] of Object.entries(policy.env)) {
       if (!ENV_KEY_PATTERN.test(key)) {
@@ -1201,6 +1360,7 @@ export class AgentProcessSupervisor {
       const profile = buildSeatbeltProfile({
         workdir: policy.workdir,
         sessionDir: policy.sessionDir,
+        loginDir: policy.loginDir,
         readOnlyPaths: policy.readOnlyPaths,
         executablePath: policy.executable.realPath,
         isolateNetwork: policy.isolateNetwork,
@@ -1217,6 +1377,7 @@ export class AgentProcessSupervisor {
     const mountPlan = {
       workdir: policy.workdir,
       sessionDir: policy.sessionDir,
+      loginDir: policy.loginDir,
       sessionTmp: policy.sessionTmp,
       executablePath: policy.executable.realPath,
       readOnlyPaths: policy.readOnlyPaths,
@@ -1379,6 +1540,7 @@ export class AgentProcessSupervisor {
     for (const [ label, target, root ] of [
       [ 'workdir', policy.workdir, policy.workspaceRoot ],
       [ 'sessionDir', policy.sessionDir, policy.sessionRoot ],
+      ...(policy.loginDir === undefined ? [] : [ [ 'loginDir', policy.loginDir, policy.loginDir ] as const ]),
     ] as const) {
       let real: string;
       try {

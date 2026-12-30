@@ -92,6 +92,49 @@ describe('SolidRdfDataAccessor', () => {
     expect(engineQuerySpy).not.toHaveBeenCalled();
   });
 
+  it('replaces metadata atomically via a single applyDelta and rolls back on write failure', async () => {
+    const container = { path: `${baseUrl}alice/` };
+    const initial = containerMetadata(container);
+    initial.addQuad(
+      DataFactory.namedNode(container.path),
+      DataFactory.namedNode('https://schema.org/name'),
+      DataFactory.literal('before'),
+    );
+
+    const applyDeltaSpy = vi.spyOn(engine, 'applyDelta');
+    const deleteSpy = vi.spyOn(engine, 'delete');
+    const putSpy = vi.spyOn(engine, 'put');
+
+    await accessor.writeContainer(container, initial);
+
+    expect(applyDeltaSpy).toHaveBeenCalledTimes(1);
+    expect(deleteSpy).not.toHaveBeenCalled();
+    expect(putSpy).not.toHaveBeenCalled();
+
+    const updated = containerMetadata(container);
+    updated.addQuad(
+      DataFactory.namedNode(container.path),
+      DataFactory.namedNode('https://schema.org/name'),
+      DataFactory.literal('after'),
+    );
+
+    const index = (engine as unknown as { index: { insertQuads: (...args: unknown[]) => unknown } }).index;
+    const insertSpy = vi.spyOn(index, 'insertQuads').mockImplementationOnce(() => {
+      throw new Error('simulated insert failure');
+    });
+
+    await expect(accessor.writeMetadata(container, updated)).rejects.toThrow('simulated insert failure');
+    expect(insertSpy).toHaveBeenCalledTimes(1);
+
+    const retained = await accessor.getMetadata(container);
+    expect(retained.quads().length).toBeGreaterThan(0);
+    expect(retained.quads().some((value) =>
+      value.subject.value === container.path &&
+      value.predicate.value === 'https://schema.org/name' &&
+      value.object.value === 'before'
+    )).toBe(true);
+  });
+
   it('persists distinct server-owned revisions with time frozen, including metadata-only writes', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-10-01T00:00:00Z'));

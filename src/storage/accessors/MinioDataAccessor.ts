@@ -1,3 +1,4 @@
+import { S3ColdFileObjects, type ColdFileObjects } from './ColdFileObjects';
 import { Client, BucketItemStat } from 'minio';
 import { getLoggerFor } from 'global-logger-factory';
 import type { DataAccessor } from '@solid/community-server';
@@ -89,6 +90,10 @@ export class MinioDataAccessor implements DataAccessor {
     });
     this.bucketName = bucketName;
     this.logger.info(`MinioDataAccessor initialized with endpoint: ${endPoint}:${port} (SSL: ${useSSL})`)
+  }
+
+  public coldFileObjects(): ColdFileObjects {
+    return new S3ColdFileObjects(this.client, this.bucketName);
   }
 
   private objectName(url: URL): string {

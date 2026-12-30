@@ -59,7 +59,9 @@ test('RC requires real permission producer and source-bound artifact in the comb
 
 test('stable repeats both actual operations and self-update for its newly built exact archive', () => {
   const job = read('release-desktop.yml').jobs.build_desktop_macos;
-  assert.ok(job.steps.some(step => step.run?.includes('bun scripts/accept-packaged-desktop-permissions.ts')));
+  const permission = job.steps.find(step => step.run?.includes('bun scripts/accept-packaged-desktop-permissions.ts'));
+  assert.ok(permission);
+  assert.match(permission.run, /--issuer "https:\/\/id\.undefineds\.cn\/"/);
   assert.ok(job.steps.some(step => step.run?.includes('node desktop/scripts/packaged-update-acceptance.mjs')));
   const combined = job.steps.find(step => step.run?.includes('node scripts/desktop-acceptance.cjs'));
   assert.ok(combined);

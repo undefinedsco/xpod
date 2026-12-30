@@ -39,7 +39,7 @@ for (const [entryName, filename, format, profile] of [['npm-entry', 'xpod.mjs', 
     const absolute = path.resolve(packageRoot, file);
     const relative = path.relative(packageRoot, absolute).replaceAll(path.sep, '/');
     return !relative.includes('node_modules/') && !hostSources.has(absolute)
-      && !/^(?:src\/(?:npm-entry|client|host|core|module-[^/]+|manifest)\.ts|src\/(?:lib|commands)\/[^/]+\.ts)$/.test(relative);
+      && !/^(?:src\/(?:npm-entry|client|host|core|module-[^/]+|manifest)\.ts|src\/(?:lib|commands)\/[^/]+\.ts|src\/lib\/host-sessions\/(?:[^/]+|scanners\/[^/]+)\.ts)$/.test(relative);
   }) || inputs.some(file => /node_modules\/(?:@solid\/community-server|inngest(?:-cli)?\/|@undefineds.co\/xpod)/.test(file))) {
     throw new Error('Public CLI unexpectedly depends on server, UI or native module sources');
   }

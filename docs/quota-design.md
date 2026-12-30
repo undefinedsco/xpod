@@ -87,6 +87,12 @@ DELETE /v1/quota/pods/:podId
 }
 ```
 
+Authorization:
+
+- `PUT` / `DELETE` require a service token with the `quota:write` scope, or a Solid principal whose account holds the `admin` role (`AccountRoleRepository`). Other Solid principals receive 403.
+- `GET` is allowed for service tokens, `admin` principals, and Solid principals that own the account or Pod (the same ownership proof as `/v1/usage/*`).
+- Unauthenticated requests receive 401.
+
 The CSS-side admin handler `/api/quota/accounts/:accountId` and `/api/quota/pods/:podId` follows the same request and response shape for deployments that still enable that handler.
 
 ## Testing
@@ -97,4 +103,5 @@ Quota changes should verify at least:
 - `DrizzleQuotaService` resolves local, entitlement, env default, and null values correctly.
 - Pod quota writes require a real owning account id.
 - `/v1/quota/*` and `/api/quota/*` reject non-canonical quota fields.
+- `/v1/quota/*` writes are denied to Solid principals without the `admin` role, and reads are limited to owners.
 - Full integration tests keep account/pod usage in the unified table.

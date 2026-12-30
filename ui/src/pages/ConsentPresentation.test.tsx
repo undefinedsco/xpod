@@ -38,7 +38,7 @@ function authValue(overrides: Partial<AuthContextType> = {}): AuthContextType {
   };
 }
 
-function stubConsent(entries: unknown[], client: Record<string, unknown> = { client_id: 'https://app.example/id', client_name: 'Northstar', client_uri: 'https://app.example/' }) {
+function stubConsent(entries: unknown[], client: Record<string, unknown> = { client_id: 'https://app.example/id', client_name: 'Northstar', client_uri: 'https://app.example/' }, pickResponse: Record<string, unknown> = {}) {
   // These presentation cases describe an interaction whose session identity is
   // already bound; the unambiguous pre-bind path is covered in ConsentResume.
   const webId = Array.isArray(entries) && entries.length > 0
@@ -47,7 +47,7 @@ function stubConsent(entries: unknown[], client: Record<string, unknown> = { cli
   const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
     const path = new URL(String(input), window.location.origin).pathname;
     if (path === '/.account/oidc/consent/') return new Response(JSON.stringify({ client, ...(webId ? { webId } : {}) }), { status: 200 });
-    if (path === '/.account/oidc/pick-webid/') return new Response(JSON.stringify({ entries }), { status: 200 });
+    if (path === '/.account/oidc/pick-webid/') return new Response(JSON.stringify({ entries, ...pickResponse }), { status: 200 });
     return new Response('{}', { status: 404 });
   });
   vi.stubGlobal('fetch', fetchMock);
@@ -215,7 +215,7 @@ describe('ConsentPage presentation', () => {
   });
 
   it('shows a missing Pod as the no-WebID view: create and continue, account page, deny', async () => {
-    const fetchMock = stubConsent([]);
+    const fetchMock = stubConsent([], undefined, { accountWebIds: 'none' });
     renderPage();
     expect(await screen.findByRole('heading', { level: 1, name: '还没有 WebID' })).toBeTruthy();
     expect(screen.getAllByRole('heading', { level: 1 })).toHaveLength(1);
@@ -264,7 +264,7 @@ describe('ConsentPage presentation', () => {
   });
 
   it('checks the WebID name in WebID wording and offers no Pod-management shortcut', async () => {
-    stubConsent([]);
+    stubConsent([], undefined, { accountWebIds: 'none' });
     renderPage({ controls: { account: { username: 'alice', pod: '/.account/account/pod/' } } });
     await screen.findByRole('heading', { level: 1, name: '还没有 WebID' });
     expect(screen.queryByText(/也可以在这里直接创建/)).toBeNull();
@@ -311,7 +311,7 @@ describe('ConsentPage presentation', () => {
   it('keeps the missing-Pod branch in the same native host window', async () => {
     const setWindowMode = vi.fn();
     vi.stubGlobal('xpodDesktop', { setWindowMode });
-    stubConsent([]);
+    stubConsent([], undefined, { accountWebIds: 'none' });
     renderPage();
     expect(await screen.findByRole('heading', { level: 1, name: '还没有 WebID' })).toBeTruthy();
 

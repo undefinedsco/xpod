@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { PUBLIC_ROUTE_MISSING_ISSUE, parsePublicRouteState, type PublicRouteState } from './reachability/PublicRouteState';
 import { spawn } from 'node:child_process';
 import { isIP } from 'node:net';
 import { getLoggerFor } from 'global-logger-factory';
@@ -8,6 +9,10 @@ import { FrpcProcessManager, type FrpcRuntimeStatus } from './frp/FrpcProcessMan
 import { AcmeCertificateManager } from './acme/AcmeCertificateManager';
 import { ClusterCertificateManager } from './acme/ClusterCertificateManager';
 import { EdgeNodeCapabilityDetector, type NetworkAddressInfo } from './EdgeNodeCapabilityDetector';
+import {
+  validateModelGatewayAdvertisement,
+  type EdgeNodeModelCapabilityAdvertisement,
+} from './model-gateway/types';
 import {
   acceptSignaledRawTcpP2PConnectionOnce,
   createP2PDataPlaneHandler,
@@ -54,6 +59,18 @@ export interface EdgeNodeAgentOptions {
   metadata?: Record<string, unknown>;
   intervalMs?: number;
   onHeartbeatResponse?: (data: unknown) => void;
+  /**
+   * Whether this node has a public entry right now. Reported in every heartbeat
+   * so Cloud stops offering a canonical URL nobody can reach. It must be a
+   * side-effect-free read; failures are tolerated and simply omit the field.
+   */
+  publicRoute?: () => Promise<PublicRouteState | undefined>;
+  /**
+   * Optional supplier of this node's local AI Gateway capability advertisement.
+   * Must be side-effect-free or perform bounded loopback probes; invalid or failing
+   * results are logged and omitted so normal heartbeats are never disrupted.
+   */
+  modelGatewaySupplier?: () => Promise<EdgeNodeModelCapabilityAdvertisement | undefined>;
   acme?: {
     mode?: 'local' | 'cluster';
     email?: string;
@@ -105,6 +122,7 @@ export interface EdgeNodeAgentOptions {
 export class EdgeNodeAgent {
   private readonly logger = getLoggerFor(this);
   private heartbeat?: EdgeNodeSignalClient;
+  private publicRouteMissingReported = false;
   private frpManager?: FrpcProcessManager;
   private localCertificate?: AcmeCertificateManager;
   private clusterCertificate?: ClusterCertificateManager;
@@ -162,9 +180,24 @@ export class EdgeNodeAgent {
       directCandidates: options.directCandidates,
       pods: options.pods,
       intervalMs: options.intervalMs,
-      metadataSupplier: () => {
+      metadataSupplier: async () => {
+        const [publicRoute, modelGateway] = await Promise.all([
+          this.readPublicRoute(options),
+          this.readModelGateway(options),
+        ]);
+        const baseMetadata = this.buildHeartbeatMetadata(options);
+        const existingCapabilities = baseMetadata.capabilities && typeof baseMetadata.capabilities === 'object' && !Array.isArray(baseMetadata.capabilities)
+          ? baseMetadata.capabilities as Record<string, unknown>
+          : undefined;
         const metadataPayload = {
-          ...this.buildHeartbeatMetadata(options),
+          ...baseMetadata,
+          ...(publicRoute ? { publicRoute } : {}),
+          ...(modelGateway ? {
+            capabilities: {
+              ...(existingCapabilities ?? {}),
+              modelGateway,
+            },
+          } : {}),
           system: systemMetrics,
         } as Record<string, unknown>;
         return this.recordWithContent(metadataPayload);
@@ -332,6 +365,41 @@ export class EdgeNodeAgent {
       totalMem: os.totalmem(),
       freeMem: os.freemem(),
     };
+  }
+
+  private async readPublicRoute(options: EdgeNodeAgentOptions): Promise<PublicRouteState | undefined> {
+    if (!options.publicRoute) {
+      return undefined;
+    }
+    try {
+      return parsePublicRouteState(await options.publicRoute());
+    } catch (error) {
+      this.logger.debug(`Failed to read public route state: ${error}`);
+      return undefined;
+    }
+  }
+
+  private async readModelGateway(
+    options: EdgeNodeAgentOptions,
+  ): Promise<EdgeNodeModelCapabilityAdvertisement | undefined> {
+    if (!options.modelGatewaySupplier) {
+      return undefined;
+    }
+    try {
+      const raw = await options.modelGatewaySupplier();
+      if (!raw) {
+        return undefined;
+      }
+      const validated = validateModelGatewayAdvertisement(raw, { nodeId: options.nodeId });
+      if (!validated.ok) {
+        this.logger.debug(`Ignoring invalid modelGateway advertisement: ${validated.reason}`);
+        return undefined;
+      }
+      return validated.value;
+    } catch (error) {
+      this.logger.debug(`Failed to read modelGateway capability advertisement: ${error}`);
+      return undefined;
+    }
   }
 
   private buildHeartbeatMetadata(options: EdgeNodeAgentOptions): Record<string, unknown> {
@@ -570,11 +638,22 @@ export class EdgeNodeAgent {
       : undefined;
   }
 
+  /** Warns once when the missing-public-entry issue appears, again only after it cleared. */
+  private noteReachabilityIssues(issues: unknown): void {
+    const missing = Array.isArray(issues)
+      && issues.some((issue) => (issue as { code?: unknown } | undefined)?.code === PUBLIC_ROUTE_MISSING_ISSUE.code);
+    if (missing && !this.publicRouteMissingReported) {
+      this.logger.warn(`Cloud reports: ${PUBLIC_ROUTE_MISSING_ISSUE.message}`);
+    }
+    this.publicRouteMissingReported = missing;
+  }
+
   private handleHeartbeatResponse(data: unknown): void {
     if (!data || typeof data !== 'object') {
       return;
     }
     const body = data as Record<string, any>;
+    this.noteReachabilityIssues(body.issues);
     const metadata = body.metadata as Record<string, any> | undefined;
     this.clusterCertificate?.handleHeartbeatMetadata(metadata);
     const tunnel = metadata?.tunnel as Record<string, any> | undefined;

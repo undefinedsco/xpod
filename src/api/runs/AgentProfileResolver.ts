@@ -1,5 +1,5 @@
 import { getLoggerFor } from 'global-logger-factory';
-import { resolveAgentConfig } from '../../agents/config/resolve';
+import { isRuntimeKind, resolveAgentConfig } from '../../agents/config/resolve';
 import type { ResolvedAgentConfig } from '../../agents/config/types';
 import type { AuthContext } from '../auth/AuthContext';
 import type { PodAccessFetchProvider, PodAccessRequestContext } from '../ai-gateway/pod/OwnerPodAccess';
@@ -247,7 +247,7 @@ export function mergeAgentProfileIntoRuntimeConfig(input: MergeAgentProfileInput
       id,
       displayName: id,
       systemPrompt: '',
-      executorType: runtimeConfig.runner.type === 'agy' ? 'pi' : runtimeConfig.runner.type,
+      executorType: isRuntimeKind(runtimeConfig.runner.type) ? runtimeConfig.runner.type : 'pi',
       ...(effectiveRole ? { agentRole: effectiveRole } : {}),
       ...(effectiveModel ? { model: effectiveModel } : {}),
       ...(effectivePermissionMode ? { permissionMode: effectivePermissionMode } : {}),

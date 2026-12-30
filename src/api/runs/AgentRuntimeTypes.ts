@@ -1,15 +1,17 @@
 import type { ResolvedAgentConfig } from '../../agents/config/types';
 import type { AIConnectionInvocationConfig } from '../../agents/types';
 import type { WorkspaceRef } from '../workspace/types';
+import type { SwarmWorkerRole } from './SwarmTierPolicy';
 
 import type {
+  AcpConcurrencySnapshot,
   DeviceTaskExecutors as DeviceTaskExecutorsContract,
   TaskExecutorReason,
   TaskExecutorReasonCode,
   TaskExecutorStatus as TaskExecutorStatusContract,
 } from '@undefineds.co/extension-host-contracts';
 
-export type { TaskExecutorReason, TaskExecutorReasonCode } from '@undefineds.co/extension-host-contracts';
+export type { AcpConcurrencySnapshot, TaskExecutorReason, TaskExecutorReasonCode } from '@undefineds.co/extension-host-contracts';
 
 /** Runtime allowlist for a projection that crosses a process/UI boundary. */
 const TASK_EXECUTOR_REASON_CODES: ReadonlySet<string> = new Set([
@@ -56,7 +58,7 @@ export function taskExecutorReason(
  */
 export function taskExecutorReasonForLaunchBlock(code: string): TaskExecutorReasonCode {
   if (code === 'version-mismatch') return 'upgrade-required';
-  if (code === 'version-probe-failed') return 'probe-inconclusive';
+  if (code === 'version-probe-failed' || code === 'start-check-failed') return 'probe-inconclusive';
   if (code === 'sandbox-unavailable' || code === 'unsupported-platform' || code === 'probe-failed') {
     return 'isolation-failed';
   }
@@ -69,16 +71,24 @@ export type RunnerProtocol = 'pi' | 'acp';
  * and is an executor, not a synthetic model: it must never appear in
  * `/v1/models` or a provider pool.
  */
-export type AcpRunnerType = 'agy' | 'codebuddy' | 'claude' | 'codex';
+export type AcpRunnerType = 'agy' | 'codebuddy' | 'claude' | 'codex' | 'dsh';
 export type RunnerType = 'pi' | AcpRunnerType;
 export type AgentRole = 'superagent' | 'worker';
+
+interface AcpExecution {
+  label: string;
+  requiresInstalledCapability: boolean;
+  /** Runs on the owner's Xpod models instead of a vendor sign-in of its own. */
+  xpodModels?: boolean;
+}
 
 const ACP_EXECUTION = {
   agy: { label: 'AGY', requiresInstalledCapability: true },
   codebuddy: { label: 'CodeBuddy', requiresInstalledCapability: false },
   claude: { label: 'Claude Code', requiresInstalledCapability: true },
   codex: { label: 'Codex', requiresInstalledCapability: false },
-} satisfies Record<AcpRunnerType, { label: string; requiresInstalledCapability: boolean }>;
+  dsh: { label: 'DeepSeek Harness', requiresInstalledCapability: true, xpodModels: true },
+} satisfies Record<AcpRunnerType, AcpExecution>;
 
 export function acpExecutorLabel(type: AcpRunnerType): string {
   return ACP_EXECUTION[type].label;
@@ -90,6 +100,11 @@ export function isAcpRunnerType(value: unknown): value is AcpRunnerType {
 
 export function requiresInstalledAcpCapability(type: AcpRunnerType): boolean {
   return ACP_EXECUTION[type].requiresInstalledCapability;
+}
+
+export function usesXpodModels(type: AcpRunnerType): boolean {
+  const execution: AcpExecution = ACP_EXECUTION[type];
+  return execution.xpodModels === true;
 }
 
 export function isRunnerType(value: unknown): value is RunnerType {
@@ -292,6 +307,27 @@ export interface AgentRuntimeConfig {
    */
   agentRole?: AgentRole;
   /**
+   * Optional explicit model ID requested for this Run (used by ACP executors
+   * that advertise their own model catalog via `session/new`).
+   */
+  model?: string;
+  /**
+   * Optional logical Swarm model tier (`helium`, `neon`, `carbon`, `hydrogen`,
+   * `fast`, `balanced`, `strong`, etc.) resolved against the executor's live
+   * model catalog when available.
+   */
+  modelTier?: string;
+  /**
+   * Optional Swarm worker role (`builder`, `verifier`, `scout`). Read-only
+   * roles (`verifier`, `scout`) enforce read-only ACP session mode and
+   * fail-closed denial of write/edit tool permission requests.
+   */
+  swarmRole?: SwarmWorkerRole;
+  /**
+   * Optional workspace-relative paths this worker is permitted to modify.
+   */
+  ownedPaths?: readonly string[];
+  /**
    * Invocation-scoped Xpod AI Connection. Model runners fail closed without it;
    * raw Pod provider credentials must never be placed in agentConfig.
    */
@@ -379,16 +415,25 @@ function readInvocationAiConnections<TContext>(context: TContext | undefined): A
  * `sign-in-required` means the supervised ACP executor answered the exact ACP
  * v1 `auth_required` code (-32000) on `session/new` or `session/prompt`. It is a
  * historical fact about that attempt, never the current vendor account status.
+ * `sign-in-owner-review-required` means candidate publication preserved an existing
+ * authorization; the owner must review it before retrying, without another code.
+ * Older readers intentionally omit unknown reasons; they cannot display this
+ * newer explanation until upgraded.
  */
-export type AgentRuntimeFailureReason = 'sign-in-required';
+export type AgentRuntimeFailureReason = 'sign-in-required' | 'sign-in-owner-review-required';
 
 /** Runtime allowlist for a reason that crosses the local store/UI boundary. */
 export function isAgentRuntimeFailureReason(value: unknown): value is AgentRuntimeFailureReason {
-  return value === 'sign-in-required';
+  return value === 'sign-in-required' || value === 'sign-in-owner-review-required';
 }
 
 export type AgentRuntimeEvent =
   | { type: 'text'; text: string }
+  /**
+   * One executor tool operation. `output` is true when it changed the Run's
+   * workspace. Only this fact crosses the boundary: no tool name, path or text.
+   */
+  | { type: 'activity'; output: boolean }
   | { type: 'error'; message: string; failureReason?: AgentRuntimeFailureReason }
   | {
     type: 'waiting_runner';

@@ -29,6 +29,10 @@ export class PodDeletionLifecycleService {
     this.root = new URL(options.storageBaseUrl);
   }
 
+  public get storageRoot(): string {
+    return this.root.href.replace(/\/?$/u, '/');
+  }
+
   public async whileCreating<T>(name: unknown, create: () => Promise<T>): Promise<T> {
     if (typeof name !== 'string' || !name.trim()) { return create(); }
     const storageUrl = new URL(`${encodeURIComponent(name.trim())}/`, this.root).href;

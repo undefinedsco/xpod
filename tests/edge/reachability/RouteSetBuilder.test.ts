@@ -227,7 +227,64 @@ describe('buildRouteSet', () => {
   });
 });
 
+describe('buildRouteSet without a public entry', () => {
+  const base = {
+    nodeId: 'node-1',
+    canonicalUrl: 'https://node-1.pods.example/',
+    publicUrl: 'https://node-1.pods.example/',
+    connectivityStatus: 'unknown' as const,
+  };
+
+  it('does not offer public-direct and says why', () => {
+    const routeSet = buildRouteSet({
+      ...base,
+      metadata: { publicRoute: { configured: false, available: false } },
+    }, { audience: 'public' });
+    expect(routeSet.routes).toEqual([]);
+    expect(routeSet.issues).toEqual([ expect.objectContaining({ code: 'public-route-missing' }) ]);
+  });
+
+  it('still returns a tunnel route when one exists', () => {
+    const routeSet = buildRouteSet({
+      ...base,
+      metadata: {
+        publicRoute: { configured: false, available: false },
+        tunnel: { status: 'active', entrypoint: 'https://node-1-tunnel.example/' },
+      },
+    }, { audience: 'public' });
+    expect(routeSet.routes.map((route) => route.kind)).toEqual([ 'user-tunnel' ]);
+    expect(routeSet.issues).toHaveLength(1);
+  });
+
+  it('keeps the old behaviour when the node never reported its public route', () => {
+    const routeSet = buildRouteSet({ ...base, metadata: {} }, { audience: 'public' });
+    expect(routeSet.routes.map((route) => route.kind)).toEqual([ 'public-direct' ]);
+    expect(routeSet.issues).toBeUndefined();
+  });
+
+  it('keeps public-direct when the node reports a public entry', () => {
+    const routeSet = buildRouteSet({
+      ...base,
+      metadata: { publicRoute: { configured: true, available: true, provider: 'ngrok' } },
+    }, { audience: 'public' });
+    expect(routeSet.routes.map((route) => route.kind)).toEqual([ 'public-direct' ]);
+    expect(routeSet.issues).toBeUndefined();
+  });
+});
+
 describe('buildPublicAccessRoutes', () => {
+  it('withholds the canonical URL when the node has no public entry', () => {
+    expect(buildPublicAccessRoutes({
+      canonicalUrl: 'https://node-1.pods.example/',
+      publicRouteConfigured: false,
+    })).toEqual([]);
+    expect(buildPublicAccessRoutes({
+      canonicalUrl: 'https://node-1.pods.example/',
+      publicRouteConfigured: false,
+      tunnelEndpoint: 'https://tunnel.example/',
+    }).map((route) => route.kind)).toEqual([ 'user-tunnel' ]);
+  });
+
   it('reports the canonical URL with the health the node can actually prove', () => {
     const unavailable = buildPublicAccessRoutes({ canonicalUrl: 'https://node-1.pods.example/' });
     expect(unavailable).toEqual([{

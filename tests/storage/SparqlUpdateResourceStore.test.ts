@@ -1,5 +1,6 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { DataFactory } from 'n3';
+import { Parser } from 'sparqljs';
 import { Readable } from 'stream';
 import arrayifyStream from 'arrayify-stream';
 import {
@@ -11,6 +12,7 @@ import {
   guardedStreamFrom,
   guardStream,
 } from '@solid/community-server';
+import { buildTaskCancelSparqlUpdate } from '../../packages/xpod-cli/src/commands/task';
 import { SparqlUpdateResourceStore } from '../../src/storage/SparqlUpdateResourceStore';
 import { DisabledSparqlFeatureError, UnsupportedSparqlQueryError } from '../../src/storage/rdf';
 
@@ -69,6 +71,41 @@ describe('SparqlUpdateResourceStore', () => {
   });
 
   describe('literal handling in SPARQL UPDATE', () => {
+    it.each([
+      ['quotes', 'text "one"'],
+      ['line breaks', 'a\nb\r\nc'],
+      ['backslashes', 'C:\\temp\\file'],
+      ['nested JSON', JSON.stringify({ path: 'C:\\temp', lines: ['\\n', 'one\n"two"'] })],
+      ['literal escape', '"quoted"\\n'],
+      ['triple quotes', 'line\n"""text"""'],
+      ['trailing backslash', '"text"\\'],
+      ['control characters', '\t\f\r\n\b'],
+      ['unicode', '路径\\目录\n"hello"'],
+      ['language', '"bonjour"\\n', 'fr'],
+      ['datatype', '{"path":"C:\\\\temp"}', '', 'urn:test:json'],
+    ])('preserves %s through normalized insert and delete', async (_case, value, language?: string, datatype?: string) => {
+      const suffix = language ? '@' + language : datatype ? '^^<' + datatype + '>' : '';
+      const triple = '<urn:test:s> <urn:test:p> ' + JSON.stringify(value) + suffix + ' .';
+      const update = 'DELETE DATA { ' + triple + ' }; INSERT DATA { ' + triple + ' }';
+      const path = 'https://example.org/doc';
+      await store.modifyResource({ path }, createPatch(update));
+
+      const parsed = new Parser().parse(accessor.executeSparqlUpdate.mock.calls[0][0]);
+      if (!('updates' in parsed)) throw new Error('Expected normalized update');
+      expect(parsed.updates).toHaveLength(2);
+      for (const op of parsed.updates) {
+        const graphs = 'insert' in op ? op.insert : 'delete' in op ? op.delete : [];
+        expect(graphs).toMatchObject([{
+          type: 'graph', name: { value: path },
+          triples: [{ object: {
+            termType: 'Literal', value, language: language ?? '',
+            datatype: { value: language ? 'http://www.w3.org/1999/02/22-rdf-syntax-ns#langString'
+              : datatype ?? 'http://www.w3.org/2001/XMLSchema#string' },
+          } }],
+        }]);
+      }
+    });
+
     it('correctly serializes string literals with double quotes', async () => {
       const sparql = `
         DELETE DATA {
@@ -253,6 +290,36 @@ describe('SparqlUpdateResourceStore', () => {
       expect(executedQuery).toContain(`<${identifier.path}#message> <https://schema.org/name> ?name`);
     });
 
+    it('resolves relative IRIs against the patched document, also in WHERE', async () => {
+      const update = buildTaskCancelSparqlUpdate({ taskId: 'task-1', reason: 'No longer needed' });
+      expect(update).toContain('<#task-1> a udfs:Task');
+
+      await store.modifyResource({ path: 'http://localhost:3000/pod/.data/task/index.ttl' }, createPatch(update));
+
+      const executedQuery = accessor.executeSparqlUpdate.mock.calls[0][0];
+      expect(executedQuery).toContain('<http://localhost:3000/pod/.data/task/index.ttl#task-1>');
+      expect(executedQuery).not.toContain('<#');
+    });
+
+    it('keeps nested WHERE patterns in the target resource graph', async () => {
+      const identifier = { path: 'http://localhost:3000/alice/chat.ttl' };
+      const patch = createPatch(`
+        PREFIX s: <https://schema.org/>
+        DELETE { <#m> s:name ?old . }
+        WHERE {
+          <#m> a s:Message .
+          OPTIONAL { <#m> s:name ?old . }
+          FILTER NOT EXISTS { <#m> s:locked true . }
+        }
+      `);
+
+      await store.modifyResource(identifier, patch);
+
+      const executedQuery = accessor.executeSparqlUpdate.mock.calls[0][0].replace(/\s+/gu, ' ');
+      expect(executedQuery).toContain(`OPTIONAL { GRAPH <${identifier.path}> {`);
+      expect(executedQuery).toMatch(new RegExp(`NOT EXISTS ?\\{ GRAPH <${identifier.path}> \\{`, 'u'));
+    });
+
     it('rewrites DELETE/INSERT WHERE default graph updates without generating invalid BGP templates', async () => {
       const identifier = { path: 'http://localhost:3000/alice/chat.ttl' };
       const patch = createPatch(`
@@ -338,6 +405,64 @@ describe('SparqlUpdateResourceStore', () => {
       `);
 
       await expect(store.modifyResource(identifier, patch)).rejects.toBeInstanceOf(ForbiddenHttpError);
+    });
+
+    it('passes timeoutMs to executeSparqlUpdate', async () => {
+      const identifier = { path: 'http://localhost:3000/alice/doc.ttl' };
+      const patch = createPatch(`
+        INSERT DATA {
+          GRAPH <${identifier.path}> {
+            <${identifier.path}#item> <https://schema.org/name> "bounded" .
+          }
+        }
+      `);
+
+      await store.modifyResource(identifier, patch);
+
+      expect(accessor.executeSparqlUpdate).toHaveBeenCalledWith(
+        expect.any(String),
+        identifier.path,
+        undefined,
+        { timeoutMs: 30_000 },
+      );
+    });
+
+    it('times out a hung patch.data stream and releases the write lock for subsequent patches', async () => {
+      vi.useFakeTimers();
+      try {
+        const identifier = { path: 'http://localhost:3000/alice/hung.ttl' };
+        const hungStream = guardStream(new Readable({ read() {} }));
+        const destroySpy = vi.spyOn(hungStream, 'destroy');
+        const hungPatch = {
+          data: hungStream,
+          metadata: new RepresentationMetadata({ contentType: 'application/sparql-update' }),
+          binary: true,
+          isEmpty: false,
+          algebra: {},
+        };
+
+        const pending = store.modifyResource(identifier, hungPatch);
+        const assertion = expect(pending).rejects.toMatchObject({
+          statusCode: 408,
+          name: 'RequestTimeoutHttpError',
+        });
+        await vi.advanceTimersByTimeAsync(30_000);
+        await assertion;
+        expect(destroySpy).toHaveBeenCalledTimes(1);
+        expect(accessor.executeSparqlUpdate).not.toHaveBeenCalled();
+
+        // Subsequent PATCH on the same resource succeeds immediately (lock was released).
+        await store.modifyResource(identifier, createPatch(`
+          INSERT DATA {
+            GRAPH <${identifier.path}> {
+              <${identifier.path}#item> <https://schema.org/name> "after-timeout" .
+            }
+          }
+        `));
+        expect(accessor.executeSparqlUpdate).toHaveBeenCalledTimes(1);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 

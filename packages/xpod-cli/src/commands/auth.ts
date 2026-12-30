@@ -1,16 +1,13 @@
 import type { CommandModule } from 'yargs';
 import {
-  login,
-  getAccountControls,
-  getAccountData,
-  createClientCredentials,
+  accountSessionStore,
   listClientCredentials,
   revokeClientCredential,
-} from '../lib/css-account';
+} from '@undefineds.co/xpod-client';
 import { formatUnreachableServerMessage, resolveLoginServerUrl } from '../lib/login-server';
 import { runLoginFlow } from '../lib/login-flow';
-import { saveCredentials, clearCredentials, getSolidCredentialsPath } from '../lib/credentials-store';
-import { promptPassword, promptText } from '../lib/prompt';
+import { issueCliCredentials, resolveAccountSession, selectAccountWebId, type AccountSession } from '../lib/account-session';
+import { clearCredentials } from '../lib/credentials-store';
 import { getStoredAuthStatus } from '../lib/auth-context';
 import { clearOidcSessionStorage } from '../lib/oidc-session-storage';
 import { CliCommandError, handleCliError, writeJsonResult } from '../lib/output';
@@ -48,29 +45,26 @@ interface RevokeArgs extends AuthArgs {
   'client-id': string;
 }
 
-async function resolveExplicitWebId(input: {
-  token: string;
-  baseUrl: string;
-  explicitWebId?: string;
-}): Promise<string> {
-  if (input.explicitWebId) {
-    return input.explicitWebId;
+/** Resolve the server and a signed-in account session (cached, remembered email, or prompt). */
+async function openAccountSession(argv: AuthArgs & { email?: string; password?: string }): Promise<AccountSession> {
+  const resolved = await resolveLoginServerUrl({ explicitUrl: argv.url });
+  if (!resolved.reachable) {
+    console.error(formatUnreachableServerMessage(resolved));
+    process.exit(1);
   }
-
-  const accountData = await getAccountData(input.token, input.baseUrl);
-  const webIds = accountData ? Object.keys(accountData.webIds) : [];
-  if (webIds.length === 1 && webIds[0]) {
-    return webIds[0];
+  if (resolved.source === 'auto' && resolved.alternateUrl) {
+    console.log(`Server: ${resolved.url} (use --url ${resolved.alternateUrl} to switch)`);
   }
-  if (webIds.length > 1) {
-    throw new CliCommandError(
-      'webid_ambiguous',
-      'Multiple WebIDs are configured. Re-run with --web-id to select the acting identity.',
-      2,
-      { webIds },
-    );
+  try {
+    return await resolveAccountSession({
+      baseUrl: resolved.url,
+      email: argv.email,
+      password: argv.password,
+      interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
+    });
+  } catch (error) {
+    handleCliError(error, false);
   }
-  throw new CliCommandError('webid_missing', 'No WebID found. Specify --web-id explicitly.', 2);
 }
 
 const loginCommand: CommandModule<AuthArgs, LoginArgs> = {
@@ -113,82 +107,47 @@ const createCredentialsCommand: CommandModule<AuthArgs, CreateCredentialsArgs> =
       .option('name', { type: 'string', description: 'Credential label' })
       .option('output', { type: 'boolean', default: false, description: 'Do not save credentials; print non-secret metadata only' }),
   handler: async (argv) => {
-    const resolved = await resolveLoginServerUrl({ explicitUrl: argv.url });
-    if (!resolved.reachable) {
-      console.error(formatUnreachableServerMessage(resolved));
-      process.exit(1);
-    }
-    const baseUrl = resolved.url;
-    if (resolved.source === 'auto' && resolved.alternateUrl) {
-      console.log(`Server: ${baseUrl} (use --url ${resolved.alternateUrl} to switch)`);
-    }
-
-    // Prompt for email if not provided
-    let email = argv.email;
-    if (!email) {
-      email = await promptText('Email: ');
-      if (!email) {
-        console.error('Email is required');
-        process.exit(1);
-      }
-    }
-
-    // Prompt for password if not provided (secure input)
-    let password = argv.password;
-    if (!password) {
-      password = await promptPassword('Password: ');
-      if (!password) {
-        console.error('Password is required');
-        process.exit(1);
-      }
-    }
-
-    const token = await login(email, password, baseUrl);
-    if (!token) {
-      console.error('Login failed.');
-      process.exit(1);
-    }
-
-    const controls = await getAccountControls(token, baseUrl);
-    if (!controls?.clientCredentials) {
+    const { baseUrl, token, data } = await openAccountSession(argv);
+    if (!data.controls.clientCredentials) {
       console.error('Cannot find client credentials endpoint.');
       process.exit(1);
     }
 
     let webId: string;
     try {
-      webId = await resolveExplicitWebId({
-        token,
-        baseUrl,
+      webId = await selectAccountWebId({
+        accountWebIds: Object.keys(data.webIds),
         explicitWebId: argv['web-id'],
+        interactive: Boolean(process.stdin.isTTY && process.stdout.isTTY),
       });
     } catch (error) {
       handleCliError(error, false);
     }
 
-    const cred = await createClientCredentials(token, controls.clientCredentials, webId, argv.name);
-    if (!cred) {
-      console.error('Failed to create credentials.');
-      process.exit(1);
+    let issued;
+    try {
+      issued = await issueCliCredentials({
+        baseUrl,
+        token,
+        credentialsEndpoint: data.controls.clientCredentials,
+        webId,
+        podRoot: Object.keys(data.pods)[0] ?? '',
+        credentialName: argv.name,
+        accountWebIds: Object.keys(data.webIds),
+        outputOnly: argv.output === true,
+      });
+    } catch (error) {
+      handleCliError(error, false);
     }
 
     if (!argv.output) {
-      saveCredentials({
-        url: baseUrl,
-        webId,
-        authType: 'client_credentials',
-        secrets: {
-          clientId: cred.id,
-          clientSecret: cred.secret ?? '',
-        },
-      });
-      console.log(`\nSaved to ${getSolidCredentialsPath()}`);
+      console.log(`\nSaved to ${issued.credentialsPath}`);
       console.log('\n✓ Setup complete! You can now use xpod commands without entering password.');
       console.log('  Example: xpod auth whoami');
     } else {
       console.log('Credentials created.');
     }
-    console.log(`  client_id: ${cred.id}`);
+    console.log(`  client_id: ${issued.clientId}`);
     console.log(`  webId:     ${webId}`);
   },
 };
@@ -201,41 +160,7 @@ const listCommand: CommandModule<AuthArgs, ListArgs> = {
       .option('email', { type: 'string', description: 'Account email (will prompt if not provided)' })
       .option('password', { type: 'string', description: 'Account password (will prompt securely if not provided)' }),
   handler: async (argv) => {
-    const resolved = await resolveLoginServerUrl({ explicitUrl: argv.url });
-    if (!resolved.reachable) {
-      console.error(formatUnreachableServerMessage(resolved));
-      process.exit(1);
-    }
-    const baseUrl = resolved.url;
-    if (resolved.source === 'auto' && resolved.alternateUrl) {
-      console.log(`Server: ${baseUrl} (use --url ${resolved.alternateUrl} to switch)`);
-    }
-
-    // Prompt for email if not provided
-    let email = argv.email;
-    if (!email) {
-      email = await promptText('Email: ');
-      if (!email) {
-        console.error('Email is required');
-        process.exit(1);
-      }
-    }
-
-    // Prompt for password if not provided (secure input)
-    let password = argv.password;
-    if (!password) {
-      password = await promptPassword('Password: ');
-      if (!password) {
-        console.error('Password is required');
-        process.exit(1);
-      }
-    }
-
-    const token = await login(email, password, baseUrl);
-    if (!token) {
-      console.error('Login failed.');
-      process.exit(1);
-    }
+    const { baseUrl, token } = await openAccountSession(argv);
 
     const creds = await listClientCredentials(token, baseUrl);
     if (creds.length === 0) {
@@ -260,41 +185,7 @@ const revokeCommand: CommandModule<AuthArgs, RevokeArgs> = {
       .option('password', { type: 'string', description: 'Account password (will prompt securely if not provided)' })
       .option('client-id', { type: 'string', demandOption: true, description: 'Client ID to revoke' }),
   handler: async (argv) => {
-    const resolved = await resolveLoginServerUrl({ explicitUrl: argv.url });
-    if (!resolved.reachable) {
-      console.error(formatUnreachableServerMessage(resolved));
-      process.exit(1);
-    }
-    const baseUrl = resolved.url;
-    if (resolved.source === 'auto' && resolved.alternateUrl) {
-      console.log(`Server: ${baseUrl} (use --url ${resolved.alternateUrl} to switch)`);
-    }
-
-    // Prompt for email if not provided
-    let email = argv.email;
-    if (!email) {
-      email = await promptText('Email: ');
-      if (!email) {
-        console.error('Email is required');
-        process.exit(1);
-      }
-    }
-
-    // Prompt for password if not provided (secure input)
-    let password = argv.password;
-    if (!password) {
-      password = await promptPassword('Password: ');
-      if (!password) {
-        console.error('Password is required');
-        process.exit(1);
-      }
-    }
-
-    const token = await login(email, password, baseUrl);
-    if (!token) {
-      console.error('Login failed.');
-      process.exit(1);
-    }
+    const { baseUrl, token } = await openAccountSession(argv);
 
     const ok = await revokeClientCredential(token, argv['client-id'], baseUrl);
     if (ok) {
@@ -313,6 +204,7 @@ const logoutCommand: CommandModule<AuthArgs, AuthArgs> = {
   handler: async (argv) => {
     clearOidcSessionStorage();
     clearCredentials();
+    accountSessionStore.clear();
     if (argv.json) {
       writeJsonResult({ authenticated: false });
       return;

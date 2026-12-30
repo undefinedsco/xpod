@@ -242,6 +242,7 @@ export interface InferenceOptions {
   model?: string;
   temperature?: number;
   max_tokens?: number;
+  reasoning_effort?: 'none' | 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | string;
   tools?: unknown[];
   tool_choice?: ToolChoice;
 }

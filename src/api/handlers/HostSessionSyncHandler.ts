@@ -1,0 +1,415 @@
+import type { ServerResponse } from 'node:http';
+import type { ApiServer, RouteHandler } from '../ApiServer';
+import { isSolidAuth } from '../auth/AuthContext';
+import type { NodeTokenAuthenticator } from '../auth/NodeTokenAuthenticator';
+import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
+import {
+  DEFAULT_DEVICE_POLL_WAIT_SECONDS,
+  MAX_DEVICE_POLL_WAIT_SECONDS,
+  type HostSessionContinueBroker,
+  type HostSessionContinueJobOutcome,
+} from '../service/HostSessionContinueBroker';
+import type { HostSessionContinueService } from '../service/HostSessionContinueService';
+import type { HostSessionSyncContext, HostSessionSyncService } from '../service/HostSessionSyncService';
+import type { HostSessionDataPlane } from '../service/host-sessions';
+import { sendPodAccessFailure } from './PodAccessFailureResponse';
+import { readBoundedRequestBody } from './readBoundedRequestBody';
+
+const MAX_SYNC_BODY_BYTES = 4 * 1024 * 1024;
+const MAX_CONTINUE_BODY_BYTES = 512 * 1024;
+
+export interface HostSessionSyncHandlerOptions {
+  /** Legacy Pod-backed service (retained for backward compatibility). */
+  service?: HostSessionSyncService;
+  /** Orthogonal Zero-Pod data plane (preferred default for production). */
+  dataPlane?: HostSessionDataPlane;
+  continueService?: HostSessionContinueService;
+  broker?: HostSessionContinueBroker;
+  nodeAuth?: Pick<NodeTokenAuthenticator, 'canAuthenticate' | 'authenticate'>;
+  ownedDeviceIds?: (webId: string) => Promise<string[]>;
+}
+
+function sendJson(response: ServerResponse, statusCode: number, payload: unknown, headers?: Record<string, string>): void {
+  response.statusCode = statusCode;
+  response.setHeader('Content-Type', 'application/json');
+  if (headers) {
+    for (const [key, value] of Object.entries(headers)) {
+      response.setHeader(key, value);
+    }
+  }
+  response.end(JSON.stringify(payload));
+}
+
+function sendHandlerError(response: ServerResponse, error: unknown): void {
+  if (sendPodAccessFailure(response, error)) return;
+  const statusCode = (error as { statusCode?: number; status?: number })?.statusCode
+    ?? (error as { statusCode?: number; status?: number })?.status
+    ?? 400;
+  const message = error instanceof Error ? error.message : 'Host session request failed';
+  sendJson(response, statusCode >= 400 && statusCode < 600 ? statusCode : 400, { error: message }, {
+    'Cache-Control': 'no-store',
+  });
+}
+
+function decodePathParam(raw: string | undefined): string {
+  const value = raw ?? '';
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function parseDeviceId(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw Object.assign(new Error('deviceId is required'), { statusCode: 400 });
+  }
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 128) {
+    throw Object.assign(new Error('deviceId must be a non-empty string up to 128 characters'), { statusCode: 400 });
+  }
+  return trimmed;
+}
+
+function parseWaitSeconds(raw: string | null): number {
+  if (!raw || !raw.trim()) return DEFAULT_DEVICE_POLL_WAIT_SECONDS;
+  const parsed = Number(raw.trim());
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    throw Object.assign(new Error('wait must be a non-negative number of seconds'), { statusCode: 400 });
+  }
+  return Math.min(parsed, MAX_DEVICE_POLL_WAIT_SECONDS);
+}
+
+function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw Object.assign(new Error('outcome must be a JSON object'), { statusCode: 400 });
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.ok === true) {
+    if (Array.isArray(obj.messages)) {
+      const messages = obj.messages
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object' && !Array.isArray(item))
+        .map((item) => {
+          const role: 'user' | 'assistant' | 'system' = item.role === 'user' || item.role === 'assistant' || item.role === 'system'
+            ? item.role
+            : 'user';
+          return {
+            key: typeof item.key === 'string' ? item.key : '',
+            role,
+            content: typeof item.content === 'string' ? item.content : '',
+            createdAt: typeof item.createdAt === 'string' ? item.createdAt : new Date().toISOString(),
+            ...(typeof item.senderName === 'string' && item.senderName.trim()
+              ? { senderName: item.senderName.trim().slice(0, 160) }
+              : {}),
+          };
+        });
+      return {
+        ok: true,
+        messages,
+        nextCursor: typeof obj.nextCursor === 'string' ? obj.nextCursor : null,
+        hasMore: Boolean(obj.hasMore),
+      };
+    }
+    if (typeof obj.replyText !== 'string') {
+      throw Object.assign(new Error('outcome.replyText must be a string (or messages array) when ok=true'), { statusCode: 400 });
+    }
+    return {
+      ok: true,
+      replyText: obj.replyText,
+      ...(typeof obj.newNativeSessionId === 'string' && obj.newNativeSessionId.trim()
+        ? { newNativeSessionId: obj.newNativeSessionId.trim().slice(0, 256) }
+        : {}),
+      ...(typeof obj.model === 'string' && obj.model.trim()
+        ? { model: obj.model.trim().slice(0, 160) }
+        : {}),
+    };
+  }
+  if (obj.ok === false) {
+    if (obj.code === 'session_busy') {
+      const rawCaps = obj.capabilities && typeof obj.capabilities === 'object' && !Array.isArray(obj.capabilities)
+        ? obj.capabilities as Record<string, unknown>
+        : undefined;
+      const capabilities = rawCaps && typeof rawCaps.canTakeover === 'boolean' && typeof rawCaps.canFork === 'boolean'
+        ? { canTakeover: rawCaps.canTakeover, canFork: rawCaps.canFork }
+        : undefined;
+      return {
+        ok: false,
+        code: 'session_busy',
+        sessionStatus: 'active',
+        suggestion: 'fork_or_wait',
+        ...(capabilities ? { capabilities } : {}),
+        ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
+      };
+    }
+    if (obj.code === 'execution_failed') {
+      return {
+        ok: false,
+        code: 'execution_failed',
+        ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
+      };
+    }
+    throw Object.assign(new Error('outcome.code must be "session_busy" or "execution_failed"'), { statusCode: 400 });
+  }
+  throw Object.assign(new Error('outcome.ok must be a boolean'), { statusCode: 400 });
+}
+
+type DualAuthPrincipal =
+  | { kind: 'solid'; ownerWebId: string }
+  | { kind: 'node'; nodeId: string };
+
+export function registerHostSessionRoutes(server: ApiServer, options: HostSessionSyncHandlerOptions): void {
+  const guarded = (
+    handler: (
+      request: AuthenticatedRequest,
+      context: HostSessionSyncContext,
+      params: Record<string, string>,
+    ) => Promise<{ statusCode?: number; payload: unknown; headers?: Record<string, string> }>,
+  ): RouteHandler =>
+    async (request, response, params) => {
+      if (request.auth?.type !== 'solid') {
+        sendJson(response, 401, { error: 'Authentication required' });
+        return;
+      }
+      const podHeader = request.headers['x-xpod-pod-url'];
+      const podUrl = typeof podHeader === 'string' && podHeader.trim() ? podHeader.trim() : undefined;
+      try {
+        const result = await handler(request, { auth: request.auth, podUrl }, params ?? {});
+        sendJson(response, result.statusCode ?? 200, result.payload, result.headers);
+      } catch (error) {
+        sendHandlerError(response, error);
+      }
+    };
+
+  const resolveDeviceAuth = async (request: AuthenticatedRequest, deviceId: string): Promise<DualAuthPrincipal> => {
+    let auth = request.auth;
+    if (!auth && options.nodeAuth?.canAuthenticate(request)) {
+      const result = await options.nodeAuth.authenticate(request);
+      if (!result.success || !result.context) {
+        throw Object.assign(new Error(result.error ?? 'Authentication failed'), { statusCode: 401 });
+      }
+      auth = result.context;
+    }
+    if (!auth) {
+      throw Object.assign(new Error('Authentication required'), { statusCode: 401 });
+    }
+    if (auth.type === 'solid') {
+      return { kind: 'solid', ownerWebId: auth.webId };
+    }
+    if (auth.type === 'node') {
+      if (auth.nodeId !== deviceId) {
+        throw Object.assign(new Error('Device credentials do not match deviceId'), { statusCode: 403 });
+      }
+      if (!options.ownedDeviceIds) {
+        throw Object.assign(new Error('Device ownership resolver is not configured'), { statusCode: 403 });
+      }
+      return { kind: 'node', nodeId: auth.nodeId };
+    }
+    throw Object.assign(new Error('Authentication required'), { statusCode: 401 });
+  };
+
+  server.post('/api/host-sessions/sync', guarded(async (request, context) => {
+    const buffers = await readBoundedRequestBody(
+      request,
+      MAX_SYNC_BODY_BYTES,
+      'Host session sync payload exceeds maximum size',
+    );
+    const rawText = Buffer.concat(buffers).toString('utf8');
+    let parsed: unknown;
+    try {
+      parsed = rawText ? JSON.parse(rawText) : undefined;
+    } catch {
+      throw new Error('Request body must be valid JSON');
+    }
+    if (options.dataPlane) {
+      return { payload: await options.dataPlane.syncCatalog(context, parsed) };
+    }
+    if (!options.service) {
+      throw Object.assign(new Error('Host session sync service is not configured'), { statusCode: 503 });
+    }
+    return { payload: await options.service.syncBatch(context, parsed) };
+  }));
+
+  server.get('/api/host-sessions', guarded(async (request, context) => {
+    const url = new URL(request.url ?? '', 'http://localhost');
+    const harness = url.searchParams.get('harness') ?? undefined;
+    const host = url.searchParams.get('host') ?? undefined;
+    const device = url.searchParams.get('device') ?? undefined;
+    const rawLimit = url.searchParams.get('limit');
+    const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+    if (options.dataPlane) {
+      return { payload: await options.dataPlane.listSessions(context, { harness, host, device, limit }) };
+    }
+    if (!options.service) {
+      throw Object.assign(new Error('Host session sync service is not configured'), { statusCode: 503 });
+    }
+    return { payload: await options.service.listSessions(context, { harness, host, device, limit }) };
+  }));
+
+  if (options.dataPlane) {
+    const dataPlane = options.dataPlane;
+    server.get('/api/host-sessions/:sessionKey/messages', guarded(async (request, context, params) => {
+      const url = new URL(request.url ?? '', 'http://localhost');
+      const afterCursor = url.searchParams.get('after') ?? undefined;
+      const rawLimit = url.searchParams.get('limit');
+      const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+      const sessionKey = decodePathParam(params.sessionKey);
+      return {
+        ...(await dataPlane.readMessages(context, sessionKey, { afterCursor, limit })),
+        headers: { 'Cache-Control': 'no-store' },
+      };
+    }));
+  }
+
+  if (options.broker) {
+    const broker = options.broker;
+
+    server.get('/api/host-sessions/jobs/:jobId', guarded(async (_request, context, params) => {
+      if (!isSolidAuth(context.auth)) {
+        return {
+          statusCode: 401,
+          payload: { error: 'Authentication required' },
+          headers: { 'Cache-Control': 'no-store' },
+        };
+      }
+      const jobId = decodePathParam(params.jobId).trim();
+      const job = jobId ? broker.getJobStatus(jobId, context.auth.webId) : undefined;
+      if (!job) {
+        return {
+          statusCode: 404,
+          payload: { error: 'job_not_found' },
+          headers: { 'Cache-Control': 'no-store' },
+        };
+      }
+      return {
+        statusCode: 200,
+        payload: { job },
+        headers: { 'Cache-Control': 'no-store' },
+      };
+    }));
+
+    server.get('/api/host-sessions/device/jobs/next', async (request, response) => {
+      const abortController = new AbortController();
+      const onAbort = () => abortController.abort();
+      const onResponseClose = () => {
+        if (!response.writableEnded) {
+          abortController.abort();
+        }
+      };
+      request.once('aborted', onAbort);
+      response.once?.('close', onResponseClose);
+
+      try {
+        const url = new URL(request.url ?? '', 'http://localhost');
+        const deviceId = parseDeviceId(url.searchParams.get('deviceId'));
+        const waitSeconds = parseWaitSeconds(url.searchParams.get('wait'));
+        const principal = await resolveDeviceAuth(request, deviceId);
+
+        const job = await broker.waitForNextJob({
+          deviceId,
+          waitMs: waitSeconds * 1000,
+          signal: abortController.signal,
+          ...(principal.kind === 'solid'
+            ? { ownerWebId: principal.ownerWebId }
+            : {
+              authorizeOwner: async (ownerWebId: string) => {
+                const owned = await options.ownedDeviceIds!(ownerWebId);
+                return owned.includes(principal.nodeId);
+              },
+            }),
+        });
+
+        if (response.writableEnded || response.destroyed) {
+          return;
+        }
+        sendJson(response, 200, { job }, { 'Cache-Control': 'no-store' });
+      } catch (error) {
+        if (!response.writableEnded && !response.destroyed) {
+          sendHandlerError(response, error);
+        }
+      } finally {
+        request.off?.('aborted', onAbort);
+        response.off?.('close', onResponseClose);
+      }
+    });
+
+    server.post('/api/host-sessions/device/jobs/:jobId/complete', async (request, response, params) => {
+      try {
+        const jobId = decodePathParam(params?.jobId).trim();
+        if (!jobId) {
+          throw Object.assign(new Error('jobId is required'), { statusCode: 400 });
+        }
+        const buffers = await readBoundedRequestBody(
+          request,
+          MAX_CONTINUE_BODY_BYTES,
+          'Host session job completion payload exceeds maximum size',
+        );
+        const rawText = Buffer.concat(buffers).toString('utf8');
+        let parsed: unknown;
+        try {
+          parsed = rawText ? JSON.parse(rawText) : undefined;
+        } catch {
+          throw Object.assign(new Error('Request body must be valid JSON'), { statusCode: 400 });
+        }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw Object.assign(new Error('Request body must be a JSON object'), { statusCode: 400 });
+        }
+        const body = parsed as Record<string, unknown>;
+        const url = new URL(request.url ?? '', 'http://localhost');
+        const deviceId = parseDeviceId(body.deviceId ?? url.searchParams.get('deviceId'));
+        const claimToken = typeof body.claimToken === 'string' ? body.claimToken.trim() : '';
+        if (!claimToken || claimToken.length > 256) {
+          throw Object.assign(new Error('claimToken must be a non-empty string'), { statusCode: 400 });
+        }
+        const outcome = parseJobOutcome(body.outcome);
+        const principal = await resolveDeviceAuth(request, deviceId);
+
+        const job = await broker.completeJob({
+          jobId,
+          claimToken,
+          deviceId,
+          outcome,
+          ...(principal.kind === 'solid'
+            ? { ownerWebId: principal.ownerWebId }
+            : {
+              authorizeOwner: async (ownerWebId: string) => {
+                const owned = await options.ownedDeviceIds!(ownerWebId);
+                return owned.includes(principal.nodeId);
+              },
+            }),
+        });
+
+        sendJson(response, 200, { job }, { 'Cache-Control': 'no-store' });
+      } catch (error) {
+        sendHandlerError(response, error);
+      }
+    });
+  }
+
+  if (options.dataPlane || options.continueService) {
+    const dataPlane = options.dataPlane;
+    const continueService = options.continueService;
+    server.post('/api/host-sessions/:threadId/continue', guarded(async (request, context, params) => {
+      const buffers = await readBoundedRequestBody(
+        request,
+        MAX_CONTINUE_BODY_BYTES,
+        'Host session continue payload exceeds maximum size',
+      );
+      const rawText = Buffer.concat(buffers).toString('utf8');
+      let parsed: unknown;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : undefined;
+      } catch {
+        throw new Error('Request body must be valid JSON');
+      }
+      const threadId = decodePathParam(params.threadId);
+      if (dataPlane) {
+        const result = await dataPlane.continueSession(context, threadId, parsed);
+        if (result.statusCode === 404 && result.payload.error === 'session_not_found' && continueService) {
+          return continueService.continueSession(context, threadId, parsed);
+        }
+        return result;
+      }
+      return continueService!.continueSession(context, threadId, parsed);
+    }));
+  }
+}

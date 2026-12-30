@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { ViewInteractionHandler, type JsonInteractionHandlerInput, type JsonInteractionHandler, type JsonView, type PodIdRoute } from '@solid/community-server';
 import { PodDeletionInteractionHandler } from '../../src/identity/PodDeletionInteractionHandler';
 import { PodDeletionInventoryHandler } from '../../src/identity/PodDeletionInventoryHandler';
-import type { PodDeletionLifecycleService } from '../../src/service/PodDeletionLifecycleService';
+import { PodDeletionLifecycleService } from '../../src/service/PodDeletionLifecycleService';
 
 describe('Pod deletion interaction routing', () => {
   const input = { method: 'DELETE', accountId: 'alice', target: { path: 'https://id.test/.account/alice/pod/p1/' }, json: { accountId: 'bob', storageUrl: 'https://evil.test/' } } as JsonInteractionHandlerInput;
@@ -20,9 +20,29 @@ describe('Pod deletion interaction routing', () => {
     await expect(handler.handleSafe({ ...input, accountId: undefined })).rejects.toThrow();
   });
   it('advertises separate controls only for supported Pod storage', async () => {
-    const handler = new PodDeletionInventoryHandler(source, { canAuthorizeDeletion: async () => false, canDelete: async (url: string) => url.startsWith('https://id.test/') } as unknown as PodDeletionLifecycleService);
+    const handler = new PodDeletionInventoryHandler(source, { storageRoot: 'https://id.test/', canAuthorizeDeletion: async () => false, canDelete: async (url: string) => url.startsWith('https://id.test/') } as unknown as PodDeletionLifecycleService);
     const result = await handler.getView(input);
+    expect(result.json.storageRoot).toBe('https://id.test/');
     expect(result.json.podDeletionControls).toEqual({ 'https://id.test/alice/': 'control' });
     expect(result.json.pods).toHaveProperty('https://external.test/alice/');
+  });
+  it('returns storage root while preserving the original view fields', async () => {
+    const lifecycle = { storageRoot: 'https://id.test/', canAuthorizeDeletion: async () => false, canDelete: async (url: string) => url.startsWith('https://id.test/') } as unknown as PodDeletionLifecycleService;
+    const handler = new PodDeletionInventoryHandler(source, lifecycle);
+    const result = await handler.getView(input);
+    expect(result.json).toEqual({
+      pods: { 'https://id.test/alice/': 'control', 'https://external.test/alice/': 'external' },
+      storageRoot: 'https://id.test/',
+      podDeletionControls: { 'https://id.test/alice/': 'control' },
+      podDeletionAuthorizationControls: {},
+    });
+  });
+  it.each(['https://id.test/', 'https://id.test/base'])('returns storageRoot with a trailing slash for %s', (storageBaseUrl) => {
+    const lifecycle = new PodDeletionLifecycleService({
+      storageBaseUrl,
+      identityDbUrl: 'sqlite::memory:',
+      edition: 'local',
+    } as any);
+    expect(lifecycle.storageRoot).toBe(storageBaseUrl.endsWith('/') ? storageBaseUrl : `${storageBaseUrl}/`);
   });
 });

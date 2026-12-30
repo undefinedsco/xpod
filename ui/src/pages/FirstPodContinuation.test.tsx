@@ -109,8 +109,14 @@ describe('FirstPodPage light quick-create', () => {
     const webId = `${window.location.origin}/alice/profile/card#me`;
     const storageUrl = `${window.location.origin}/alice/`;
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
-      if (new URL(String(input), window.location.origin).pathname.endsWith('/bindings/')) {
+      const path = new URL(String(input), window.location.origin).pathname;
+      if (path.endsWith('/bindings/')) {
         return new Response(JSON.stringify({ bindings: [{ webId, storageUrl }] }), {
+          status: 200, headers: { 'content-type': 'application/json' },
+        });
+      }
+      if (path.endsWith('/pod/')) {
+        return new Response(JSON.stringify({ pods: { [storageUrl]: '/.account/pod/alice/' }, storageRoot: window.location.origin }), {
           status: 200, headers: { 'content-type': 'application/json' },
         });
       }
@@ -119,7 +125,13 @@ describe('FirstPodPage light quick-create', () => {
     vi.stubGlobal('fetch', fetchMock);
 
     renderLight({
-      controls: { account: { id: 'alice', bindings: '/.account/account/alice/bindings/' } },
+      controls: {
+        account: {
+          id: 'alice',
+          bindings: '/.account/account/alice/bindings/',
+          pod: '/.account/account/alice/pod/',
+        },
+      },
     });
 
     await waitFor(() => expect(screen.getByTestId('location').textContent).toBe(CONSENT_RETURN));

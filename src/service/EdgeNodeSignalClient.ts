@@ -18,7 +18,7 @@ export interface EdgeNodeSignalClientOptions {
   metadata?: string;
   intervalMs?: number | string;
   onHeartbeatResponse?: (data: unknown) => void;
-  metadataSupplier?: () => Record<string, unknown> | undefined;
+  metadataSupplier?: () => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
   metricsSupplier?: () => Record<string, unknown> | undefined;
   tunnelSupplier?: () => Record<string, unknown> | undefined;
   networkSupplier?: () => Promise<{ ipv4?: string; ipv6?: string }> | { ipv4?: string; ipv6?: string };
@@ -59,7 +59,7 @@ export class EdgeNodeSignalClient {
   private readonly baseMetadata?: Record<string, unknown>;
   private readonly tunnelSupplier?: () => Record<string, unknown> | undefined;
   private readonly metricsSupplier?: () => Record<string, unknown> | undefined;
-  private readonly metadataSupplier?: () => Record<string, unknown> | undefined;
+  private readonly metadataSupplier?: () => Promise<Record<string, unknown> | undefined> | Record<string, unknown> | undefined;
   private readonly networkSupplier?: () => Promise<{ ipv4?: string; ipv6?: string }> | { ipv4?: string; ipv6?: string };
   private readonly intervalMs: number = 30_000;
   private readonly onHeartbeatResponse?: (data: unknown) => void;
@@ -199,7 +199,7 @@ export class EdgeNodeSignalClient {
     if (metrics && Object.keys(metrics).length > 0) {
       payload.metrics = metrics;
     }
-    const metadata = this.mergeRecords(this.baseMetadata, this.metadataSupplier?.());
+    const metadata = this.mergeRecords(this.baseMetadata, await this.metadataSupplier?.());
     if (metadata && Object.keys(metadata).length > 0) {
       payload.metadata = metadata;
     }

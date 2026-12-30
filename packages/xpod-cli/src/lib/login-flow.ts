@@ -1,14 +1,21 @@
 import {
-  createClientCredentials,
+  accountSessionStore as defaultAccountSessionStore,
+  createAccountClientCredentials,
   discoverPodRootFromWebId,
   getAccountControls,
   getAccountData,
-  getSolidCredentialsPath,
-  login,
+  loginAccount,
   normalizeBaseUrl,
   resolvePodRootFromWebId,
   saveCredentials,
+  type AccountSessionStore,
 } from '@undefineds.co/xpod-client';
+import {
+  isCredentialRejection,
+  issueCliCredentials,
+  selectAccountWebId,
+  signInFailureError,
+} from './account-session';
 import { loginWithBrowserOidc, type BrowserLoginOptions } from './browser-login';
 import {
   isHeadlessEnvironment,
@@ -60,11 +67,13 @@ export interface RunLoginFlowInput {
   }>;
   deviceLoginImpl?: (options: DeviceLoginOptions) => Promise<DeviceLoginResult>;
   discoverPodRootImpl?: typeof discoverPodRootFromWebId;
-  passwordLoginImpl?: typeof login;
+  passwordLoginImpl?: typeof loginAccount;
   getAccountControlsImpl?: typeof getAccountControls;
   getAccountDataImpl?: typeof getAccountData;
-  createClientCredentialsImpl?: typeof createClientCredentials;
+  createClientCredentialsImpl?: typeof createAccountClientCredentials;
   saveCredentialsImpl?: typeof saveCredentials;
+  /** Remembers the account email and keeps a short-lived account session (never the password). */
+  accountSessionStore?: AccountSessionStore;
 }
 
 export interface RunLoginFlowResult {
@@ -135,47 +144,6 @@ async function selectInteractiveServer(input: {
   return normalizeUserEnteredServerUrl(custom);
 }
 
-async function resolvePasswordIdentity(input: {
-  baseUrl: string;
-  token: string;
-  explicitWebId?: string;
-  interactive: boolean;
-  getAccountDataImpl: typeof getAccountData;
-  promptTextImpl: (prompt: string) => Promise<string>;
-  writeLine: (line: string) => void;
-}): Promise<{ webId: string; accountPods: string[] }> {
-  const accountData = await input.getAccountDataImpl(input.token, input.baseUrl);
-  const accountPods = accountData ? Object.keys(accountData.pods) : [];
-  if (input.explicitWebId) {
-    return { webId: input.explicitWebId, accountPods };
-  }
-
-  const webIds = accountData ? Object.keys(accountData.webIds) : [];
-  if (webIds.length === 1 && webIds[0]) {
-    return { webId: webIds[0], accountPods };
-  }
-  if (webIds.length > 1) {
-    if (input.interactive) {
-      const selected = await promptChoice(
-        '\nSelect account identity (WebID):',
-        webIds.map(id => ({ label: id, value: id })),
-        0,
-        'Identity',
-        input.promptTextImpl,
-        input.writeLine,
-      );
-      return { webId: selected, accountPods };
-    }
-    throw new CliCommandError(
-      'webid_ambiguous',
-      'Multiple WebIDs are configured. Re-run with --web-id to select the acting identity.',
-      2,
-      { webIds },
-    );
-  }
-  throw new CliCommandError('webid_missing', 'No WebID found for this account. Specify --web-id explicitly.', 2);
-}
-
 function printFriendlySummary(
   result: RunLoginFlowResult,
   writeLine: (line: string) => void,
@@ -214,11 +182,11 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
   const promptPasswordImpl = input.promptPasswordImpl ?? promptPassword;
   const browserLoginImpl = input.browserLoginImpl ?? loginWithBrowserOidc;
   const deviceLoginImpl = input.deviceLoginImpl ?? loginWithDeviceCode;
-  const passwordLoginImpl = input.passwordLoginImpl ?? login;
+  const passwordLoginImpl = input.passwordLoginImpl ?? loginAccount;
   const getAccountControlsImpl = input.getAccountControlsImpl ?? getAccountControls;
   const getAccountDataImpl = input.getAccountDataImpl ?? getAccountData;
-  const createClientCredentialsImpl = input.createClientCredentialsImpl ?? createClientCredentials;
   const saveCredentialsImpl = input.saveCredentialsImpl ?? saveCredentials;
+  const accountSessionStore = input.accountSessionStore ?? defaultAccountSessionStore;
 
   const interactive = input.isInteractive ?? Boolean(process.stdin.isTTY && process.stdout.isTTY);
   const nonInteractiveOutput = input.json === true;
@@ -370,15 +338,21 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
     return result;
   }
 
-  // Step 3B: Password / client_credentials flow with helpful error guidance & interactive retry.
+  // Step 3C: Password / client_credentials flow with helpful error guidance & interactive retry.
+  const rememberedEmail = input.email?.trim() ? undefined : accountSessionStore.load(baseUrl).email;
   let email = input.email?.trim() || '';
   let password = input.password || '';
   let token: string | null = null;
   const maxAttempts = canPrompt && !input.password ? 3 : 1;
+  const alternate = alternateOfficialServer(baseUrl);
+  const regionHint = alternate
+    ? ` If your account is on the other region, re-run with: xpod login --url ${alternate}`
+    : '';
 
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     if (!email) {
-      email = (await promptTextImpl('Email: ')).trim();
+      const answer = (await promptTextImpl(rememberedEmail ? `Email [${rememberedEmail}]: ` : 'Email: ')).trim();
+      email = answer || rememberedEmail || '';
       if (!email) {
         throw new CliCommandError('missing_email', 'Email is required.', 2);
       }
@@ -390,34 +364,31 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
       }
     }
 
-    token = await passwordLoginImpl(email, password, baseUrl);
-    if (token) {
+    const signedIn = await passwordLoginImpl(email, password, baseUrl);
+    if (signedIn.ok) {
+      token = signedIn.value;
       break;
     }
 
-    const alternate = alternateOfficialServer(baseUrl);
-    const regionHint = alternate
-      ? ` If your account is on the other region, re-run with: xpod login --url ${alternate}`
-      : '';
-    if (attempt < maxAttempts) {
-      writeError(`Sign-in failed for ${baseUrl}. Check your email/password.${regionHint}`);
-      const retry = await promptConfirm('Try again?', true, promptTextImpl);
-      if (!retry) {
-        throw new CliCommandError('auth_failed', `Sign-in failed for ${baseUrl}.`, 1);
-      }
-      email = '';
-      password = '';
-    } else {
-      throw new CliCommandError(
-        'auth_failed',
-        `Sign-in failed for ${baseUrl}. Check your email and password.${regionHint}`,
-        1,
-      );
+    // Network and server failures are not fixed by retyping the password.
+    const error = signInFailureError(signedIn, baseUrl, isCredentialRejection(signedIn) ? regionHint : '');
+    if (!isCredentialRejection(signedIn) || attempt >= maxAttempts) {
+      throw error;
     }
+    writeError(error.message);
+    const retry = await promptConfirm('Try again?', true, promptTextImpl);
+    if (!retry) {
+      throw new CliCommandError('auth_failed', `Sign-in failed for ${baseUrl}.`, 1);
+    }
+    email = '';
+    password = '';
   }
 
   if (!token) {
     throw new CliCommandError('auth_failed', `Sign-in failed for ${baseUrl}.`, 1);
+  }
+  if (!input.outputOnly) {
+    accountSessionStore.save(baseUrl, { email, token });
   }
 
   const controls = await getAccountControlsImpl(token, baseUrl);
@@ -429,52 +400,41 @@ export async function runLoginFlow(input: RunLoginFlowInput): Promise<RunLoginFl
     );
   }
 
-  const { webId, accountPods } = await resolvePasswordIdentity({
-    baseUrl,
-    token,
+  const accountData = await getAccountDataImpl(token, baseUrl);
+  const accountPods = accountData ? Object.keys(accountData.pods) : [];
+  const accountWebIds = accountData ? Object.keys(accountData.webIds) : [];
+  const webId = await selectAccountWebId({
+    accountWebIds,
     explicitWebId: input.webId,
     interactive: canPrompt,
-    getAccountDataImpl,
     promptTextImpl,
     writeLine,
   });
-
-  const credential = await createClientCredentialsImpl(
-    token,
-    controls.clientCredentials,
-    webId,
-    input.credentialName ?? 'xpod-cli',
-  );
-  if (!credential) {
-    throw new CliCommandError('credentials_create_failed', 'Failed to create CLI client credentials.', 1);
-  }
 
   const discoverPodRoot = input.discoverPodRootImpl ?? discoverPodRootFromWebId;
   const podRoot = accountPods.length === 1 && accountPods[0]
     ? normalizeBaseUrl(accountPods[0])
     : await discoverPodRoot(webId);
 
-  let credentialsPath: string | undefined;
-  if (!input.outputOnly) {
-    saveCredentialsImpl({
-      url: baseUrl,
-      webId,
-      podUrl: podRoot,
-      authType: 'client_credentials',
-      secrets: {
-        clientId: credential.id,
-        clientSecret: credential.secret ?? '',
-      },
-    });
-    credentialsPath = getSolidCredentialsPath();
-  }
+  const { clientId, credentialsPath } = await issueCliCredentials({
+    baseUrl,
+    token,
+    credentialsEndpoint: controls.clientCredentials,
+    webId,
+    podRoot,
+    credentialName: input.credentialName,
+    accountWebIds,
+    outputOnly: input.outputOnly,
+    createClientCredentialsImpl: input.createClientCredentialsImpl,
+    saveCredentialsImpl,
+  });
 
   const result: RunLoginFlowResult = {
     baseUrl,
     webId,
     podRoot,
     authType: 'client_credentials',
-    clientId: credential.id,
+    clientId,
     ...(credentialsPath ? { credentialsPath } : {}),
   };
 

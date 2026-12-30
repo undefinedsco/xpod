@@ -19,8 +19,8 @@ import type { AppletManifest, ExtensionManifest } from './manifest';
 import type { AiNativeExecutionCapability } from '@undefineds.co/extension-host-contracts';
 
 export type {
-  AiNativeExecutionCapability, AiNativeExecutionDevice, AiNativeExecutionRead, DeviceTaskExecutors,
-  TaskExecutorStatus, TaskExecutorReasonCode,
+  AcpConcurrencySnapshot, AiNativeExecutionCapability, AiNativeExecutionDevice, AiNativeExecutionRead,
+  DeviceTaskExecutors, TaskExecutorStatus, TaskExecutorReasonCode,
 } from '@undefineds.co/extension-host-contracts';
 
 export type {

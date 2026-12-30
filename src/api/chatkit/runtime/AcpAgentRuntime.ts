@@ -1,3 +1,4 @@
+import { NATIVE_LOGIN_OWNER_REVIEW_MESSAGE, NativeLoginOwnerReviewRequiredError } from '../../runs/NativeLoginSession';
 import * as path from 'node:path';
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
@@ -25,11 +26,12 @@ import {
   acpHandshakeRequest,
   initializeAcpSession,
 } from './AcpHandshake';
+import { confirmAcpModel, type AcpModelState } from './AcpModelConfirmation';
 import { CodexRuntimeProjector } from './CodexRuntimeProjector';
 import type { ResolvedAgentConfig } from '../../../agents/config/types';
 import type { AIConnectionInvocationConfig, McpServerConfig } from '../../../agents/types';
 import { codexWireApi } from '../../service/provider-registry';
-import { AgentProcessSupervisor, type AgentProcessPolicy } from '../../runs/AgentProcessSupervisor';
+import { AgentProcessSupervisor, type AgentExecutableDescriptor, type AgentProcessLaunch, type AgentProcessPolicy } from '../../runs/AgentProcessSupervisor';
 import type { ExternalAgentSessionBeginInput, ExternalAgentSessionStore } from '../../runs/ExternalAgentSessionStore';
 import type { RunExecutionBackend, RunExecutionInput } from '../../runs/RunExecutionBackend';
 import type {
@@ -43,6 +45,16 @@ import {
   acpAgentMessageText,
   type AcpSessionHistoryLimits,
 } from '../../runs/AcpSessionHistoryReplay';
+import {
+  safeAcpPermissionOutcome,
+  withOwnedPathsPolicy,
+  withReadOnlyWorkerPolicy,
+} from '../../runs/RoutineWorkspaceApprovals';
+import {
+  defaultSwarmTierRegistry,
+  getSwarmRolePolicy,
+  type SwarmWorkerRole,
+} from '../../runs/SwarmTierPolicy';
 
 interface AgentRuntimeRunInput {
   runId?: string;
@@ -61,9 +73,29 @@ export type AcpPermissionOption = RequestPermissionRequest['options'][number];
 export interface AcpPermissionRequest {
   sessionId: string;
   requestId: string | number;
-  /** Raw ACP `toolCall` payload. The bridge owns presentation and policy. */
+  /**
+   * ACP `toolCall` payload, merged over the tool call state this session
+   * already announced with `tool_call` / `tool_call_update` (the request itself
+   * may carry only the id). The bridge owns presentation and policy.
+   */
   toolCall: unknown;
   options: AcpPermissionOption[];
+  /**
+   * Set by the runtime, never by the agent: the executor process was launched
+   * inside an OS sandbox whose runtime probe certified the workspace boundary.
+   */
+  outerSandbox?: true;
+  /**
+   * Set by the runtime from this turn's own output: the agent's most recent
+   * message text before this request. It is the executor's own account, never
+   * verified, and is shown only to the owner on the execution device.
+   */
+  recentAgentText?: string;
+  /**
+   * Set by the device's launch policy, never by the agent: the real paths of
+   * the Run's workspace and the executor's private temporary directory.
+   */
+  workspaceRoots?: { readonly workspace: string; readonly scratch?: string };
 }
 
 /**
@@ -97,6 +129,8 @@ interface AcpSupervisedScope {
   context: RunExecutionInput['context'];
   localExecution: RunExecutionInput['localExecution'];
   signal: AbortSignal;
+  /** Set only after a completed sign-in: relaunch the attempt this turn already claimed. */
+  continuesAttempt?: true;
 }
 
 interface AcpNativeSessionOwner {
@@ -169,6 +203,11 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 1_000;
  * default) turns silence into an idle failure.
  */
 const DEFAULT_PROMPT_IDLE_MS = 10 * 60_000;
+/**
+ * How long one permission request waits for its owner. They may be away from
+ * every screen, so it lasts overnight; the turn only waits meanwhile.
+ */
+export const OWNER_PERMISSION_WAIT_MS = 12 * 60 * 60_000;
 const DEFAULT_MAX_BUFFERED_EVENTS = 4_096;
 const DEFAULT_MAX_BUFFERED_EVENT_BYTES = 16 * 1024 * 1024;
 
@@ -181,6 +220,11 @@ const DEFAULT_MAX_BUFFERED_EVENT_BYTES = 16 * 1024 * 1024;
 const SESSION_MCP_REJECTED_REASON =
   'This supervised ACP executor cannot accept MCP servers in its session configuration; '
   + 'remove the MCP servers from the agent configuration before running';
+
+/** Sent after a sign-in when the interrupted prompt had already run tools, so its work is not repeated. */
+const CONTINUE_AFTER_SIGN_IN_PROMPT =
+  'The sign-in expired while you were working and has been renewed. '
+  + 'Continue the previous request from where you stopped; do not repeat steps that already finished.';
 
 /** Official ACP `StopReason` values that represent a completed turn. */
 const COMPLETED_STOP_REASONS: ReadonlySet<StopReason> = new Set([ 'end_turn', 'max_tokens', 'max_turn_requests' ]);
@@ -245,7 +289,41 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     yield* this.runTurn(input, false);
   }
 
+  /**
+   * One turn, paused at most once for the owner to sign in again.
+   *
+   * The process that lost its sign-in is fully reclaimed before the owner is
+   * asked. A completed sign-in relaunches the same execution attempt; any other
+   * result reports the original typed failure.
+   */
   private async *runTurn(input: AgentRuntimeRunInput, requireNativeSession: boolean): AsyncIterable<AgentRuntimeEvent> {
+    const signIn = input.localExecution?.signIn;
+    let signInRequired: AgentRuntimeEvent | undefined;
+    let usedTools = false;
+    for await (const event of this.runProcess(input, requireNativeSession)) {
+      if (signIn && event.type === 'error' && event.failureReason === 'sign-in-required') {
+        signInRequired = event;
+        continue;
+      }
+      usedTools ||= event.type === 'activity' || event.type === 'tool_call';
+      yield event;
+    }
+    if (!signIn || !signInRequired) return;
+    let ownerReview: NativeLoginOwnerReviewRequiredError | undefined;
+    const signedIn = !input.signal?.aborted && await signIn(input.signal).catch(error => {
+      if (error instanceof NativeLoginOwnerReviewRequiredError) ownerReview = error;
+      return false;
+    });
+    if (input.signal?.aborted) return;
+    if (!signedIn) {
+      yield ownerReview ? { type: 'error', failureReason: 'sign-in-owner-review-required', message: NATIVE_LOGIN_OWNER_REVIEW_MESSAGE } : signInRequired;
+      return;
+    }
+    yield* this.runProcess(usedTools ? { ...input, prompt: CONTINUE_AFTER_SIGN_IN_PROMPT } : input, requireNativeSession, true);
+  }
+
+  private async *runProcess(input: AgentRuntimeRunInput, requireNativeSession: boolean,
+    continuesAttempt = false): AsyncIterable<AgentRuntimeEvent> {
     const { threadId, prompt, config, signal } = input;
 
     if (signal?.aborted) {
@@ -303,6 +381,8 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     let previousSession: string | null | undefined;
     let permissionBridge = this.options.permissionBridge;
     let sessionConfig = config.agentConfig;
+    let outerSandbox = false;
+    let reviewedCodexModel = false;
 
     try {
       const transport = {
@@ -316,6 +396,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         const authorized = await supervised.resolveLaunch({
           runnerType: config.runner.type, runId: input.runId, threadId, workspace: config.workspace,
           worktree: config.worktree, context: input.context, localExecution: input.localExecution, signal: controller.signal,
+          ...(continuesAttempt && { continuesAttempt }),
         });
         if (controller.signal.aborted) return;
         if (!authorized || !this.supervisor) {
@@ -340,7 +421,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         sessionOwner = nativeSession;
         if (sessionOwner) {
           const begin = sessionOwner.store.begin(sessionOwner.attempt);
-          if (begin.status !== 'claimed') throw new Error('ACP execution attempt is no longer available');
+          if (begin.status !== (continuesAttempt ? 'duplicate' : 'claimed')) throw new Error('ACP execution attempt is no longer available');
           previousSession = begin.binding.nativeSessionId;
         }
         if (input.localExecution?.requiresExistingSession && !previousSession) {
@@ -357,6 +438,8 @@ export class AcpAgentRuntime implements RunExecutionBackend {
             return;
           }
           runner.attachSupervised(launch, transport);
+          outerSandbox = isCertifiedOsSandbox(launch);
+          reviewedCodexModel = isReviewedCodexModelLaunch(config.runner.type, policy.descriptor, launch);
         } catch (error) {
           await launch.terminate('SIGKILL');
           throw error;
@@ -371,8 +454,19 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         agentConfig: sessionConfig,
         signal: controller.signal,
         previousSession,
+        model: config.model,
+        reviewedCodexModel,
+        requireModelConfirmation: Boolean(input.localExecution && config.model?.trim()),
+        modelTier: config.modelTier,
+        swarmRole: config.swarmRole,
       });
       const sessionId = opened.sessionId;
+      const swarmRolePolicy = config.swarmRole ? getSwarmRolePolicy(config.swarmRole) : undefined;
+      if (swarmRolePolicy?.readOnly) {
+        permissionBridge = withReadOnlyWorkerPolicy(permissionBridge);
+      } else if (config.ownedPaths?.length) {
+        permissionBridge = withOwnedPathsPolicy(permissionBridge, workdir, config.ownedPaths);
+      }
 
       // Abort may arrive while initialize/session-new is in flight. Do not
       // start a prompt for a turn the caller already cancelled.
@@ -390,11 +484,15 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       runPromise = this.runPrompt(runner, sessionId, prompt, {
         idleMs,
         authWaitMs: Math.max(config.authWaitMs ?? 300_000, config.idleMs ?? 0),
+        // The bridge ends an unanswered request itself; the turn must still be there then.
+        permissionWaitMs: Math.max(config.authWaitMs ?? OWNER_PERMISSION_WAIT_MS + 60_000, config.idleMs ?? 0),
         cancelGraceMs,
         signal: controller.signal,
         permissionBridge,
+        outerSandbox,
         queue,
         history: opened.replay,
+        workdir,
         onCompleted: () => { promptCompleted = true; },
       }).catch((error) => {
         queue.push(this.errorEvent(error));
@@ -458,10 +556,15 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       agentConfig?: ResolvedAgentConfig;
       signal?: AbortSignal;
       previousSession?: string | null;
+      model?: string;
+      modelTier?: string;
+      requireModelConfirmation?: boolean;
+      reviewedCodexModel?: boolean;
+      swarmRole?: SwarmWorkerRole;
     },
   ): Promise<{ sessionId: string; replay?: AcpSessionHistoryReplay }> {
-    const { agentConfig, signal, previousSession } = input;
-    // One total budget for initialize + session/new, not one per request.
+    const { agentConfig, signal, previousSession, model, modelTier, swarmRole } = input;
+    // One total budget for initialize + session/new (+ optional set_model/set_mode), not one per request.
     const handshake = acpHandshakeBudget(this.options.initTimeoutMs);
 
     const initialize = await initializeAcpSession(runner, handshake, signal);
@@ -498,7 +601,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         ? this.beginHistoryReplay(runner, previousSession)
         : undefined;
       try {
-        const loaded = await acpHandshakeRequest<object>(runner, method, {
+        const loaded = await acpHandshakeRequest<AcpSessionResponse>(runner, method, {
           cwd: workdir, mcpServers: sessionParams.mcpServers, sessionId: previousSession,
         }, signal, handshake);
         if (!loaded || typeof loaded !== 'object' || Array.isArray(loaded)) {
@@ -508,6 +611,15 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         // for live output of the new turn. The live turn keeps only replay
         // message ids: its history text is display-only and already dropped.
         replay?.replay.sealForLiveTurn();
+        await this.applySessionPreferences(runner, previousSession, loaded, {
+          requireModelConfirmation: input.requireModelConfirmation,
+          reviewedCodexModel: input.reviewedCodexModel,
+          requestedModel: model?.trim() || agentConfig?.model?.trim() || undefined,
+          requestedTier: modelTier?.trim() || undefined,
+          swarmRole,
+          signal,
+          handshake,
+        });
         return { sessionId: previousSession, replay: replay?.replay };
       } catch (error) {
         replay?.replay.fail();
@@ -517,7 +629,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       }
     }
 
-    const newSession = await acpHandshakeRequest<{ sessionId: string }>(
+    const newSession = await acpHandshakeRequest<AcpSessionResponse & { sessionId: string }>(
       runner,
       'session/new',
       sessionParams,
@@ -527,7 +639,109 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     if (!newSession?.sessionId) {
       throw new Error('ACP session/new did not return sessionId');
     }
+    await this.applySessionPreferences(runner, newSession.sessionId, newSession, {
+      requireModelConfirmation: input.requireModelConfirmation,
+      reviewedCodexModel: input.reviewedCodexModel,
+      requestedModel: model?.trim() || agentConfig?.model?.trim() || undefined,
+      requestedTier: modelTier?.trim() || undefined,
+      swarmRole,
+      signal,
+      handshake,
+    });
     return { sessionId: newSession.sessionId };
+  }
+
+  /**
+   * Apply declarative model/tier and read-only role preferences onto an open ACP
+   * session using standard ACP `session/set_model` and `session/set_mode` calls
+   * when advertised by the executor's session response.
+   */
+  private async applySessionPreferences(
+    runner: AcpRunner,
+    sessionId: string,
+    session: AcpSessionResponse,
+    options: {
+      requestedModel?: string;
+      requireModelConfirmation?: boolean;
+      reviewedCodexModel?: boolean;
+      requestedTier?: string;
+      swarmRole?: SwarmWorkerRole;
+      signal?: AbortSignal;
+      handshake: ReturnType<typeof acpHandshakeBudget>;
+    },
+  ): Promise<void> {
+    const { requestedModel, requestedTier, swarmRole, signal, handshake } = options;
+
+    if (!options.requireModelConfirmation && (requestedModel || requestedTier)) {
+      const availableModels = Array.isArray(session.models?.availableModels)
+        ? session.models.availableModels
+          .map((entry) => (entry && typeof entry.modelId === 'string' ? entry.modelId.trim() : ''))
+          .filter((id) => id.length > 0)
+        : [];
+      const currentModelId = typeof session.models?.currentModelId === 'string'
+        ? session.models.currentModelId.trim()
+        : undefined;
+      if (availableModels.length > 0) {
+        const match = defaultSwarmTierRegistry.resolveModel({
+          requestedModel,
+          tier: requestedTier,
+          availableModels,
+        });
+        const selected = match.model;
+        if ((match.matchedBy === 'explicit' || match.matchedBy === 'tier') && selected) {
+          if (!availableModels.includes(selected)) {
+            this.logger.warn(`Requested ACP model "${selected}" is not advertised by this session; keeping default model`);
+          } else if (selected !== currentModelId) {
+            try {
+              await acpHandshakeRequest(runner, 'session/set_model', {
+                sessionId,
+                modelId: selected,
+              }, signal, handshake);
+              this.logger.info(`Applied ACP session model "${selected}" (matchedBy=${match.matchedBy}${match.tier ? `, tier=${match.tier}` : ''})`);
+            } catch (error) {
+              if (isMethodNotFoundError(error)) {
+                this.logger.warn(`ACP executor does not implement session/set_model; keeping default model`);
+              } else {
+                throw error;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let modeChanged = false;
+    const rolePolicy = swarmRole ? getSwarmRolePolicy(swarmRole) : undefined;
+    if (rolePolicy?.readOnly) {
+      const availableModes = Array.isArray(session.modes?.availableModes)
+        ? session.modes.availableModes
+          .map((entry) => (entry && typeof entry.id === 'string' ? entry.id.trim() : ''))
+          .filter((id) => id.length > 0)
+        : [];
+      const currentModeId = typeof session.modes?.currentModeId === 'string'
+        ? session.modes.currentModeId.trim()
+        : undefined;
+      if (availableModes.includes('plan') && currentModeId !== 'plan') {
+        try {
+          await acpHandshakeRequest(runner, 'session/set_mode', {
+            sessionId,
+            modeId: 'plan',
+          }, signal, handshake);
+          modeChanged = true;
+          this.logger.info(`Applied ACP read-only session mode "plan" for swarmRole=${swarmRole}`);
+        } catch (error) {
+          if (isMethodNotFoundError(error)) {
+            this.logger.warn(`ACP executor does not implement session/set_mode; relying on permission enforcement`);
+          } else {
+            throw error;
+          }
+        }
+      }
+    }
+    if (options.requireModelConfirmation) {
+      if (!requestedModel) throw new Error('Missing required ACP model');
+      await confirmAcpModel(runner, sessionId, session, requestedModel, modeChanged, signal, handshake, options.reviewedCodexModel);
+    }
   }
 
   /**
@@ -557,16 +771,21 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     options: {
       idleMs: number;
       authWaitMs: number;
+      permissionWaitMs: number;
       cancelGraceMs: number;
       signal?: AbortSignal;
       permissionBridge?: AcpPermissionBridge;
+      /** The process runs inside a probe-certified OS sandbox. */
+      outerSandbox?: boolean;
       queue: AsyncPushQueue<AgentRuntimeEvent>;
       onCompleted(): void;
       /** The sealed history replay; late copies of it are not live output. */
       history?: AcpSessionHistoryReplay;
+      /** Real path of the session's working directory; only edits inside it count as output. */
+      workdir: string;
     },
   ): Promise<void> {
-    const { idleMs, authWaitMs, cancelGraceMs, signal, permissionBridge, queue, history } = options;
+    const { idleMs, authWaitMs, permissionWaitMs, cancelGraceMs, signal, permissionBridge, outerSandbox, queue, history, workdir } = options;
 
     let settled = false;
     let idleTimer: NodeJS.Timeout | undefined;
@@ -575,6 +794,10 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       resolveInterrupt = resolve;
     });
     const pendingPermissions = new Map<string | number, AcpClientRequest>();
+    const announcedToolCalls = new Map<string, Record<string, unknown>>();
+    // The agent's latest message text; a tool call ends it, the next text starts a new one.
+    let recentAgentText = '';
+    let agentTextEnded = false;
     const permissionLifetime = new AbortController();
     let promptOutcome: Promise<PromptOutcome> | undefined;
 
@@ -643,8 +866,11 @@ export class AcpAgentRuntime implements RunExecutionBackend {
         }
         void this.handlePermissionRequest(req, sessionId, permissionBridge, {
           pendingPermissions,
+          announcedToolCall: toolCallId => announcedToolCalls.get(toolCallId),
+          recentAgentText: recentAgentText || undefined,
+          outerSandbox: outerSandbox === true,
           signal: permissionLifetime.signal,
-          refreshIdle: () => bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs),
+          refreshIdle: () => bumpIdle(pendingPermissions.size > 0 ? permissionWaitMs : idleMs),
         });
         return;
       }
@@ -691,18 +917,25 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       // A late replay copy of a message already delivered on the history
       // channel is display history, not new live output.
       if (history?.isReplayedLiveUpdate(update)) {
-        bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs);
+        bumpIdle(pendingPermissions.size > 0 ? permissionWaitMs : idleMs);
         return;
       }
 
+      rememberAnnouncedToolCall(announcedToolCalls, update);
+      if (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update') agentTextEnded = true;
       const text = acpAgentMessageText(update);
       if (typeof text === 'string' && text.length > 0) {
         queue.push({ type: 'text', text });
+        recentAgentText = (agentTextEnded ? text : recentAgentText + text).slice(-MAX_RECENT_AGENT_TEXT);
+        agentTextEnded = false;
+      }
+      if (update.sessionUpdate === 'tool_call') {
+        queue.push({ type: 'activity', output: acpToolCallChangesWorkspace(update, workdir) });
       }
       // Any official session update is progress, including tool/plan updates
       // that carry no assistant text. A turn only settles on the real
       // session/prompt result, failure, cancellation, or idle timeout.
-      bumpIdle(pendingPermissions.size > 0 ? authWaitMs : idleMs);
+      bumpIdle(pendingPermissions.size > 0 ? permissionWaitMs : idleMs);
     };
 
     runner.on('request', onRequest);
@@ -813,6 +1046,9 @@ export class AcpAgentRuntime implements RunExecutionBackend {
     bridge: AcpPermissionBridge | undefined,
     hooks: {
       pendingPermissions: Map<string | number, AcpClientRequest>;
+      announcedToolCall?: (toolCallId: string) => Record<string, unknown> | undefined;
+      recentAgentText?: string;
+      outerSandbox?: boolean;
       signal: AbortSignal;
       refreshIdle: () => void;
     },
@@ -838,7 +1074,11 @@ export class AcpAgentRuntime implements RunExecutionBackend {
       req.respond({ outcome: { outcome: 'cancelled' } });
       return;
     }
-    const request: AcpPermissionRequest = { sessionId, requestId: req.id, toolCall: params.toolCall, options };
+    const request: AcpPermissionRequest = {
+      sessionId, requestId: req.id, toolCall: mergeAnnouncedToolCall(params.toolCall, hooks.announcedToolCall), options,
+      ...(hooks.outerSandbox && { outerSandbox: true as const }),
+      ...(hooks.recentAgentText && { recentAgentText: hooks.recentAgentText }),
+    };
     hooks.pendingPermissions.set(req.id, req);
     hooks.refreshIdle();
 
@@ -885,14 +1125,7 @@ export class AcpAgentRuntime implements RunExecutionBackend {
   }
 
   private safePermissionOutcome(options: AcpPermissionOption[]): AcpPermissionOutcome {
-    const reject =
-      options.find((option) => option.kind === 'reject_once') ??
-      options.find((option) => option.kind === 'reject_always') ??
-      options.find((option) => option.kind !== 'allow_once' && option.kind !== 'allow_always' && /reject|deny|no/i.test(option.name ?? ''));
-    if (reject) {
-      return { outcome: 'selected', optionId: reject.optionId };
-    }
-    return { outcome: 'cancelled' };
+    return safeAcpPermissionOutcome(options);
   }
 
   /**
@@ -1207,6 +1440,21 @@ export class AcpAgentRuntime implements RunExecutionBackend {
   }
 }
 
+interface AcpSessionResponse extends AcpModelState {
+  models?: {
+    currentModelId?: string;
+    availableModels?: Array<{ modelId?: string; name?: string }>;
+  };
+  modes?: {
+    currentModeId?: string;
+    availableModes?: Array<{ id?: string; name?: string; description?: string }>;
+  };
+}
+
+function isMethodNotFoundError(error: unknown): boolean {
+  return Boolean(error && typeof error === 'object' && (error as { code?: unknown }).code === -32601);
+}
+
 class AsyncPushQueue<T> {
   private readonly items: T[] = [];
   private resolvers: Array<() => void> = [];
@@ -1303,4 +1551,90 @@ function estimateEventBytes(item: unknown): number {
     }
   }
   return total;
+}
+
+/** Upper bound on remembered in-flight tool calls of one prompt. */
+const MAX_ANNOUNCED_TOOL_CALLS = 256;
+/** Characters of the agent's latest message kept as the unverified reason of a permission request. */
+const MAX_RECENT_AGENT_TEXT = 500;
+
+/** Keep the latest announced state of each in-flight tool call; finished calls are forgotten. */
+function rememberAnnouncedToolCall(calls: Map<string, Record<string, unknown>>, update: Record<string, unknown>): void {
+  if ((update.sessionUpdate !== 'tool_call' && update.sessionUpdate !== 'tool_call_update') ||
+      typeof update.toolCallId !== 'string') return;
+  const id = update.toolCallId;
+  if (update.status === 'completed' || update.status === 'failed') {
+    calls.delete(id);
+    return;
+  }
+  const { sessionUpdate: _kind, ...fields } = update;
+  const known = update.sessionUpdate === 'tool_call' ? undefined : calls.get(id);
+  calls.delete(id);
+  calls.set(id, { ...known, ...definedFields(fields) });
+  if (calls.size > MAX_ANNOUNCED_TOOL_CALLS) calls.delete(calls.keys().next().value!);
+}
+
+/** ACP tool call updates carry only changed fields; the request's own fields win. */
+function mergeAnnouncedToolCall(toolCall: unknown,
+  announced: ((toolCallId: string) => Record<string, unknown> | undefined) | undefined): unknown {
+  if (!toolCall || typeof toolCall !== 'object' || Array.isArray(toolCall)) return toolCall;
+  const reported = toolCall as Record<string, unknown>;
+  const known = typeof reported.toolCallId === 'string' ? announced?.(reported.toolCallId) : undefined;
+  return known ? { ...known, ...definedFields(reported) } : toolCall;
+}
+
+function definedFields(value: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(value).filter(([ , field ]) => field !== undefined && field !== null));
+}
+
+/** Trust supervisor-verified bytes and argv, never initialize.agentInfo or task fields. */
+export function isReviewedCodexModelLaunch(runner: AcpRunnerType, descriptor: AgentExecutableDescriptor,
+  launch: AgentProcessLaunch): boolean {
+  const version = '@agentclientprotocol/codex-acp 2.17.0';
+  const [entry, cli] = descriptor.companions ?? [];
+  return runner === 'codex' && isCertifiedOsSandbox(launch) &&
+    descriptor.id === 'codex-acp' && launch.executable.id === descriptor.id &&
+    descriptor.version.expected === version && launch.executable.version === version &&
+    descriptor.executable === launch.executable.path && descriptor.executable === launch.executable.realPath &&
+    descriptor.sha256 === launch.executable.sha256 && /^[0-9a-f]{64}$/u.test(descriptor.sha256) &&
+    launch.command.path === launch.executable.realPath &&
+    descriptor.companions?.length === 2 && Boolean(entry && cli) &&
+    path.isAbsolute(entry.executable) && entry.executable.endsWith('/@agentclientprotocol/codex-acp/dist/index.js') &&
+    entry.sha256 === '812b89aafbf686423fce75a108e2d62b9d074f28f91141361ddc2b188e63e008' &&
+    path.isAbsolute(cli.executable) && /^[0-9a-f]{64}$/u.test(cli.sha256) &&
+    new Set([descriptor.executable, entry.executable, cli.executable]).size === 3 &&
+    descriptor.args.length === 1 && descriptor.args[0] === entry.executable &&
+    launch.command.args.length === 1 && launch.command.args[0] === entry.executable &&
+    descriptor.version.args.length === 2 && descriptor.version.args[0] === entry.executable &&
+    descriptor.version.args[1] === '--version';
+}
+
+/** Only a launch the supervisor certified with a runtime probe counts as an outer sandbox. */
+function isCertifiedOsSandbox(launch: AgentProcessLaunch): boolean {
+  const { evidence } = launch;
+  return launch.status === 'launched' && launch.isolation === 'os-sandbox' && launch.verifiedBy === 'runtime-probe' &&
+    evidence?.probeExecuted === true && evidence.workspaceWrite === true &&
+    evidence.canaryReadDenied === true && evidence.canaryWriteDenied === true;
+}
+
+const WORKSPACE_CHANGING_TOOL_KINDS = new Set(['edit', 'delete', 'move']);
+
+/**
+ * Whether an official ACP `tool_call` update changes files inside the session
+ * workspace. Reads, searches and shell commands are operations, not output.
+ * When the agent reports locations, at least one must lie inside the workspace.
+ */
+export function acpToolCallChangesWorkspace(update: Record<string, unknown>, workdir: string): boolean {
+  if (typeof update.kind !== 'string' || !WORKSPACE_CHANGING_TOOL_KINDS.has(update.kind)) return false;
+  const locations = Array.isArray(update.locations) ? update.locations : [];
+  const paths = locations.flatMap((location: unknown) => {
+    const value = (location as { path?: unknown } | null)?.path;
+    return typeof value === 'string' && value.length > 0 ? [value] : [];
+  });
+  if (paths.length === 0) return true;
+  const root = path.resolve(workdir);
+  return paths.some(candidate => {
+    const relative = path.relative(root, path.resolve(root, candidate));
+    return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative));
+  });
 }

@@ -4,7 +4,8 @@
 //
 // Usage: node acp-slow-agent.js <mode>
 //   streaming   - emit chunks every 80ms, then end_turn (slow but healthy)
-//   silent      - never emit session/update; honor session/cancel
+//   silent      - never emit session/update; honor session/cancel. With a file argument, writes
+//                 it once session/prompt arrives so a test can abort a turn that is really in flight.
 //   ignore-cancel - never emit updates and ignore session/cancel
 //   exit        - exit the process during session/prompt
 //   stop:<r>    - emit one chunk then finish with the given ACP stop reason
@@ -114,6 +115,7 @@ rl.on('line', (line) => {
       if (mode === 'silent') {
         // Intentionally no progress: the runtime must treat this as an
         // interrupted turn, not a completed one.
+        if (childPidFile) fs.writeFileSync(childPidFile, 'prompt-received');
         return;
       }
       let index = 0;

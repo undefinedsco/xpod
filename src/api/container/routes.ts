@@ -6,6 +6,7 @@ import type { RunProjectionScope } from '../runs/RunProjectionIdentity';
 import { registerRunDevicePairingRoutes } from '../handlers/RunDevicePairingHandler';
 import { NodeTokenAuthenticator } from '../auth/NodeTokenAuthenticator';
 import { createMatrixPodResolver, resolveMatrixContext } from '../matrix/MatrixPodResolver';
+import { createOwnerRoomMemberAccessGranter } from '../matrix/MatrixRoomAccess';
 import { AgentWakeRuntimeService } from '../reconciler/AgentWakeRuntimeService';
 import { registerAgentWakeRoutes } from '../handlers/AgentWakeHandler';
 /**
@@ -25,6 +26,7 @@ import { registerEdgeNodeSignalRoutes } from '../handlers/EdgeNodeSignalHandler'
 import { registerReachabilityRoutes } from '../handlers/ReachabilityHandler';
 import { createPodOwnershipNodeAccessResolver } from '../../edge/reachability/NodeAccessResolver';
 import { buildPublicAccessRoutes } from '../../edge/reachability/RouteSetBuilder';
+import type { PublicRouteState } from '../../edge/reachability/PublicRouteState';
 import { registerNodeRoutes } from '../handlers/NodeHandler';
 import { registerChatRoutes } from '../handlers/ChatHandler';
 import { registerSubdomainRoutes } from '../handlers/SubdomainHandler';
@@ -39,9 +41,11 @@ import type { StoreContext } from '../chatkit/store';
 import type { TaskService } from '../tasks/TaskService';
 import type { InstalledTaskDevices } from '../runs/InstalledTaskDevices';
 import { registerRunRoutes } from '../handlers/RunHandler';
+import { registerSwarmPeerSignalingRoutes } from '../handlers/SwarmPeerSignalingHandler';
 import { registerPodInvocationProxyRoutes } from '../handlers/PodInvocationProxyHandler';
 import { registerLocalRunDeliveryRoute, type LocalRunDeliveryHandlerOptions } from '../handlers/LocalRunDeliveryHandler';
 import { registerMatrixRoutes } from '../handlers/MatrixHandler';
+import { registerMatrixInviteRoutes } from '../handlers/MatrixInviteHandler';
 import { registerCoordinationRoutes } from '../handlers/CoordinationHandler';
 import { registerDashboardRoutes } from '../handlers/DashboardHandler';
 import { registerSettingsRoutes } from '../handlers/SettingsHandler';
@@ -80,6 +84,20 @@ import { registerTaskCredentialRoutes } from '../handlers/TaskCredentialHandler'
 import { registerAiClientConfigurationRoutes } from '../handlers/AiClientConfigurationHandler';
 import { registerDeviceNotificationRuntime, type DeviceNotificationRuntimeOptions } from '../handlers/DeviceNotificationRuntime';
 import { registerSystemNotificationRoutes } from '../handlers/SystemNotificationHandler';
+import { registerHostSessionRoutes } from '../handlers/HostSessionSyncHandler';
+import { HostSessionContinueBroker } from '../service/HostSessionContinueBroker';
+import { HostSessionContinueService } from '../service/HostSessionContinueService';
+import { HostSessionSyncService } from '../service/HostSessionSyncService';
+import {
+  CloudBrokerRelayTransport,
+  HostSessionDataPlane,
+  HostTransportRouter,
+  InMemoryHostSessionCatalogStore,
+  RedisHostSessionCatalogStore,
+} from '../service/host-sessions';
+import { getLoggerFor } from 'global-logger-factory';
+import Redis from 'ioredis';
+import { attachRedisClientErrorHandler, closeRedisClient } from '../../storage/redis/RedisClientLifecycle';
 import { AiClientConfigurationService } from '../service/AiClientConfigurationService';
 import type { EdgeNodeRepository } from '../../identity/drizzle/EdgeNodeRepository';
 import { UsageRepository } from '../../storage/quota/UsageRepository';
@@ -168,6 +186,7 @@ export function registerRoutes(container: AwilixContainer<ApiContainerCradle>): 
         resolveAcpDevice: receiver.resolveAcpDevice ?? (acp ? (scope, executor) => acp.resolve(scope, executor) : undefined),
         gatewayProxySecret: config.gatewayAdminProxyAuthSecret,
         readAcpHistory: receiver.readAcpHistory ?? acp?.readSessionHistory.bind(acp),
+        readApprovalDetail: receiver.readApprovalDetail ?? acp?.readApprovalDetail.bind(acp),
         checkAcpContinuation: receiver.checkAcpContinuation ?? acp?.checkContinuation.bind(acp),
         // The provider that owns the assigned runner re-leases the installation's
         // own task grant and reads through the device-bound store. The caller's
@@ -336,8 +355,11 @@ function registerSharedRoutes(
   });
   const installedPiExecution = container.resolve('installedLocalRunExecution');
   const installedPiRecovery = installedPiExecution?.toolRecovery;
+  const runLiveStepBuffer = container.resolve('runLiveStepBuffer');
   registerRunRoutes(server, {
-    runStore: chatKitStore, notifyCancellation: installedPiExecution?.notifyCancellation,
+    runStore: chatKitStore,
+    liveStepBuffer: runLiveStepBuffer,
+    notifyCancellation: installedPiExecution?.notifyCancellation,
     publishPending: (pending, owner, context) => chatKitStore.publishPendingLocalRun(pending, owner, context),
     // A bodyless manual occurrence names a Task instead of a Run, so exactly that request reads
     // the canonical Task from the same authoritative Pod context it publishes with.
@@ -351,7 +373,11 @@ function registerSharedRoutes(
       },
     } : {}),
   });
+  registerSwarmPeerSignalingRoutes(server, {
+    service: container.resolve('swarmPeerSignalingService'),
+  });
   const taskDevices = container.resolve('installedTaskDevices', { allowUnregistered: true });
+  const acpDevices = container.resolve('installedAcpDevices', { allowUnregistered: true });
   const managedDeviceTaskService = container.resolve('managedDeviceTaskService');
   // A manual start of a Task already assigned to this installation. Only an
   // admitted device/Pod scope and its exact active grant may name the Task;
@@ -362,7 +388,12 @@ function registerSharedRoutes(
     : undefined;
   registerTaskRoutes(server, {
     taskService: container.resolve('taskService'), runStore: chatKitStore,
+    liveStepBuffer: runLiveStepBuffer,
     listTaskExecutors: taskDevices && (context => taskDevices.taskExecutors(context)),
+    ...(acpDevices ? {
+      setTaskConcurrency: (maxConcurrentRuns, context) =>
+        acpDevices.setMaxConcurrentRunsForOwner(maxConcurrentRuns, context),
+    } : {}),
     resolveDeviceTaskCreation: managedDeviceTaskService && (async (context, deviceId) => {
       const taskAgent = await taskDevices?.resolveDeviceTaskCreation(context, deviceId);
       return taskAgent && { ...taskAgent, service: managedDeviceTaskService };
@@ -390,7 +421,26 @@ function registerSharedRoutes(
     resolveExecutionContext: (task, context) => task.authBinding ? container.resolve('taskAuthBindingService').resolveRunContext(task.authBinding.id, context) : Promise.resolve(undefined),
   });
   const matrixPodResolver = createMatrixPodResolver(podLookupRepository);
+  const matrixServerName = (() => {
+    try {
+      return new URL(process.env.CSS_BASE_URL ?? '').host || undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+  const grantRoomMemberAccess = createOwnerRoomMemberAccessGranter({
+    podAccess: ownerPodAccess,
+    matrixStore,
+    serverName: matrixServerName,
+  });
   registerMatrixRoutes(server, { store: matrixStore, resolvePodUrl: matrixPodResolver, baseUrl: process.env.CSS_BASE_URL });
+  registerMatrixInviteRoutes(server, {
+    store: matrixStore,
+    inviteStore: container.resolve('matrixInviteStore'),
+    resolvePodUrl: matrixPodResolver,
+    baseUrl: process.env.CSS_BASE_URL,
+    grantRoomMemberAccess,
+  });
   registerAgentWakeRoutes(server, {
     service: new AgentWakeRuntimeService(container.resolve('serverGroupReconcilerService').getQueue(), matrixStore),
     resolveContext: request => resolveMatrixContext(request, matrixPodResolver),
@@ -426,6 +476,8 @@ function registerSharedRoutes(
   const notificationOrigin = config.publicUrl ?? config.solidBaseUrl ?? process.env.CSS_BASE_URL ?? `http://${config.host === '0.0.0.0' ? '127.0.0.1' : config.host}:${config.port}`;
   registerDeviceNotificationRuntime(server, {
     origin: notificationOrigin,
+    redisUrl: config.redisUrl,
+    internalAuthSecret: config.gatewayAdminProxyAuthSecret,
     authorizeTopic: createOwnerOnlyNotificationTopicAuthorizer(notificationOrigin),
   });
   registerSystemNotificationRoutes(server, {
@@ -437,6 +489,66 @@ function registerSharedRoutes(
     podLookupRepository,
     usageRepo: new UsageRepository(container.resolve('db')),
     aiConnectionStatusReader: new DrizzlePodAiConnectionsStatusReader(ownerPodAccess, config.edition),
+  });
+  const hostSessionSyncService = new HostSessionSyncService({
+    podAccess: ownerPodAccess,
+    podBaseUrlResolver: container.resolve('aiConnectionsPodBaseUrlResolver'),
+  });
+  const hostSessionContinueBroker = new HostSessionContinueBroker({
+    localDeviceId: config.edition !== 'cloud' ? config.nodeId : undefined,
+  });
+  server.addShutdownHandler(() => hostSessionContinueBroker.close());
+  const hostSessionNodeAuth = config.edition === 'cloud'
+    ? new NodeTokenAuthenticator({ repository: nodeRepo })
+    : undefined;
+  const hostSessionOwnedDeviceIds = config.edition === 'cloud'
+    ? async (webId: string) => {
+      const owned = await podLookupRepository.findAllByWebId(webId);
+      return [...new Set(owned.flatMap((pod) => [pod.edgeNodeId, pod.nodeId]).filter((id): id is string => id !== undefined))];
+    }
+    : undefined;
+  const hostSessionLogger = getLoggerFor('HostSessionCatalog');
+  let shuttingDownHostSessionRedis = false;
+  const hostSessionCatalogRedis = config.redisUrl
+    ? new Redis(config.redisUrl, { lazyConnect: true, maxRetriesPerRequest: 2 })
+    : undefined;
+  if (hostSessionCatalogRedis) {
+    attachRedisClientErrorHandler(hostSessionCatalogRedis, {
+      logger: hostSessionLogger,
+      label: 'HostSessionCatalog',
+      isShuttingDown: () => shuttingDownHostSessionRedis,
+    });
+    server.addShutdownHandler(async () => {
+      shuttingDownHostSessionRedis = true;
+      await closeRedisClient(hostSessionCatalogRedis, {
+        logger: hostSessionLogger,
+        label: 'HostSessionCatalog',
+      });
+    });
+  }
+  const hostSessionCatalog = hostSessionCatalogRedis
+    ? new RedisHostSessionCatalogStore({ client: hostSessionCatalogRedis })
+    : new InMemoryHostSessionCatalogStore();
+  // Cloud mode never registers DirectHttpTransport unconditionally. Direct HTTP
+  // remains available as a pluggable HostRpcTransport (with SSRF guard + DNS
+  // pinning) for explicit router wiring.
+  const hostSessionRouter = new HostTransportRouter([
+    new CloudBrokerRelayTransport({ broker: hostSessionContinueBroker }),
+  ]);
+  const hostSessionDataPlane = new HostSessionDataPlane({
+    catalog: hostSessionCatalog,
+    router: hostSessionRouter,
+  });
+  registerHostSessionRoutes(server, {
+    service: hostSessionSyncService,
+    dataPlane: hostSessionDataPlane,
+    continueService: new HostSessionContinueService({
+      syncService: hostSessionSyncService,
+      broker: hostSessionContinueBroker,
+    }),
+    broker: hostSessionContinueBroker,
+    nodeAuth: hostSessionNodeAuth,
+    ownedDeviceIds: hostSessionOwnedDeviceIds,
   });
   const aiConfigStore = new DrizzlePodAiConfigStore({
     podAccess: ownerPodAccess,
@@ -592,11 +704,9 @@ function registerSharedRoutes(
   try {
     const quotaService = new DrizzleQuotaService({ identityDbUrl: config.databaseUrl });
     const usageRepo = new UsageRepository(container.resolve('db'));
-    registerQuotaRoutes(server, { quotaService, usageRepo });
-    registerUsageRoutes(server, {
-      usageRepo,
-      ownershipResolver: createPodLookupUsageOwnershipResolver(podLookupRepository),
-    });
+    const ownershipResolver = createPodLookupUsageOwnershipResolver(podLookupRepository);
+    registerQuotaRoutes(server, { quotaService, usageRepo, ownershipResolver, accountRoleRepository });
+    registerUsageRoutes(server, { usageRepo, ownershipResolver });
     console.log('[Shared] Quota & Usage routes registered');
   } catch (error) {
     console.log(`[Shared] Quota & Usage routes not registered: ${error}`);
@@ -851,6 +961,8 @@ function registerLocalRoutes(
     const config = container.resolve('config') as ApiContainerConfig;
     const statusTunnelProvider = (container.resolve('localTunnelProvider', { allowUnregistered: true })
       ?? container.resolve('tunnelProvider', { allowUnregistered: true })) as TunnelProvider | undefined;
+    const statusDdnsManager = resolveDdnsManager(container);
+    const readPublicRoute = (): PublicRouteState => readLocalPublicRouteState(statusTunnelProvider, statusDdnsManager);
     registerProvisionStatusRoute(server, {
       cloudUrl: config.cloudApiEndpoint,
       nodeId: config.nodeId,
@@ -869,22 +981,10 @@ function registerLocalRoutes(
         ?? process.env.SAKURA_TOKEN,
       cloudBaseUrl: config.oidcIssuer || config.cloudApiEndpoint,
       provisionCode: process.env.XPOD_PROVISION_CODE ?? config.provisionCode,
-      // A configured tunnel only becomes a public route once its provider
-      // reports a proxy-ready endpoint; clients use this to decide whether a
-      // canonical request can leave the machine at all.
-      readPublicRoute: () => {
-        if (!statusTunnelProvider) {
-          return { configured: false, available: false };
-        }
-        const status = statusTunnelProvider.getStatus();
-        const endpoint = status.endpoint ?? statusTunnelProvider.getEndpoint();
-        return {
-          configured: true,
-          available: Boolean(status.connected),
-          ...(statusTunnelProvider.name ? { provider: statusTunnelProvider.name } : {}),
-          ...(endpoint ? { endpoint } : {}),
-        };
-      },
+      // A configured tunnel (or a DDNS record pointing at a public address)
+      // only becomes a public route once it is proxy-ready; clients use this to
+      // decide whether a canonical request can leave the machine at all.
+      readPublicRoute,
       persistState: createLocalSetupProvisionStateWriter(
         config.localSetupPath,
         config.localSetupProviderId,
@@ -894,10 +994,12 @@ function registerLocalRoutes(
       // whenever a provider confirms one that is not simply the canonical URL.
       readAccessRoutes: () => {
         const status = statusTunnelProvider?.getStatus();
+        const publicRoute = readPublicRoute();
         const publicUrl = process.env.XPOD_PUBLIC_URL ?? config.publicUrl ?? process.env.CSS_BASE_URL;
         return buildPublicAccessRoutes({
           canonicalUrl: publicUrl,
-          publicRouteAvailable: Boolean(status?.connected),
+          publicRouteAvailable: publicRoute.available,
+          publicRouteConfigured: publicRoute.configured,
           tunnelEndpoint: status?.endpoint ?? statusTunnelProvider?.getEndpoint(),
         });
       },
@@ -921,6 +1023,32 @@ function readPositiveInteger(value: string | undefined): number | undefined {
  * The DDNS manager is optional: a node without `XPOD_NODE_TOKEN` registers no
  * DDNS routes and reports its public route as unknowable rather than failed.
  */
+/**
+ * One answer to "does this node have a public entry": a tunnel provider, or a
+ * DDNS record that points directly at a public address. The status route, the
+ * heartbeat and the access routes all read it, so they cannot disagree.
+ */
+export function readLocalPublicRouteState(
+  tunnelProvider: TunnelProvider | undefined,
+  ddnsManager: Pick<DdnsManager, 'getStatus'> | undefined,
+): PublicRouteState {
+  if (tunnelProvider) {
+    const status = tunnelProvider.getStatus();
+    const endpoint = status.endpoint ?? tunnelProvider.getEndpoint();
+    return {
+      configured: true,
+      available: Boolean(status.connected),
+      ...(tunnelProvider.name ? { provider: tunnelProvider.name } : {}),
+      ...(endpoint ? { endpoint } : {}),
+    };
+  }
+  const ddns = ddnsManager?.getStatus();
+  if (ddns?.allocated && ddns.mode === 'direct') {
+    return { configured: true, available: true, provider: 'ddns' };
+  }
+  return { configured: false, available: false };
+}
+
 function resolveDdnsManager(container: AwilixContainer<ApiContainerCradle>): DdnsManager | undefined {
   try {
     return container.resolve('ddnsManager', { allowUnregistered: true }) as DdnsManager | undefined;

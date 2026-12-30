@@ -31,6 +31,9 @@ import type {
 import { SUPERAGENT_ORCHESTRATION_TOOL_NAMES } from './SuperAgentTools';
 import { buildSuperAgentCliInstructions } from './SuperAgentControlContext';
 import { XPOD_VERSION } from '../../runtime/version';
+import { ensureXpodCliShim, xpodCliShimReadonlyPaths, xpodRuntimeReadonlyPaths, type XpodCliShim } from './XpodCliShim';
+
+export type { XpodCliShim } from './XpodCliShim';
 
 type PiSdk = typeof import('@earendil-works/pi-coding-agent');
 type AgentSessionEvent = import('@earendil-works/pi-coding-agent').AgentSessionEvent;
@@ -131,6 +134,12 @@ export interface PiAgentRuntimeDriverOptions {
   solidfsProjection?: SolidFsProjection;
   solidfsJournalRootDir?: string;
   /**
+   * When true (Cloud edition), HTTP(S) Pod workspaces that are not locally mounted
+   * fall back to an empty ephemeral scratch directory projected via SolidFS `'copy'`
+   * instead of throwing `WaitingRunnerError`.
+   */
+  allowEphemeralPodWorkspace?: boolean;
+  /**
    * Optional role-aware resolver for host-bound Pi custom tools (for example
    * SuperAgent orchestration tools). Defaults to returning `[]`.
    *
@@ -161,13 +170,6 @@ type WarmRuntime = {
   tools: PiTool[];
 };
 
-export interface XpodCliShim {
-  binDir: string;
-  shimPath: string;
-  execPath: string;
-  cliEntry?: string;
-}
-
 /**
  * Request-scoped adapter around pi's AgentSession primitives.
  *
@@ -178,7 +180,6 @@ export interface XpodCliShim {
  */
 export class PiAgentRuntimeDriver implements RunExecutionBackend {
   private static sdkPromise?: Promise<PiSdk>;
-  private static cachedCliShims = new Map<string, XpodCliShim>();
 
   private readonly logger = getLoggerFor(this);
 
@@ -527,7 +528,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     const role = this.resolveAgentRole(input.config);
     const isSuperAgent = role === 'superagent';
     const isReadOnlyPlan = this.resolveEffectivePermissionMode(input.config) === 'plan';
-    const cliShim = this.ensureXpodCliShim();
+    const cliShim = ensureXpodCliShim(this.resolveWorkerPath());
 
     const child = SandboxFactory.launch({
       workdir,
@@ -687,6 +688,8 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     }, 'pi Agent Runtime');
     const provider = 'xpod';
     const api = this.resolveApiForBaseUrl(connection.baseUrl);
+    const thinkingLevel = this.resolveThinkingLevel(config);
+    const reasoningEnabled = thinkingLevel !== 'off';
 
     return {
       provider,
@@ -699,7 +702,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
         api,
         provider,
         baseUrl: connection.baseUrl,
-        reasoning: false,
+        reasoning: reasoningEnabled,
         input: ['text'],
         cost: {
           input: 0,
@@ -713,7 +716,7 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
           ? {
             supportsStore: false,
             supportsDeveloperRole: false,
-            supportsReasoningEffort: false,
+            supportsReasoningEffort: reasoningEnabled,
           }
           : undefined,
       },
@@ -1144,16 +1147,54 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
 
   private async prepareWorkspace(input: RunExecutionInput): Promise<MaterializedWorkspace> {
     const source = await this.resolveWorkspaceSource(input.threadId, input.config.workspace, input.config);
-    return this.solidfs.prepare({
-      run: {
-        id: input.runId,
+    const ephemeralSourceDir = source.ephemeralSourceDir;
+    let cleaned = false;
+    const cleanupEphemeralSourceDir = async (): Promise<void> => {
+      if (!ephemeralSourceDir || cleaned) {
+        return;
+      }
+      cleaned = true;
+      await fs.promises.rm(ephemeralSourceDir, { recursive: true, force: true }).catch(() => undefined);
+    };
+    let prepared: MaterializedWorkspace;
+    try {
+      prepared = await this.solidfs.prepare({
+        run: {
+          id: input.runId,
+          workspace: input.config.workspace,
+        },
         workspace: input.config.workspace,
+        sourcePath: source.sourcePath,
+        projection: ephemeralSourceDir ? 'copy' : this.defaultSolidFsProjection(input.config.workspace),
+        context: input.context,
+      });
+    } catch (error) {
+      await cleanupEphemeralSourceDir();
+      throw error;
+    }
+    if (!ephemeralSourceDir) {
+      return prepared;
+    }
+    return {
+      cwd: prepared.cwd,
+      manifest: prepared.manifest,
+      ...(prepared.hydrate ? { hydrate: prepared.hydrate.bind(prepared) } : {}),
+      ...(prepared.prune ? { prune: prepared.prune.bind(prepared) } : {}),
+      commit: async () => {
+        try {
+          return await prepared.commit();
+        } finally {
+          await cleanupEphemeralSourceDir();
+        }
       },
-      workspace: input.config.workspace,
-      sourcePath: source.sourcePath,
-      projection: this.defaultSolidFsProjection(input.config.workspace),
-      context: input.context,
-    });
+      rollback: async () => {
+        try {
+          await prepared.rollback();
+        } finally {
+          await cleanupEphemeralSourceDir();
+        }
+      },
+    };
   }
 
   private defaultSolidFsProjection(workspace: WorkspaceRef): SolidFsProjection {
@@ -1170,16 +1211,25 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     threadId: string,
     workspace: WorkspaceRef,
     config?: AgentRuntimeConfig,
-  ): Promise<{ sourcePath?: string }> {
+  ): Promise<{ sourcePath?: string; ephemeralSourceDir?: string }> {
     const url = new URL(workspace);
     let sourcePath: string | undefined;
+    let ephemeralSourceDir: string | undefined;
 
     if (url.protocol === 'http:' || url.protocol === 'https:') {
       const mapped = this.mapPodUrlToLocalPath(workspace);
       if (!mapped || !fs.existsSync(mapped)) {
-        throw new WaitingRunnerError(workspace, `Workspace is not mounted on this runner: ${workspace}`);
+        if (this.options.allowEphemeralPodWorkspace === true) {
+          const ephemeralRoot = path.join(os.tmpdir(), 'xpod-solidfs-ephemeral');
+          await fs.promises.mkdir(ephemeralRoot, { recursive: true });
+          ephemeralSourceDir = await fs.promises.mkdtemp(path.join(ephemeralRoot, 'pod-'));
+          sourcePath = ephemeralSourceDir;
+        } else {
+          throw new WaitingRunnerError(workspace, `Workspace is not mounted on this runner: ${workspace}`);
+        }
+      } else {
+        sourcePath = mapped;
       }
-      sourcePath = mapped;
     } else if (url.protocol === 'file:') {
       if (!this.canResolveFileWorkspace(url)) {
         throw new WaitingRunnerError(workspace, `Waiting for a runner that can resolve workspace ${workspace}`);
@@ -1194,38 +1244,45 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
 
     const worktree = config?.worktree;
     if (!worktree) {
-      return { sourcePath };
+      return { sourcePath, ephemeralSourceDir };
     }
 
-    const repoRoot = sourcePath;
-    if (!repoRoot) {
-      throw new Error(`Cannot create worktree without a local workspace source: ${workspace}`);
-    }
-
-    if (worktree.mode === 'existing') {
-      if (!fs.existsSync(worktree.path)) {
-        throw new Error(`worktree.path not found: ${worktree.path}`);
+    try {
+      const repoRoot = sourcePath;
+      if (!repoRoot) {
+        throw new Error(`Cannot create worktree without a local workspace source: ${workspace}`);
       }
-      return { sourcePath: worktree.path };
+
+      if (worktree.mode === 'existing') {
+        if (!fs.existsSync(worktree.path)) {
+          throw new Error(`worktree.path not found: ${worktree.path}`);
+        }
+        return { sourcePath: worktree.path, ephemeralSourceDir };
+      }
+
+      await this.git.assertGitRepo(repoRoot);
+
+      const root = path.join(repoRoot, '.xpod-worktrees');
+      const worktreePath = path.join(root, threadId);
+
+      if (fs.existsSync(worktreePath)) {
+        return { sourcePath: worktreePath, ephemeralSourceDir };
+      }
+
+      await this.git.createWorktree({
+        repoPath: repoRoot,
+        worktreePath,
+        baseRef: worktree.baseRef ?? 'main',
+        branch: worktree.branch,
+      });
+
+      return { sourcePath: worktreePath, ephemeralSourceDir };
+    } catch (error) {
+      if (ephemeralSourceDir) {
+        await fs.promises.rm(ephemeralSourceDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+      throw error;
     }
-
-    await this.git.assertGitRepo(repoRoot);
-
-    const root = path.join(repoRoot, '.xpod-worktrees');
-    const worktreePath = path.join(root, threadId);
-
-    if (fs.existsSync(worktreePath)) {
-      return { sourcePath: worktreePath };
-    }
-
-    await this.git.createWorktree({
-      repoPath: repoRoot,
-      worktreePath,
-      baseRef: worktree.baseRef ?? 'main',
-      branch: worktree.branch,
-    });
-
-    return { sourcePath: worktreePath };
   }
 
   private canResolveFileWorkspace(url: URL): boolean {
@@ -1346,101 +1403,10 @@ export class PiAgentRuntimeDriver implements RunExecutionBackend {
     return path.join(__dirname, `PiAgentRuntimeWorker${path.extname(__filename)}`);
   }
 
-  private ensureXpodCliShim(): XpodCliShim | undefined {
-    const resolved = resolveXpodCliShimTarget(this.resolveWorkerPath());
-    if (!resolved) {
-      return undefined;
-    }
-    const script = [
-      '#!/bin/sh',
-      `exec ${[resolved.execPath, ...resolved.execArgs].map(quotePosixShellArg).join(' ')} "$@"`,
-      '',
-    ].join('\n');
-    const cacheKey = script;
-    const cached = PiAgentRuntimeDriver.cachedCliShims.get(cacheKey);
-    if (cached && isValidCliShimFile(cached.shimPath, script)) {
-      return cached;
-    }
-
-    const hash = crypto.createHash('sha256').update(script).digest('hex').slice(0, 16);
-    const binDir = path.join(os.tmpdir(), `xpod-cli-shim-${hash}`);
-    const shimPath = path.join(binDir, 'xpod');
-
-    fs.mkdirSync(binDir, { recursive: true, mode: 0o755 });
-    const dirStat = fs.lstatSync(binDir);
-    if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) {
-      throw new Error(`Refusing to write xpod CLI shim into non-directory path: ${binDir}`);
-    }
-    if (typeof process.getuid === 'function' && dirStat.uid !== process.getuid()) {
-      throw new Error(`Refusing to use xpod CLI shim directory not owned by current user: ${binDir}`);
-    }
-    if ((dirStat.mode & 0o022) !== 0) {
-      throw new Error(`Refusing to use group/world-writable xpod CLI shim directory: ${binDir}`);
-    }
-
-    if (!isValidCliShimFile(shimPath, script)) {
-      const tempPath = path.join(binDir, `.xpod.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`);
-      try {
-        fs.writeFileSync(tempPath, script, { encoding: 'utf8', mode: 0o755, flag: 'wx' });
-        fs.chmodSync(tempPath, 0o755);
-        fs.renameSync(tempPath, shimPath);
-      } catch (error) {
-        try {
-          fs.rmSync(tempPath, { force: true });
-        } catch {
-          // Best-effort cleanup of temp shim file.
-        }
-        throw error;
-      }
-    }
-
-    const shim: XpodCliShim = {
-      binDir,
-      shimPath,
-      execPath: resolved.execPath,
-      ...(resolved.cliEntry ? { cliEntry: resolved.cliEntry } : {}),
-    };
-    PiAgentRuntimeDriver.cachedCliShims.set(cacheKey, shim);
-    return shim;
-  }
-
   private workerReadonlyPaths(cliShim?: XpodCliShim): string[] {
-    const paths = [
-      path.join(PACKAGE_ROOT, path.extname(this.resolveWorkerPath()) === '.ts' ? 'src' : 'dist'),
-      path.join(PACKAGE_ROOT, 'node_modules'),
-      path.join(PACKAGE_ROOT, 'package.json'),
-    ];
-    // Workspace symlinks resolve outside node_modules. Expose only published code and metadata.
-    const workspaceRoot = path.join(PACKAGE_ROOT, 'packages');
-    if (fs.existsSync(workspaceRoot)) {
-      for (const entry of fs.readdirSync(workspaceRoot, { withFileTypes: true })) {
-        if (entry.isDirectory()) {
-          paths.push(path.join(workspaceRoot, entry.name, 'dist'), path.join(workspaceRoot, entry.name, 'package.json'));
-        }
-      }
-    }
+    const paths = xpodRuntimeReadonlyPaths(this.resolveWorkerPath());
     if (this.options.gatewayTransport?.socketPath) paths.push(this.options.gatewayTransport.socketPath);
-    if (cliShim) {
-      if (!paths.includes(cliShim.binDir)) {
-        paths.push(cliShim.binDir);
-      }
-      if (cliShim.cliEntry) {
-        const srcRoot = path.join(PACKAGE_ROOT, 'src');
-        const distRoot = path.join(PACKAGE_ROOT, 'dist');
-        const cliRoot = cliShim.cliEntry.startsWith(`${srcRoot}${path.sep}`)
-          ? srcRoot
-          : cliShim.cliEntry.startsWith(`${distRoot}${path.sep}`)
-            ? distRoot
-            : cliShim.cliEntry;
-        if (!paths.includes(cliRoot)) {
-          paths.push(cliRoot);
-        }
-      }
-      if (cliShim.execPath && !isStandardSystemBinaryPath(cliShim.execPath) && !paths.includes(cliShim.execPath)) {
-        paths.push(cliShim.execPath);
-      }
-    }
-    return paths;
+    return cliShim ? [ ...new Set([ ...paths, ...xpodCliShimReadonlyPaths(cliShim) ]) ] : paths;
   }
 
   private superAgentDenyReadPaths(workdir: string): string[] {
@@ -1720,111 +1686,6 @@ function summarizeRedactedToolArgs(toolName: string, args: Record<string, unknow
     return redactSensitiveToolText(args.path);
   }
   return undefined;
-}
-
-function quotePosixShellArg(value: string): string {
-  if (/[\0\r\n]/u.test(value)) {
-    throw new Error(`Unsafe shell path containing control characters: ${JSON.stringify(value)}`);
-  }
-  return `'${value.replace(/'/gu, "'\\''")}'`;
-}
-
-function isStandardSystemBinaryPath(targetPath: string): boolean {
-  const resolved = path.resolve(targetPath);
-  return ['/usr/', '/bin/', '/sbin/', '/lib/', '/lib64/'].some((prefix) => resolved.startsWith(prefix));
-}
-
-function findExecutableOnPath(binaryName: string): string | undefined {
-  const pathEnv = process.env.PATH ?? '';
-  for (const dir of pathEnv.split(path.delimiter)) {
-    const trimmed = dir.trim();
-    if (!trimmed) {
-      continue;
-    }
-    const candidate = path.join(trimmed, binaryName);
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) {
-        return candidate;
-      }
-    } catch {
-      // Try next PATH entry.
-    }
-  }
-  return undefined;
-}
-
-function resolveXpodCliShimTarget(
-  workerPath: string,
-): { execPath: string; execArgs: string[]; cliEntry?: string } | undefined {
-  const isSingleBinary = process.env.XPOD_BUN_SINGLE_RUNTIME === '1'
-    || /^xpod(?:\.exe)?$/iu.test(path.basename(process.execPath));
-  if (isSingleBinary) {
-    return { execPath: process.execPath, execArgs: [] };
-  }
-
-  const srcEntry = path.join(PACKAGE_ROOT, 'src', 'cli', 'index.ts');
-  const distEntry = path.join(PACKAGE_ROOT, 'dist', 'cli', 'index.js');
-  const workerIsTs = path.extname(workerPath) === '.ts';
-  const currentIsBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined'
-    || /^bun(?:\.exe)?$/iu.test(path.basename(process.execPath));
-
-  if (currentIsBun) {
-    const cliEntry = workerIsTs && fs.existsSync(srcEntry)
-      ? srcEntry
-      : fs.existsSync(distEntry)
-        ? distEntry
-        : fs.existsSync(srcEntry)
-          ? srcEntry
-          : undefined;
-    if (!cliEntry) {
-      return undefined;
-    }
-    return {
-      execPath: process.execPath,
-      execArgs: ['--no-env-file', cliEntry],
-      cliEntry,
-    };
-  }
-
-  if (fs.existsSync(distEntry)) {
-    return {
-      execPath: process.execPath,
-      execArgs: [distEntry],
-      cliEntry: distEntry,
-    };
-  }
-
-  if (fs.existsSync(srcEntry)) {
-    const bunPath = findExecutableOnPath('bun');
-    if (bunPath) {
-      return {
-        execPath: bunPath,
-        execArgs: ['--no-env-file', srcEntry],
-        cliEntry: srcEntry,
-      };
-    }
-  }
-
-  return undefined;
-}
-
-function isValidCliShimFile(shimPath: string, expectedContent: string): boolean {
-  try {
-    const stat = fs.lstatSync(shimPath);
-    if (
-      !stat.isFile()
-      || stat.isSymbolicLink()
-      || (stat.mode & 0o111) === 0
-      || (stat.mode & 0o022) !== 0
-      || (typeof process.getuid === 'function' && stat.uid !== process.getuid())
-    ) {
-      return false;
-    }
-    return fs.readFileSync(shimPath, 'utf8') === expectedContent;
-  } catch {
-    return false;
-  }
 }
 
 function normalizeHttpPodUrl(raw: unknown): string | undefined {

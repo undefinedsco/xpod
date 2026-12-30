@@ -1519,3 +1519,20 @@ it('uses the declared Go models address instead of appending models to the Chat 
   expect(models.map((model) => model.id)).toEqual(['deepseek-v4.1-flash']);
   expect(getJson).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://opencode.ai/inference/go/v1/models' }));
 });
+
+it('treats custom-instance provider references as custom during model discovery', async () => {
+  const transport = new ProviderHttpTransport();
+  const getJson = vi.spyOn(transport, 'getJson').mockResolvedValue({ data: [{ id: 'deepseek-v4.1-flash' }] });
+  const adapter = new OpenAiCompatibleModelsAdapter({ registry: createDefaultProviderRegistry(), transport });
+  const models = await adapter.fetch({
+    credential: {
+      provider: 'https://pod.example/settings/providers/custom-instance-credentials.ttl%23custom-123.ttl#this',
+      offeringId: 'openai-compatible',
+      authMode: 'apiKey',
+      baseUrl: 'https://opencode.ai/zen/go/v1',
+    } as ModelsCredentialRecord,
+    secret: { type: 'apiKey', apiKey: 'test-go-key' },
+  });
+  expect(models.map((model) => model.id)).toEqual(['deepseek-v4.1-flash']);
+  expect(getJson).toHaveBeenCalledWith(expect.objectContaining({ url: 'https://opencode.ai/zen/go/v1/models' }));
+});

@@ -27,6 +27,38 @@ import {
   type LocalFirstRdfRepresentationResolverLike,
 } from '../solidfs/LocalFirstRdfRepresentationResolver';
 import { DisabledSparqlFeatureError, UnsupportedSparqlQueryError } from './rdf/RdfSparqlBoundary';
+import { ResourceWriteLock } from './ResourceWriteLock';
+
+const DEFAULT_SPARQL_UPDATE_TIMEOUT_MS = 30_000;
+const DEFAULT_PATCH_READ_TIMEOUT_MS = 30_000;
+
+async function readableToStringWithTimeout(
+  stream: Parameters<typeof readableToString>[0],
+  timeoutMs: number,
+): Promise<string> {
+  const readPromise = readableToString(stream);
+  // Prevent unhandled rejections if the timeout destroys the stream after losing the race.
+  readPromise.catch(() => undefined);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      readPromise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          const error = new HttpError(408, 'RequestTimeoutHttpError', `Timed out reading PATCH payload after ${timeoutMs}ms`);
+          if ('destroy' in stream && typeof stream.destroy === 'function') {
+            stream.destroy(error);
+          }
+          reject(error);
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
 
 export interface SparqlUpdateResourceStoreOptions {
   accessor: DataAccessor;
@@ -42,9 +74,9 @@ export interface SparqlUpdateResourceStoreOptions {
  */
 export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
   private readonly generator = new SparqlGenerator();
-  private readonly parser = new SparqlParser();
   private readonly localFirstRdfRepresentationResolver: LocalFirstRdfRepresentationResolverLike;
   private readonly metadataAuxiliaryStrategy: AuxiliaryStrategy;
+  private readonly writeLock = new ResourceWriteLock();
   protected override readonly logger = getLoggerFor(this);
 
   public constructor(options: SparqlUpdateResourceStoreOptions) {
@@ -71,62 +103,66 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
 
   // @ts-expect-error Upstream signature returns never; we return ChangeMap for successful PATCH.
   public override async modifyResource(identifier: ResourceIdentifier, patch: Patch, conditions?: Conditions): Promise<ChangeMap> {
-    this.logger.debug(`SparqlUpdateResourceStore.modifyResource called for ${identifier.path}`);
-    this.logger.debug(`Patch has algebra: ${typeof (patch as SparqlUpdatePatch).algebra === 'object'}, metadata.contentType: ${patch.metadata?.contentType}`);
+    return this.writeLock.withLock(identifier.path, async () => {
+      this.logger.debug(`SparqlUpdateResourceStore.modifyResource called for ${identifier.path}`);
+      this.logger.debug(`Patch has algebra: ${typeof (patch as SparqlUpdatePatch).algebra === 'object'}, metadata.contentType: ${patch.metadata?.contentType}`);
 
-    const accessor = (this as unknown as { accessor: unknown }).accessor as unknown;
-    if (!this.isSparqlCapable(accessor)) {
-      this.logger.debug('Accessor is not SPARQL capable');
-      throw new NotImplementedHttpError('SPARQL UPDATE not supported by this accessor');
-    }
+      const accessor = (this as unknown as { accessor: unknown }).accessor as unknown;
+      if (!this.isSparqlCapable(accessor)) {
+        this.logger.debug('Accessor is not SPARQL capable');
+        throw new NotImplementedHttpError('SPARQL UPDATE not supported by this accessor');
+      }
 
-    // Keep the default condition validation semantics
-    if (conditions) {
-      let metadata: RepresentationMetadata | undefined;
-      try {
-        metadata = await accessor.getMetadata(identifier);
-      } catch (error: unknown) {
-        if (!NotFoundHttpError.isInstance(error)) {
-          throw error;
+      // Keep the default condition validation semantics
+      if (conditions) {
+        let metadata: RepresentationMetadata | undefined;
+        try {
+          metadata = await accessor.getMetadata(identifier);
+        } catch (error: unknown) {
+          if (!NotFoundHttpError.isInstance(error)) {
+            throw error;
+          }
         }
+        this.validateConditions(conditions, metadata);
       }
-      this.validateConditions(conditions, metadata);
-    }
 
-    if (this.metadataAuxiliaryStrategy.isAuxiliaryIdentifier(identifier)) {
-      this.logger.debug(`Metadata PATCH for ${identifier.path} falls back to CSS metadata patcher`);
-      throw new NotImplementedHttpError('Metadata resources must be patched by the CSS metadata patcher');
-    }
-
-    // Decline per-resource authority gaps before consuming the stream: CSS's
-    // patcher needs the original algebra and data, under the same outer lock.
-    if (typeof accessor.supportsSparqlUpdate === 'function' && !await accessor.supportsSparqlUpdate(identifier)) {
-      throw new NotImplementedHttpError('Direct SPARQL UPDATE not supported for this resource');
-    }
-
-    const sparqlUpdate = await this.toSparqlUpdate(patch, identifier);
-    if (!sparqlUpdate) {
-      this.logger.debug(`toSparqlUpdate returned undefined for ${identifier.path}, falling back to CSS handler`);
-      throw new NotImplementedHttpError('Unsupported PATCH payload for SPARQL conversion');
-    }
-
-    this.logger.debug(`Applying SPARQL PATCH to ${identifier.path}: ${sparqlUpdate}`);
-    try {
-      await accessor.executeSparqlUpdate(sparqlUpdate, identifier.path);
-    } catch (error: unknown) {
-      if (error instanceof DisabledSparqlFeatureError) {
-        throw new ForbiddenHttpError(error.message, { cause: error });
+      if (this.metadataAuxiliaryStrategy.isAuxiliaryIdentifier(identifier)) {
+        this.logger.debug(`Metadata PATCH for ${identifier.path} falls back to CSS metadata patcher`);
+        throw new NotImplementedHttpError('Metadata resources must be patched by the CSS metadata patcher');
       }
-      if (error instanceof UnsupportedSparqlQueryError) {
-        throw new BadRequestHttpError(error.message, { cause: error });
-      }
-      throw error;
-    }
 
-    // PATCH does not affect containment; mark the target resource as updated.
-    const changes = new Map() as ChangeMap;
-    changes.set(identifier, new RepresentationMetadata(identifier, { [SOLID_AS.activity]: AS.terms.Update }));
-    return changes;
+      // Decline per-resource authority gaps before consuming the stream: CSS's
+      // patcher needs the original algebra and data, under the same outer lock.
+      if (typeof accessor.supportsSparqlUpdate === 'function' && !await accessor.supportsSparqlUpdate(identifier)) {
+        throw new NotImplementedHttpError('Direct SPARQL UPDATE not supported for this resource');
+      }
+
+      const sparqlUpdate = await this.toSparqlUpdate(patch, identifier);
+      if (!sparqlUpdate) {
+        this.logger.debug(`toSparqlUpdate returned undefined for ${identifier.path}, falling back to CSS handler`);
+        throw new NotImplementedHttpError('Unsupported PATCH payload for SPARQL conversion');
+      }
+
+      this.logger.debug(`Applying SPARQL PATCH to ${identifier.path}: ${sparqlUpdate}`);
+      try {
+        await accessor.executeSparqlUpdate(sparqlUpdate, identifier.path, undefined, {
+          timeoutMs: DEFAULT_SPARQL_UPDATE_TIMEOUT_MS,
+        });
+      } catch (error: unknown) {
+        if (error instanceof DisabledSparqlFeatureError) {
+          throw new ForbiddenHttpError(error.message, { cause: error });
+        }
+        if (error instanceof UnsupportedSparqlQueryError) {
+          throw new BadRequestHttpError(error.message, { cause: error });
+        }
+        throw error;
+      }
+
+      // PATCH does not affect containment; mark the target resource as updated.
+      const changes = new Map() as ChangeMap;
+      changes.set(identifier, new RepresentationMetadata(identifier, { [SOLID_AS.activity]: AS.terms.Update }));
+      return changes;
+    });
   }
 
   /**
@@ -139,7 +175,7 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
       return undefined;
     }
 
-    const updateText = await readableToString(patch.data);
+    const updateText = await readableToStringWithTimeout(patch.data, DEFAULT_PATCH_READ_TIMEOUT_MS);
     return this.normalizeGraphs(updateText, identifier);
   }
 
@@ -221,65 +257,50 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
       });
     };
 
-    const rewritePattern = (pattern: any): any => {
-      if (pattern.type === 'bgp') {
-        return { ...pattern, triples: rewriteTriples(pattern.triples, graph) };
+    // Every triple pattern has to name the document's graph, however deeply it is nested. One left
+    // outside matches nothing, so an OPTIONAL silently leaves its variables unbound.
+    const rewritePattern = (pattern: any, insideGraph = false): any => {
+      const nested = (patterns?: any[]): any[] =>
+        (patterns ?? []).map((item: any): any => rewritePattern(item, insideGraph));
+      switch (pattern?.type) {
+        case 'bgp': {
+          const bgp = { ...pattern, triples: rewriteTriples(pattern.triples, graph) };
+          return insideGraph ? bgp : { type: 'graph', name: graph, patterns: [ bgp ]};
+        }
+        case 'graph':
+          assertGraphAllowed(pattern.name);
+          return {
+            ...pattern,
+            name: pattern.name ?? graph,
+            patterns: (pattern.patterns ?? []).map((item: any): any => rewritePattern(item, true)),
+          };
+        case 'group':
+        case 'optional':
+        case 'union':
+        case 'minus':
+        case 'service':
+          return { ...pattern, patterns: nested(pattern.patterns) };
+        case 'filter':
+          // FILTER only holds triples inside [NOT] EXISTS.
+          return [ 'exists', 'notexists' ].includes(pattern.expression?.operator) ?
+            { ...pattern, expression: { ...pattern.expression, args: nested(pattern.expression.args) }} :
+            pattern;
+        default:
+          // BIND and VALUES don't contain triples.
+          return pattern;
       }
-      if (pattern.type === 'graph') {
-        assertGraphAllowed(pattern.name);
-        return {
-          ...pattern,
-          name: pattern.name ?? graph,
-          patterns: pattern.patterns?.map(rewritePattern) ?? [],
-        };
-      }
-      if (pattern.type === 'group') {
-        return { ...pattern, patterns: pattern.patterns?.map(rewritePattern) ?? [] };
-      }
-      if (pattern.type === 'optional') {
-        return { ...pattern, patterns: pattern.patterns?.map(rewritePattern) ?? [] };
-      }
-      if (pattern.type === 'union') {
-        return { ...pattern, patterns: pattern.patterns?.map(rewritePattern) ?? [] };
-      }
-      if (pattern.type === 'minus') {
-        return { ...pattern, patterns: pattern.patterns?.map(rewritePattern) ?? [] };
-      }
-      if (pattern.type === 'filter') {
-        return pattern; // FILTER doesn't contain triples, pass through
-      }
-      if (pattern.type === 'bind') {
-        return pattern; // BIND doesn't contain triples, pass through
-      }
-      if (pattern.type === 'values') {
-        return pattern; // VALUES doesn't contain triples, pass through
-      }
-      if (pattern.type === 'service') {
-        return { ...pattern, patterns: pattern.patterns?.map(rewritePattern) ?? [] };
-      }
-      return pattern;
     };
 
     const rewriteWherePatterns = (patterns?: any[]): any[] =>
-      (patterns ?? []).map((pattern: any): any => {
-        if (pattern?.type === 'bgp') {
-          return {
-            type: 'graph',
-            name: graph,
-            patterns: [{
-              ...pattern,
-              triples: rewriteTriples(pattern.triples, graph),
-            }],
-          };
-        }
-        return rewritePattern(pattern);
-      });
+      (patterns ?? []).map((pattern: any): any => rewritePattern(pattern));
 
     const toGraphQuads = (items?: any[]): GraphQuads[] | undefined =>
       rewriteQuadBlocks(items) as GraphQuads[] | undefined;
 
     try {
-      const parsed = this.parser.parse(updateText) as unknown as SparqlUpdate;
+      // Relative IRIs belong to the patched document. The engine only knows its container, so a WHERE
+      // left relative matches nothing and the update succeeds without changing anything.
+      const parsed = new SparqlParser({ baseIRI: identifier.path }).parse(updateText) as unknown as SparqlUpdate;
 
       // Explicitly reject SPARQL Queries (SELECT, ASK, CONSTRUCT) in PATCH
       if ((parsed as any).type === 'query') {
@@ -324,42 +345,15 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
             return `<${term.value}>`;
           }
           if (term.termType === 'Literal') {
-            // Escape special characters in literal values
-            const hasQuotes = term.value.includes('"');
-            const hasNewlines = term.value.includes('\n') || term.value.includes('\r');
-
-            let escaped: string;
-            let useTripleQuotes = false;
-
-            if (hasQuotes || hasNewlines) {
-              // Use triple-quoted strings for values with quotes or newlines
-              useTripleQuotes = true;
-              escaped = term.value;
-              // Escape triple-quote sequences
-              escaped = escaped.replace(/"""/g, '"\\"\\""');
-              // Escape trailing quotes to avoid """content"""" sequences
-              if (escaped.endsWith('"')) {
-                const match = escaped.match(/"*$/);
-                const trailingQuotes = match ? match[0].length : 0;
-                if (trailingQuotes > 0) {
-                  escaped = escaped.slice(0, -trailingQuotes) + '\\"'.repeat(trailingQuotes);
-                }
-              }
-            } else {
-              // Regular escaping for simple strings
-              escaped = term.value.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-            }
-
-            const quote = useTripleQuotes ? '"""' : '"';
-
-            // Handle language tags and datatypes
+            // The parser already decoded this lexical value. Quote it exactly once.
+            const lexical = JSON.stringify(term.value);
             if (term.language) {
-              return `${quote}${escaped}${quote}@${term.language}`;
+              return `${lexical}@${term.language}`;
             }
             if (term.datatype && term.datatype.value !== 'http://www.w3.org/2001/XMLSchema#string') {
-              return `${quote}${escaped}${quote}^^<${term.datatype.value}>`;
+              return `${lexical}^^<${term.datatype.value}>`;
             }
-            return `${quote}${escaped}${quote}`;
+            return lexical;
           }
           if (term.termType === 'BlankNode') {
             return `_:${term.value}`;
@@ -428,7 +422,12 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
   }
 
   private isSparqlCapable(accessor: unknown): accessor is {
-    executeSparqlUpdate: (query: string, baseIri?: string) => Promise<void>;
+    executeSparqlUpdate: (
+      query: string,
+      baseIri?: string,
+      accessScope?: unknown,
+      options?: { timeoutMs?: number; signal?: AbortSignal },
+    ) => Promise<void>;
     supportsSparqlUpdate?: (identifier: ResourceIdentifier) => boolean | Promise<boolean>;
     getMetadata: (identifier: ResourceIdentifier) => Promise<RepresentationMetadata>;
   } {
@@ -439,6 +438,6 @@ export class SparqlUpdateResourceStore extends DataAccessorBasedStore {
   }
 
   public override async setRepresentation(identifier: ResourceIdentifier, representation: Representation, conditions?: Conditions): Promise<ChangeMap> {
-    return super.setRepresentation(identifier, representation, conditions);
+    return this.writeLock.withLock(identifier.path, () => super.setRepresentation(identifier, representation, conditions));
   }
 }

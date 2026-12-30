@@ -14,6 +14,10 @@ const loadable = process.argv.includes('--loadable-session');
 const resumable = process.argv.includes('--resumable-session');
 const nativeState = loadable || resumable ? path.join(process.env.HOME, 'fixture-native-session') : undefined;
 const replayHistory = process.argv.includes('--replay-history');
+// Opt-in model state: fixtures without this flag still advertise no model.
+const modelFlag = process.argv.indexOf('--fixture-model');
+const fixtureModel = modelFlag >= 0 ? process.argv[modelFlag + 1] : undefined;
+const modelState = fixtureModel ? { models: { currentModelId: fixtureModel, availableModels: [{ modelId: fixtureModel }] } } : {};
 const probeDirFlag = process.argv.indexOf('--probe-fs-boundary');
 const probeDir = probeDirFlag >= 0 ? process.argv[probeDirFlag + 1] : undefined;
 const probeCanaryFlag = process.argv.indexOf('--probe-fs-canary');
@@ -160,7 +164,7 @@ rl.on('line', (line) => {
       const sessionId = `sess_${nextSessionId++}`;
       if (nativeState) fs.writeFileSync(nativeState, sessionId);
       if (replayHistory) fs.writeFileSync(nativeState + '.jsonl', '');
-      write({ jsonrpc: '2.0', id, result: { sessionId } });
+      write({ jsonrpc: '2.0', id, result: { sessionId, ...modelState } });
       return;
     }
 
@@ -177,7 +181,7 @@ rl.on('line', (line) => {
           write({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: stored, update: JSON.parse(line) } });
         }
       }
-      write({ jsonrpc: '2.0', id, result: {} });
+      write({ jsonrpc: '2.0', id, result: { ...modelState } });
       return;
     }
 
@@ -196,18 +200,40 @@ rl.on('line', (line) => {
       }
       const sessionId = params && params.sessionId;
       const prompt = params && Array.isArray(params.prompt) ? params.prompt : [];
-      const text = prompt.map((b) => (b && b.type === 'text' ? b.text : '')).join('');
+      let text = prompt.map((b) => (b && b.type === 'text' ? b.text : '')).join('');
       if (text.startsWith('fixture-require-native-restore:') && sessionId !== loadedSession) {
         write({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Expected restored session' } });
         return;
       }
-      if (text.startsWith('fixture-request-permission:')) {
+      // Edits the working directory like a coding agent: files, deletions and git commands, from one JSON line.
+      // `then` is written after the git commands, `hold` waits for the owner like a permission request and `fail` ends the process abruptly.
+      if (text.startsWith('fixture-edit:')) {
+        const spec = JSON.parse(text.slice('fixture-edit:'.length).split('\n')[0]);
+        const put = (files) => {
+          for (const [file, content] of Object.entries(files || {})) {
+            fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+            fs.writeFileSync(file, content);
+          }
+        };
+        put(spec.write);
+        for (const file of spec.remove || []) fs.rmSync(file, { force: true });
+        for (const args of spec.git || []) {
+          require('node:child_process').execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', ...args], { stdio: 'ignore' });
+        }
+        put(spec.then);
+        if (spec.fail) process.exit(3);
+        if (spec.hold) text = 'fixture-request-permission: hold';
+      }
+      if (text.startsWith('fixture-request-permission:') || text.startsWith('fixture-request-command:')) {
         pendingTool = { promptId: id, permissionId: 'native-fixture-permission' };
+        const command = text.startsWith('fixture-request-command:') ? text.slice('fixture-request-command:'.length) : undefined;
         write({
           jsonrpc: '2.0', id: pendingTool.permissionId, method: 'session/request_permission',
           params: {
             sessionId,
-            toolCall: { toolCallId: 'private-fixture-id', kind: 'edit', title: 'private-fixture-title', rawInput: { body: text } },
+            toolCall: command === undefined
+              ? { toolCallId: 'private-fixture-id', kind: 'edit', title: 'private-fixture-title', rawInput: { body: text } }
+              : { toolCallId: 'private-fixture-id', kind: 'execute', title: 'fixture command', rawInput: { command } },
             options: [
               { optionId: 'allow-always', kind: 'allow_always', name: 'Always Allow' },
               { optionId: 'allow', kind: 'allow_once', name: 'Allow Once' },

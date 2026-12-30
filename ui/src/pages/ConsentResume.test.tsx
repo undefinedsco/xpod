@@ -3,7 +3,7 @@ import { xpodConsentErrors } from '../auth/xpod-account-copy';
 import { StrictMode } from 'react';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import { AuthContext, type AuthContextType } from '../context/AuthContextValue';
 import { createXpodLoginTransactionStore } from '../auth/xpod-login-transaction';
 import { createXpodLoginRoute } from '../auth/xpod-login-route';
@@ -518,7 +518,11 @@ it('preserves the original pending return target until the cancellation callback
 });
 
 function SwitchRouteProbe() {
-  return <output data-testid="switch-route">{useLocation().pathname}</output>;
+  const navigate = useNavigate();
+  return <>
+    <output data-testid="switch-route">{useLocation().pathname}</output>
+    <button onClick={() => navigate(-1)}>Browser back</button>
+  </>;
 }
 
 function renderConsentForSwitch(overrides: Partial<AuthContextType> = {}) {
@@ -529,7 +533,7 @@ function renderConsentForSwitch(overrides: Partial<AuthContextType> = {}) {
     ...overrides,
   };
   return render(<AuthContext.Provider value={auth}>
-    <MemoryRouter initialEntries={['/.account/oidc/consent/']}>
+    <MemoryRouter initialEntries={['/before-login', '/.account/oidc/consent/']}>
       <ConsentPage />
       <SwitchRouteProbe />
     </MemoryRouter>
@@ -582,4 +586,18 @@ it('leaves for the login form once the Account session is confirmed anonymous', 
   await waitFor(() => expect(screen.getByTestId('switch-route').textContent).toBe('/.account/login/password/'));
   expect(logout).toHaveBeenCalledTimes(1);
   expect(screen.queryByText(xpodConsentErrors.signOutIncomplete)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Browser back' }));
+  await waitFor(() => expect(screen.getByTestId('switch-route').textContent).toBe('/before-login'));
+});
+
+it.each([true, false])('keeps browser Back on consent without automatic navigation (remembered %s)', async remembered => {
+  Object.defineProperty(window, 'performance', {
+    value: { getEntriesByType: (kind: string) => kind === 'navigation' ? [{ type: 'back_forward' }] : [] },
+  });
+  const fetchMock = mockPicker({ entries: [binding], ...(remembered ? { resumeWebId: binding.webId } : {}) });
+  renderConsent();
+  await screen.findByRole('button', { name: '允许' });
+  expect(posts(fetchMock, pickUrl)).toHaveLength(0);
+  expect(posts(fetchMock, consentUrl)).toHaveLength(0);
+  expect(assign).not.toHaveBeenCalled();
 });

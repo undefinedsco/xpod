@@ -23,6 +23,7 @@ import {
 } from '../../security/secret-cell';
 import { SecretCellCredentialVault } from '../ai-gateway/credentials/SecretCellCredentialVault';
 import { resolvePersistentSecretCellRootKey, secretPathForSecretCellDatabase } from '../../runtime/secret-cell-root-key';
+import { INTERNAL_SERVICE_HOST } from '../../runtime/service-url';
 
 export type { ApiContainerCradle, ApiContainerConfig } from './types';
 
@@ -168,7 +169,7 @@ export function loadConfigFromEnv(): ApiContainerConfig {
   return {
     edition,
     port: apiPort,
-    host: process.env.API_HOST ?? '0.0.0.0',
+    host: INTERNAL_SERVICE_HOST,
     socketPath: process.env.API_SOCKET_PATH,
     authMode: resolveAuthModeFromEnv(process.env),
     rdfIndexPath: process.env.CSS_RDF_INDEX_PATH,

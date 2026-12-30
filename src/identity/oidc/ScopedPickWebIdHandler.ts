@@ -25,7 +25,7 @@ import type {
 } from './PodOwnershipResolver';
 import { ProvisionCodeCodec } from '../../provision/ProvisionCodeCodec';
 import type { Provider } from 'oidc-provider';
-import { RememberedClientGrantStore, XPOD_DESKTOP_CLIENT_ID } from './RememberedClientGrantStore';
+import { isRememberedClientId, RememberedClientGrantStore } from './RememberedClientGrantStore';
 
 const inSchema = object({
   webId: string().required().test('exact-webid', 'WebID must not contain surrounding whitespace or control characters',
@@ -73,7 +73,7 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     const provider = await this.providerFactory.getProvider();
     const description = parseSchema(inSchema);
     const target = await this.resolveTargetStorage(provider, oidcInteraction);
-    const entries = await this.resolveScopedEntries(accountId, target);
+    const { entries, accountWebIds } = await this.resolveScopedEntries(accountId, target);
     const resumeWebId = await this.findResumeWebId(provider, oidcInteraction, entries);
 
     return {
@@ -81,6 +81,8 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
         ...description,
         webIds: entries.map((entry) => entry.webId),
         entries,
+        storageRoot: target.storageUrl,
+        accountWebIds,
         ...(resumeWebId ? { resumeWebId } : {}),
       },
     };
@@ -91,7 +93,8 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     interaction: JsonInteractionHandlerInput['oidcInteraction'],
     entries: WebIdEntry[],
   ): Promise<string | undefined> {
-    if (interaction?.params.client_id !== XPOD_DESKTOP_CLIENT_ID || interaction.prompt?.name !== 'login' ||
+    const clientId = interaction?.params.client_id;
+    if (!isRememberedClientId(clientId) || interaction?.prompt?.name !== 'login' ||
       interaction.params.max_age !== undefined) {
       return undefined;
     }
@@ -111,7 +114,7 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     }
     // This only offers a login choice. OIDC still evaluates consent prompts and
     // missing scopes after the client submits that choice and resumes the flow.
-    const grant = await this.rememberedClientGrantStore?.find(provider, webIds[0], XPOD_DESKTOP_CLIENT_ID);
+    const grant = await this.rememberedClientGrantStore?.find(provider, webIds[0], clientId);
     return grant ? webIds[0] : undefined;
   }
 
@@ -121,7 +124,7 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     const { webId, remember } = await validateWithError(inSchema, json);
     const provider = await this.providerFactory.getProvider();
     const target = await this.resolveTargetStorage(provider, oidcInteraction);
-    const entries = await this.resolveScopedEntries(accountId, target);
+    const { entries } = await this.resolveScopedEntries(accountId, target);
 
     if (!entries.some((entry) => entry.webId === webId)) {
       this.logger.warn('Rejected an unverified WebID selection; ownership could not be established');
@@ -144,7 +147,7 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
   ): Promise<void> {
     const clientId = interaction.params.client_id;
     const accountId = interaction.session?.accountId;
-    const remembered = accountId && clientId === XPOD_DESKTOP_CLIENT_ID && interaction.grantId
+    const remembered = accountId && isRememberedClientId(clientId) && interaction.grantId
       ? await this.rememberedClientGrantStore?.find(provider, accountId, clientId)
       : undefined;
     if (!remembered || remembered.jti !== interaction.grantId) {
@@ -157,7 +160,7 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     const session = await provider.Session.find(interaction.session!.cookie);
     if (session) {
       delete session.accountId;
-      delete session.authorizationFor(XPOD_DESKTOP_CLIENT_ID).grantId;
+      delete session.authorizationFor(clientId as string).grantId;
       await session.persist();
     }
     delete interaction.grantId;
@@ -165,12 +168,15 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
     delete interaction.lastSubmission?.consent;
   }
 
-  private async resolveScopedEntries(accountId: string, target: PodOwnershipTarget): Promise<WebIdEntry[]> {
+  private async resolveScopedEntries(
+    accountId: string,
+    target: PodOwnershipTarget,
+  ): Promise<{ entries: WebIdEntry[]; accountWebIds: 'none' | 'present' | 'unknown' }> {
     try {
       const candidateWebIds = await this.ownershipResolver.listAccountWebIds(accountId);
       if (!Array.isArray(candidateWebIds)) {
         this.logger.warn('Pod ownership resolver returned no candidate WebIDs; refusing unverified choices');
-        return [];
+        return { entries: [], accountWebIds: 'unknown' };
       }
 
       const entries = await this.ownershipResolver.resolveOwnedWebIds({
@@ -180,15 +186,18 @@ export class ScopedPickWebIdHandler extends JsonInteractionHandler implements Js
       });
       if (!Array.isArray(entries)) {
         this.logger.warn('Pod ownership resolver returned no owned WebIDs; refusing unverified choices');
-        return [];
+        return { entries: [], accountWebIds: 'unknown' };
       }
 
-      return entries.filter(isOwnedWebIdEntry);
+      return {
+        entries: entries.filter(isOwnedWebIdEntry),
+        accountWebIds: candidateWebIds.length > 0 ? 'present' : 'none',
+      };
     } catch {
       // Resolver implementations may wrap database or remote failures. Do
       // not expose those details (which can include credentials) to OIDC.
       this.logger.warn('Pod ownership resolver failed; refusing unverified WebIDs');
-      return [];
+      return { entries: [], accountWebIds: 'unknown' };
     }
   }
 

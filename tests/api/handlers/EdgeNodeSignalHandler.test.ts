@@ -127,6 +127,28 @@ describe('EdgeNodeSignalHandler', () => {
     });
   });
 
+  describe('缺少公网入口提示', () => {
+    it('心跳上报 publicRoute.configured=false 时响应带 issues', async () => {
+      const handler = register();
+      const auth: NodeAuthContext = { type: 'node', nodeId: 'node-1' };
+      const res = createMockResponse();
+      await handler(createMockRequest({ metadata: { publicRoute: { configured: false, available: false } } }, auth), res, {});
+      expect(res.statusCode).toBe(200);
+      expect(res._body().issues).toEqual([ expect.objectContaining({ code: 'public-route-missing' }) ]);
+    });
+
+    it('有公网入口或未上报时没有 issues', async () => {
+      const handler = register();
+      const auth: NodeAuthContext = { type: 'node', nodeId: 'node-1' };
+      const withRoute = createMockResponse();
+      await handler(createMockRequest({ metadata: { publicRoute: { configured: true, available: true } } }, auth), withRoute, {});
+      expect(withRoute._body().issues).toBeUndefined();
+      const silent = createMockResponse();
+      await handler(createMockRequest({}, auth), silent, {});
+      expect(silent._body().issues).toBeUndefined();
+    });
+  });
+
   // ── connectivity info 注入 ──
 
   describe('connectivity info 注入', () => {
@@ -333,6 +355,113 @@ describe('EdgeNodeSignalHandler', () => {
       expect(syncNodeId).toBe('node-1');
       expect(syncMetadata.subdomain).toBeUndefined();
       expect(syncBinding).toEqual({ subdomain: undefined });
+    });
+  });
+
+  // ── modelGateway 能力广告 ──
+
+  describe('modelGateway 能力广告', () => {
+    it('校验并落库合法的 modelGateway 广告，使用服务端权威时间戳且保留 subdomain 保护', async () => {
+      repo.getNodeConnectivityInfo.mockResolvedValue({ subdomain: 'alice', ipv4: '1.2.3.4' });
+      const handler = register();
+      const auth: NodeAuthContext = { type: 'node', nodeId: 'node-1' };
+      const req = createMockRequest({
+        metadata: {
+          subdomain: 'evil-spoof',
+          capabilities: {
+            existingCap: true,
+            modelGateway: {
+              schemaVersion: '1',
+              tier: 'tier1',
+              nodeId: 'node-1',
+              online: true,
+              reportedAt: '2099-01-01T00:00:00.000Z',
+              ttlSeconds: 90,
+              health: { status: 'healthy', latencyMs: 14, lastCheckedAt: '2099-01-01T00:00:00.000Z' },
+              models: [
+                {
+                  id: 'sensevoice-small',
+                  modalities: ['stt'],
+                  protocols: ['audioTranscriptions'],
+                  licenseClass: 'permissive',
+                  isolationMode: 'external-http-sidecar',
+                  extraNote: 'should-be-stripped',
+                },
+              ],
+              routeIds: ['tunnel-main'],
+            },
+          },
+        },
+      }, auth);
+      const res = createMockResponse();
+      await handler(req, res, {});
+
+      expect(res.statusCode).toBe(200);
+      const saved = repo.updateNodeHeartbeat.mock.calls[0][1];
+      expect(saved.subdomain).toBe('alice');
+      expect(saved.capabilities.existingCap).toBe(true);
+      expect(saved.capabilities.modelGateway.nodeId).toBe('node-1');
+      expect(saved.capabilities.modelGateway.reportedAt).toBe(res._body().lastSeen);
+      expect(saved.capabilities.modelGateway.models[0].extraNote).toBeUndefined();
+      expect(saved.modelGateway).toBeUndefined();
+    });
+
+    it('拒绝模型条目中携带 secret 字段的 modelGateway 广告', async () => {
+      const handler = register();
+      const auth: NodeAuthContext = { type: 'node', nodeId: 'node-1' };
+      const req = createMockRequest({
+        capabilities: {
+          modelGateway: {
+            schemaVersion: '1',
+            tier: 'tier1',
+            nodeId: 'node-1',
+            online: true,
+            ttlSeconds: 90,
+            health: { status: 'healthy', lastCheckedAt: new Date().toISOString() },
+            models: [{ id: 'whisper-1', modalities: ['stt'], secret: 'sk-do-not-store' }],
+          },
+        },
+      }, auth);
+      const res = createMockResponse();
+      await handler(req, res, {});
+
+      expect(res.statusCode).toBe(200);
+      const saved = repo.updateNodeHeartbeat.mock.calls[0][1];
+      expect(saved.capabilities?.modelGateway).toBeUndefined();
+      expect(res._body().issues).toEqual([
+        expect.objectContaining({ code: 'invalid_model_gateway_advertisement' }),
+      ]);
+    });
+
+    it('丢弃伪造 nodeId 或含秘密字段/私网 IP routeIds 的 modelGateway 广告并返回 issue', async () => {
+      const handler = register();
+      const auth: NodeAuthContext = { type: 'node', nodeId: 'node-1' };
+      const req = createMockRequest({
+        capabilities: {
+          otherCap: 'ok',
+          modelGateway: {
+            schemaVersion: '1',
+            tier: 'tier1',
+            nodeId: 'other-node',
+            online: true,
+            reportedAt: new Date().toISOString(),
+            ttlSeconds: 90,
+            health: { status: 'healthy', lastCheckedAt: new Date().toISOString() },
+            models: [{ id: 'whisper-1', modalities: ['stt'] }],
+            routeIds: ['192.168.1.50'],
+          },
+        },
+      }, auth);
+      const res = createMockResponse();
+      await handler(req, res, {});
+
+      expect(res.statusCode).toBe(200);
+      const saved = repo.updateNodeHeartbeat.mock.calls[0][1];
+      expect(saved.capabilities.otherCap).toBe('ok');
+      expect(saved.capabilities.modelGateway).toBeUndefined();
+      expect(res._body().issues).toEqual([
+        expect.objectContaining({ code: 'invalid_model_gateway_advertisement' }),
+      ]);
     });
   });
 

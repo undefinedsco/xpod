@@ -8,10 +8,10 @@ import {
   buildSparqlPatch,
   documentResourceInput,
   executeRdfSparqlCommand,
-  executeRdfTextRebuildCommand,
   resolveSparqlEndpoint,
   type PodSparqlLiveSchemaSummary,
 } from '../../src/cli/commands/rdf';
+import { executeRdfTextRebuildCommand } from '../../src/cli/commands/rdf-text-rebuild';
 import { RdfTextIndex } from '../../src/storage/rdf';
 
 function runXpodCli(args: string[]) {

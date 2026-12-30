@@ -9,13 +9,17 @@ import {
   createCssChildRuntimeConfig,
 } from '../../src/runtime/css-process';
 
+const REQUEST_SCOPED_AUTH_MANAGER_CONFIG =
+  'https://linkedsoftwaredependencies.org/bundles/npm/@undefineds.co/xpod/^0.0.0/config/authorization/request-scoped-manager.json';
 const ACP_AUTH_IMPORTS = [
   'css:config/ldp/authorization/acp.json',
   'css:config/util/auxiliary/acr.json',
+  REQUEST_SCOPED_AUTH_MANAGER_CONFIG,
 ];
 const ACL_AUTH_IMPORTS = [
   'css:config/ldp/authorization/webacl.json',
   'css:config/util/auxiliary/acl.json',
+  REQUEST_SCOPED_AUTH_MANAGER_CONFIG,
 ];
 
 describe('CSS child process env and args', () => {
@@ -134,7 +138,21 @@ describe('CSS child process env and args', () => {
     expect(apiEnv.CSS_PORT).toBe('3001');
     expect(apiEnv.API_PORT).toBe('3002');
     expect(apiEnv.XPOD_MAIN_PORT).toBe('3000');
-    expect(apiEnv.CSS_TOKEN_ENDPOINT).toBe('http://localhost:3001/.oidc/token');
+    expect(apiEnv.CSS_TOKEN_ENDPOINT).toBe('http://127.0.0.1:3001/.oidc/token');
+    expect(apiEnv).not.toHaveProperty('API_HOST');
+    expect(apiEnv).not.toHaveProperty('XPOD_INTERNAL_GATEWAY_HOST');
+  });
+
+  it('hands the Gateway bind address to the API as an internal derived value', () => {
+    const apiEnv = buildApiChildEnv({
+      apiPort: 3002,
+      mainPort: 3000,
+      cssPort: 3001,
+      baseUrl: 'http://localhost:3000',
+      gatewayHost: '192.0.2.10',
+    });
+
+    expect(apiEnv.XPOD_INTERNAL_GATEWAY_HOST).toBe('192.0.2.10');
   });
 
   it('injects external oidcIssuer through CSS package settings', () => {
@@ -566,5 +584,18 @@ describe('CSS child process env and args', () => {
     expect(env.DATABASE_URL).toBeUndefined();
     expect(env.CSS_USAGE_DB_URL).toBeUndefined();
     expect(env.KEEP_ME).toBe('yes');
+  });
+
+  it('passes dynamic API_PORT and API_SOCKET_PATH into CSS child env for resource-change forwarding', () => {
+    const portEnv = buildCssChildEnv('http://localhost:3000/', 3001, undefined, undefined, {}, 'sec', 'local', {
+      apiPort: 4321,
+    });
+    expect(portEnv.API_PORT).toBe('4321');
+    expect(portEnv.API_SOCKET_PATH).toBeUndefined();
+
+    const socketEnv = buildCssChildEnv('http://localhost:3000/', 3001, undefined, undefined, {}, 'sec', 'local', {
+      apiSocketPath: '/tmp/xpod-api.sock',
+    });
+    expect(socketEnv.API_SOCKET_PATH).toBe('/tmp/xpod-api.sock');
   });
 });

@@ -31,10 +31,86 @@
   let passwordCreateUrl;
   let oidcLocation;
 
+  const SAFE_RETURN_TO_ORIGINS = new Set([
+    'https://linx.undefineds.cn',
+    'https://linx.undefineds.co',
+  ]);
+
+  function isLocalhostHost(hostname) {
+    return hostname === 'localhost' || hostname === '127.0.0.1' || hostname === '[::1]';
+  }
+
+  function decodeForValidation(value) {
+    let decoded = value;
+    for (let i = 0; i < 4; i += 1) {
+      let next;
+      try {
+        next = decodeURIComponent(decoded);
+      } catch {
+        return null;
+      }
+      if (next === decoded) return decoded;
+      decoded = next;
+    }
+    return decoded;
+  }
+
+  function resolveSafeReturnTo(raw) {
+    if (typeof raw !== 'string') return null;
+    const trimmed = raw.trim();
+    if (!trimmed || /[\u0000-\u001f\u007f\\]/.test(trimmed)) return null;
+    const decoded = decodeForValidation(trimmed);
+    if (decoded === null || /[\u0000-\u001f\u007f\\]/.test(decoded)) return null;
+
+    if (trimmed.startsWith('/')) {
+      if (trimmed.startsWith('//') || decoded.startsWith('//') || /^[a-z][a-z\d+.-]*:/i.test(decoded)) {
+        return null;
+      }
+      try {
+        const parsed = new URL(trimmed, location.origin);
+        if (parsed.origin !== location.origin || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')) {
+          return null;
+        }
+        return parsed.pathname + parsed.search + parsed.hash;
+      } catch {
+        return null;
+      }
+    }
+
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.username || parsed.password) return null;
+      if (parsed.origin === location.origin && (parsed.protocol === 'http:' || parsed.protocol === 'https:')) {
+        return parsed.href;
+      }
+      if (SAFE_RETURN_TO_ORIGINS.has(parsed.origin)) {
+        return parsed.href;
+      }
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && isLocalhostHost(parsed.hostname)) {
+        return parsed.href;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  function appendReturnTo(url, returnTo) {
+    if (!url || !returnTo) return url;
+    try {
+      const target = new URL(url, location.origin);
+      target.searchParams.set('returnTo', returnTo);
+      return target.toString();
+    } catch {
+      return url;
+    }
+  }
+
   (async() => {
+    const safeReturnTo = resolveSafeReturnTo(new URLSearchParams(location.search).get('returnTo'));
     let controls = await fetchControls('<%= idpIndex %>');
 
-    setRedirectClick('login-link', controls.html.password.login);
+    setRedirectClick('login-link', appendReturnTo(controls.html.password.login, safeReturnTo));
 
     addPostListener(async() => {
       validatePasswordConfirmation('password');
@@ -58,8 +134,8 @@
         await fetch(oidcLocation);
       }
 
-      // 无论是否存在交互，完成后都跳转到账户页面
-      location.href = controls.html.account.account;
+      // 无论是否存在交互，完成后都跳转到安全的 returnTo 或账户页面
+      location.href = safeReturnTo || controls.html.account.account;
     });
   })();
 </script>

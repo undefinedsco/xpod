@@ -82,7 +82,7 @@ export class CssPodOwnershipResolver implements PodOwnershipResolver {
         .filter(isWebIdString));
     } catch {
       this.warnStoreFailure('WebID links');
-      return [];
+      throw new Error('Pod ownership WebID links lookup failed');
     }
   }
 

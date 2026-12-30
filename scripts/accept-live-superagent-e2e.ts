@@ -9,7 +9,9 @@
  * 4. Verifies all 4 AGENTS.md AI layers (Pod RDF PUT/GET, Gateway auth, /v1/models, /v1/chat/completions).
  * 5. Writes real `/agents/superagent/AGENTS.md` + `/agents/superagent/.meta` into the test Pod and
  *    initializes `.test-data/live-superagent-e2e/workspace/README.md`.
- * 6. Launches a SuperAgent task via real human Xpod Tasks UI API (`POST /api/tasks` + `POST /api/tasks/run`).
+ * 6. Launches a SuperAgent task via real human Xpod Tasks UI API (`POST /api/tasks` + `POST /api/tasks/run`),
+ *    bound to the verified execution device/runner from `GET /api/tasks/execution`
+ *    (optional `--device-id <id>` / `--runner <protocol:type>` narrow the choice).
  * 7. Verifies the full real Pure Solid-Native loop:
  *    SuperAgent (read-only OS sandbox + bash `xpod` CLI) -> `xpod task dispatch` (`PATCH <pod>/.data/task/index.ttl`) -> Worker (edit README.md + create DELIVERABLE.txt)
  *    -> `xpod/run.finished` -> Pod `Evidence` persistence -> Reverse wake SuperAgent
@@ -24,6 +26,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parseArgs } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { drizzle, type PodColumn } from '@undefineds.co/drizzle-solid';
 import {
@@ -78,6 +81,50 @@ interface RunSummary {
   error?: string;
   createdAt?: number;
   completedAt?: number;
+}
+
+interface ExecutionCatalogDevice {
+  deviceId: string;
+  acceptsTaskAssignments?: boolean;
+  executors?: Array<{ runner: string; installed?: boolean; probed?: boolean; availability?: string }>;
+}
+
+export interface ExecutionTarget {
+  deviceId: string;
+  runner: string;
+}
+
+/**
+ * Picks the verified execution device and runner the root Task is bound to.
+ *
+ * `GET /api/tasks/execution` is the authority: only a device that accepts Task
+ * assignments and a runner that is installed and probed (`unverified` is the
+ * selectable availability) qualify. Explicit `--device-id` / `--runner` narrow
+ * the choice; they never bypass the catalog.
+ */
+export function selectExecutionTarget(
+  catalog: unknown,
+  requested: { deviceId?: string; runner?: string } = {},
+): ExecutionTarget {
+  const execution = (catalog as { execution?: ExecutionCatalogDevice } | undefined)?.execution;
+  if (!execution || typeof execution.deviceId !== 'string' || !execution.deviceId) {
+    throw new Error('No execution device is authorized for this Pod; install and verify an executor first');
+  }
+  if (requested.deviceId && requested.deviceId !== execution.deviceId) {
+    throw new Error('The requested --device-id is not an authorized execution device of this Pod');
+  }
+  if (!execution.acceptsTaskAssignments) {
+    throw new Error('The execution device does not accept Task assignments');
+  }
+  const ready = (execution.executors ?? []).filter(executor =>
+    executor.installed === true && executor.probed === true && executor.availability === 'unverified');
+  const chosen = requested.runner ? ready.find(executor => executor.runner === requested.runner) : ready[0];
+  if (!chosen) {
+    throw new Error(requested.runner
+      ? 'The requested --runner is not installed and probed on the execution device'
+      : 'The execution device has no installed and probed runner');
+  }
+  return { deviceId: execution.deviceId, runner: chosen.runner };
 }
 
 function readOpenCodeKey(which: 'a' | 'b'): string | undefined {
@@ -225,6 +272,10 @@ function normalizeStringArray(value: unknown): string[] {
 }
 
 async function main(): Promise<void> {
+  const { values: cliOptions } = parseArgs({
+    options: { 'device-id': { type: 'string' }, runner: { type: 'string' } },
+    strict: true,
+  });
   const startedAt = Date.now();
 
   // 0. Silently discover a working OpenCode Go key before booting stack
@@ -682,11 +733,26 @@ INSERT DATA {
       '3. Once `xpod task dispatch` returns `ok: true`, report the dispatched taskId and stop.',
     ].join('\n');
 
-    const createTaskRes = await fetch(`${baseUrl}/api/tasks`, {
+    // A new scheduled AI Task must name its runner and the exact verified execution
+    // device (TaskHandler POST /api/tasks). Both come from the device catalog.
+    const podHeaders = { 'X-Xpod-Pod-Url': account.podUrl };
+    const catalogRes = await session.fetch(`${baseUrl}/api/tasks/execution`, {
+      method: 'GET',
+      headers: { Accept: 'application/json', ...podHeaders },
+    });
+    const executionTarget = selectExecutionTarget(
+      await readJsonSafe(catalogRes, 'GET /api/tasks/execution'),
+      { deviceId: cliOptions['device-id'], runner: cliOptions.runner },
+    );
+    logStep('execution_target_selected', { ...executionTarget });
+
+    const createTaskRes = await session.fetch(`${baseUrl}/api/tasks`, {
       method: 'POST',
-      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...podHeaders },
       body: JSON.stringify({
         kind: 'event',
+        runner: executionTarget.runner,
+        deviceId: executionTarget.deviceId,
         eventName: 'superagent.live.e2e',
         title: 'SuperAgent Live E2E Orchestration',
         agentId: 'superagent',
@@ -700,9 +766,9 @@ INSERT DATA {
     const rootTaskId = createdTaskBody.task?.id;
     assert(typeof rootTaskId === 'string' && rootTaskId.length > 0, 'POST /api/tasks did not return task.id');
 
-    const runTaskRes = await fetch(`${baseUrl}/api/tasks/run?id=${encodeURIComponent(rootTaskId)}`, {
+    const runTaskRes = await session.fetch(`${baseUrl}/api/tasks/run?id=${encodeURIComponent(rootTaskId)}`, {
       method: 'POST',
-      headers: apiHeaders({ 'Content-Type': 'application/json' }),
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json', ...podHeaders },
       body: JSON.stringify({}),
     });
     const runTaskBody = await readJsonSafe(runTaskRes, 'POST /api/tasks/run') as { task: TaskSummary; run: RunSummary };
@@ -917,7 +983,9 @@ INSERT DATA {
   }
 }
 
-main().catch((err) => {
-  console.error('LIVE_SUPERAGENT_E2E_FAILED:', err instanceof Error ? err.message : String(err));
-  process.exit(1);
-});
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  main().catch((err) => {
+    console.error('LIVE_SUPERAGENT_E2E_FAILED:', err instanceof Error ? err.message : String(err));
+    process.exit(1);
+  });
+}

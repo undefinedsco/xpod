@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import { createServer } from 'node:http';
@@ -10,6 +11,7 @@ import {
   buildSeatbeltProfile,
   type AgentProcessBlock,
   type AgentProcessLaunch,
+  directLoopbackEnv,
   type AgentProcessPolicy,
   type SandboxCapability,
 } from '../../../src/api/runs/AgentProcessSupervisor';
@@ -283,6 +285,18 @@ describe('AgentProcessSupervisor fail-closed policy', () => {
     expect(result.code).toBe('path-overlap');
   });
 
+  it('blocks a login directory that is missing or overlaps another writable binding', async () => {
+    const workspace = makeWorkspace();
+    const nested = path.join(workspace.sessionDir, 'login');
+    fs.mkdirSync(nested, { recursive: true });
+    for (const [ loginDir, code ] of [
+      [ nested, 'path-overlap' ], [ workspace.workdir, 'path-overlap' ], [ workspace.workspaceRoot, 'path-overlap' ],
+      [ path.join(workspace.siblingDir, 'missing'), 'invalid-path' ],
+    ]) {
+      expect(blocked(await policySupervisor().launch(fixturePolicy(workspace, { loginDir }))).code).toBe(code);
+    }
+  });
+
   it('blocks an environment key outside the reviewed allowlist', async () => {
     const workspace = makeWorkspace();
     const policy = fixturePolicy(workspace);
@@ -425,6 +439,20 @@ describe('buildSeatbeltProfile', () => {
     // No blanket mach grant: a system service must not be able to read files for the sandbox.
     expect(profile).not.toMatch(/\(allow mach-lookup\)/u);
     expect(profile).toContain('(allow mach-lookup (global-name "com.apple.system.logger")');
+  });
+
+  it.runIf(process.platform === 'darwin')('lets developer-tool shims read the xcrun cache but never write it', () => {
+    const workspace = makeWorkspace();
+    const profile = buildSeatbeltProfile({
+      workdir: workspace.workdir,
+      sessionDir: workspace.sessionDir,
+      readOnlyPaths: [],
+      executablePath: FIXTURE_AGENT,
+      isolateNetwork: true,
+    });
+    const cacheLines = profile.split('\n').filter((line) => line.includes('/xcrun_db"'));
+    expect(cacheLines.length).toBeGreaterThan(0);
+    expect(cacheLines.every((line) => line.startsWith('(allow file-read* '))).toBe(true);
   });
 
   it('escapes quotes so a crafted path cannot inject rules', () => {
@@ -582,6 +610,73 @@ describe.runIf(HOST_CAPABILITY.supported)('AgentProcessSupervisor real launch', 
     expect(numericField(readLegReport(workspace, 'mcp'), 'parent')).toBe(mcpHop.pid);
   }, 60_000);
 
+  it.each([
+    [ 'no exclusions', {}, '127.0.0.1,localhost', '127.0.0.1,localhost' ],
+    [ 'one spelling', { NO_PROXY: '', no_proxy: 'localhost, corp.invalid' },
+      'localhost,corp.invalid,127.0.0.1', 'localhost,corp.invalid,127.0.0.1' ],
+    [ 'both spellings', { NO_PROXY: 'a.invalid', no_proxy: 'b.invalid' }, 'a.invalid,127.0.0.1,localhost', 'b.invalid,127.0.0.1,localhost' ],
+    [ 'everything excluded', { NO_PROXY: '*' }, '*', '*' ],
+  ])('adds loopback to the host proxy exclusions: %s', (_name, host, upper, lower) => {
+    expect(directLoopbackEnv(host)).toEqual({ NO_PROXY: upper, no_proxy: lower });
+  });
+
+  it.runIf(process.platform === 'darwin' && fs.existsSync('/usr/bin/git'))(
+    'runs the macOS git shim without xcrun cache errors',
+    async (ctx) => {
+      const workspace = makeWorkspace();
+      const policy = fixturePolicy(workspace);
+      const launch = await launchOnThisHost(ctx, workspace, {
+        ...policy,
+        descriptor: { ...policy.descriptor, args: [ '--run-git', '/usr/bin/git' ] },
+      });
+      if (!launch) return;
+      try {
+        expect((await launch.completed).code).toBe(0);
+      } finally {
+        await launch.terminate();
+      }
+      expect(fs.readFileSync(path.join(workspace.workdir, 'git-stdout.txt'), 'utf8')).toMatch(/^git version /u);
+      // xcrun keeps its cache in the per-user Darwin temp dir, not TMPDIR. With a host cache
+      // present the shim reads it and prints nothing; without one it still runs the tool.
+      const userTemp = execFileSync('/usr/bin/getconf', [ 'DARWIN_USER_TEMP_DIR' ], { encoding: 'utf8' }).trim();
+      if (fs.existsSync(path.join(userTemp, 'xcrun_db'))) {
+        expect(fs.readFileSync(path.join(workspace.workdir, 'git-stderr.txt'), 'utf8')).toBe('');
+      }
+    },
+    60_000,
+  );
+
+  it.runIf(fs.existsSync('/usr/bin/curl'))('reaches a loopback service directly although the host sets a proxy', async (ctx) => {
+    const requests: string[] = [];
+    const server = createServer((request, response) => {
+      requests.push(request.url ?? '');
+      response.end('ok');
+    });
+    server.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected a loopback HTTP listener');
+      const loopback = `http://127.0.0.1:${address.port}`;
+      vi.stubEnv('http_proxy', loopback);
+      const workspace = makeWorkspace();
+      const policy = fixturePolicy(workspace);
+      const launch = await launchOnThisHost(ctx, workspace, {
+        ...policy, directLoopback: true,
+        descriptor: { ...policy.descriptor, args: ['--check-routes', 'http://xpod-egress.invalid/proxied', loopback + '/direct'] },
+      });
+      if (!launch) return;
+      try {
+        expect((await launch.completed).code).toBe(0);
+        expect(requests).toEqual([ 'http://xpod-egress.invalid/proxied', '/direct' ]);
+      } finally {
+        await launch.terminate();
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  }, 60_000);
+
   it.runIf(fs.existsSync('/usr/bin/curl'))('routes sandboxed requests through the host proxy and honors NO_PROXY', async (ctx) => {
     const requests: string[] = [];
     const server = createServer((request, response) => {
@@ -607,6 +702,39 @@ describe.runIf(HOST_CAPABILITY.supported)('AgentProcessSupervisor real launch', 
       try {
         expect((await launch.completed).code).toBe(0);
         // An HTTP proxy receives an absolute URI. A direct origin receives just the path.
+        expect(requests).toEqual([proxied, '/direct']);
+      } finally {
+        await launch.terminate();
+      }
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
+  }, 60_000);
+
+  it.runIf(fs.existsSync('/usr/bin/curl'))('routes sandboxed requests through the proxy of the policy instead of the host proxy', async (ctx) => {
+    const requests: string[] = [];
+    const server = createServer((request, response) => {
+      requests.push(request.url ?? '');
+      response.end('ok');
+    });
+    server.listen(0, '127.0.0.1');
+    try {
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string') throw new Error('Expected a loopback HTTP listener');
+      const loopback = `http://127.0.0.1:${address.port}`;
+      vi.stubEnv('http_proxy', 'http://host-proxy.invalid');
+      vi.stubEnv('NO_PROXY', '*');
+      const workspace = makeWorkspace();
+      const policy = fixturePolicy(workspace);
+      const proxied = 'http://xpod-egress.invalid/proxied';
+      const launch = await launchOnThisHost(ctx, workspace, {
+        ...policy, proxy: loopback,
+        descriptor: { ...policy.descriptor, args: ['--check-routes', proxied, loopback + '/direct'] },
+      });
+      if (!launch) return;
+      try {
+        expect((await launch.completed).code).toBe(0);
         expect(requests).toEqual([proxied, '/direct']);
       } finally {
         await launch.terminate();
@@ -710,6 +838,68 @@ describe.runIf(HOST_CAPABILITY.supported)('AgentProcessSupervisor real launch', 
     expect(stderr).toContain('[redacted]');
     expect(stderr).toContain('noise-line-399');
   }, 60_000);
+
+  it('lets the payload write the shared login directory but nothing beside it', async (ctx) => {
+    const workspace = makeWorkspace();
+    const loginDir = path.join(workspace.siblingDir, 'login');
+    fs.mkdirSync(loginDir);
+    const executable = path.join(workspace.siblingDir, 'login-writer');
+    fs.writeFileSync(executable, `#!/bin/sh
+[ "$1" = --version ] && { echo 'login-writer 1'; exit 0; }
+mkdir "${loginDir}/.lock" && echo state > "${loginDir}/state" || exit 3
+( echo escaped > "${workspace.siblingDir}/escaped" ) 2>/dev/null && exit 4
+exit 0
+`, { mode: 0o755 });
+    const launch = await launchOnThisHost(ctx, workspace, fixturePolicy(workspace, {
+      loginDir,
+      descriptor: {
+        id: 'login-writer', executable, sha256: sha256(executable), args: [], version: { args: [ '--version' ], expected: 'login-writer 1' },
+      },
+    }));
+    if (!launch) return;
+    await expect(launch.completed).resolves.toMatchObject({ code: 0 });
+    expect(fs.readFileSync(path.join(loginDir, 'state'), 'utf8')).toBe('state\n');
+    expect(fs.existsSync(path.join(workspace.siblingDir, 'escaped'))).toBe(false);
+  });
+
+  it('runs the owner start check outside the sandbox before each launch and launches nothing when it refuses', async (ctx) => {
+    if (!HOST_CAPABILITY.supported) return ctx.skip();
+    const workspace = makeWorkspace();
+    const check = path.join(workspace.siblingDir, 'start-check');
+    const log = path.join(workspace.siblingDir, 'start-check.log');
+    const verdict = path.join(workspace.siblingDir, 'verdict');
+    // Neither the log nor the verdict is reachable from inside the sandbox.
+    fs.writeFileSync(check, `#!/bin/sh\necho "$HOME \${XPOD_START_CHECK_SECRET:-none} \${HTTPS_PROXY:-direct}" >> '${log}'\necho "guard says no" >&2\nexit "$(cat '${verdict}')"\n`, { mode: 0o700 });
+    const policy = fixturePolicy(workspace);
+    const guarded = { ...policy, descriptor: { ...policy.descriptor, startCheck: { executable: check, sha256: sha256(check) } } };
+    const supervisor = new AgentProcessSupervisor();
+    vi.stubEnv('XPOD_START_CHECK_SECRET', 'not-for-the-check');
+    try {
+      fs.writeFileSync(verdict, '75');
+      const refused = blocked(await supervisor.launch(guarded));
+      expect(refused.code).toBe('start-check-failed');
+      expect(refused.details).toContain('guard says no');
+      expect(fs.existsSync(path.join(workspace.workdir, 'agent-report.txt'))).toBe(false);
+
+      fs.writeFileSync(verdict, '0');
+      const launched = await supervisor.launch(guarded);
+      expect(launched.status).toBe('launched');
+      await (launched as AgentProcessLaunch).completed;
+      expect(fs.readFileSync(log, 'utf8')).toBe(`${os.homedir()} none direct\n`.repeat(2));
+
+      // The check sees the same proxy as the launch it decides about.
+      const proxied = await supervisor.launch({ ...guarded, proxy: 'http://127.0.0.1:9' });
+      expect(proxied.status).toBe('launched');
+      await (proxied as AgentProcessLaunch).completed;
+      expect(fs.readFileSync(log, 'utf8').trim().split('\n').at(-1)).toBe(`${os.homedir()} none http://127.0.0.1:9`);
+
+      fs.appendFileSync(check, '# changed\n');
+      expect(blocked(await supervisor.launch(guarded)).code).toBe('identity-mismatch');
+      expect(fs.readFileSync(log, 'utf8').trim().split('\n')).toHaveLength(3);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  }, 30_000);
 
   it('terminates the whole process group so no orphan survives', async (ctx) => {
     const workspace = makeWorkspace();

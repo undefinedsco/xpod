@@ -23,6 +23,7 @@ import { Supervisor } from './supervisor';
 import { deriveRuntimePlan, applyRuntimePlan } from './runtime/service-plan';
 import { jsEntrypointArgs, resolveJsRuntime } from './runtime/js-runtime';
 import { resolveDefaultRdfIndexPath } from './runtime/database-url';
+import { internalServiceUrl } from './runtime/service-url';
 
 interface RuntimeRecord {
   schemaVersion: '1.0';
@@ -325,23 +326,6 @@ async function startRuntime(options: RunOptions): Promise<void> {
     env: buildCssChildEnv(baseUrl, cssPort, externalOidcIssuer, authMode, process.env, gatewayAdminProxyAuthSecret, mode),
   };
 
-  const apiProcess = {
-    name: 'api',
-    command: childRuntime.command,
-    args: apiArgs,
-    env: buildApiChildEnv({
-      apiPort,
-      mainPort,
-      cssPort,
-      ingressPort,
-      baseUrl,
-      rdfIndexPath,
-      authMode,
-      externalOidcIssuer,
-      gatewayAdminProxyAuthSecret,
-    }),
-  };
-
   // Bind host: use CLI --host value; if not explicitly set, derive from the public Base URL.
   // In local dev/sandboxed environments, binding 0.0.0.0 can fail with EPERM.
   const bindHost = options.host || (() => {
@@ -356,6 +340,24 @@ async function startRuntime(options: RunOptions): Promise<void> {
     return '0.0.0.0';
   })();
 
+  const apiProcess = {
+    name: 'api',
+    command: childRuntime.command,
+    args: apiArgs,
+    env: buildApiChildEnv({
+      apiPort,
+      mainPort,
+      cssPort,
+      ingressPort,
+      baseUrl,
+      rdfIndexPath,
+      authMode,
+      externalOidcIssuer,
+      gatewayAdminProxyAuthSecret,
+      gatewayHost: bindHost,
+    }),
+  };
+
   const proxy = new GatewayProxy(mainPort, supervisor, bindHost, {
     exitOnStop: true,
     baseUrl,
@@ -368,8 +370,8 @@ async function startRuntime(options: RunOptions): Promise<void> {
     baseUrl,
     externalOidcIssuer,
     modules: [
-      { id: 'css', process: cssProcess, target: { url: `http://localhost:${cssPort}` } },
-      { id: 'api', process: apiProcess, target: { url: `http://localhost:${apiPort}` } },
+      { id: 'css', process: cssProcess, target: { url: internalServiceUrl(cssPort) } },
+      { id: 'api', process: apiProcess, target: { url: internalServiceUrl(apiPort) } },
     ],
   });
   applyRuntimePlan(plan, {

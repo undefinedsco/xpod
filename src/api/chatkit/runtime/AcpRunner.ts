@@ -449,7 +449,11 @@ export class AcpRunner extends EventEmitter {
               + '. The executor requires sign-in. Use the official client on the execution device before starting another run.'));
             return;
           }
-          pending.reject(new Error(`ACP request failed${codeLabel}`));
+          const err = new Error(`ACP request failed${codeLabel}`);
+          if (Number.isSafeInteger(code)) {
+            (err as Error & { code?: number }).code = code;
+          }
+          pending.reject(err);
           return;
         }
         const detail =
@@ -457,7 +461,10 @@ export class AcpRunner extends EventEmitter {
             ? ` details=${String((msg.error.data as Record<string, unknown>).details)}`
             : '';
         const err = new Error(`${msg.error.message} (code=${msg.error.code})${detail}`);
-        // Preserve error.data for callers that want richer failure modes.
+        // Preserve error.code and error.data for callers that want structured failure handling.
+        if (Number.isSafeInteger(msg.error.code)) {
+          (err as Error & { code?: number }).code = msg.error.code;
+        }
         (err as Error & { data?: unknown }).data = msg.error.data;
         pending.reject(err);
       } else {

@@ -2,6 +2,7 @@
   "runtime/host/node/NodeRuntimeHost.ts",
   "runtime/module-host.ts",
   "runtime/css-process.ts",
+  "runtime/service-url.ts",
   "runtime/socket-utils.ts",
   "runtime/port-finder.ts",
   "runtime/socket-fetch.ts",

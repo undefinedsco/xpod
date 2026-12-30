@@ -17,9 +17,49 @@ Local API 在启动时从运行数据读取 `<身份 SQLite 文件>.pi-runs/nati
 - `schemaVersion` 为 `1`，`deviceId` 为当前节点身份。
 - `executors` 记录精确的已审核原件。AGY 条目含 `id: "agy"`、`executable`、`sha256`、`version`。Claude 条目含 `id: "claude"`、`adapter`、`cli`、`version`，两个可执行文件分别记录绝对路径 `executable` 和摘要 `sha256`。默认使用适配器同目录的 CLI。单独安装的 CLI 需在审核条目中显式写入 `"cliSource": "installed"`。版本使用适配器探针核对的完整版本行。
 - 使用可选 `claude-acp` 模块时，`cli` 仍记录本机独立安装的 CLI 路径与摘要，`cliSource` 为 `"installed"`。审核条目的 `adapter` 使用精确的 `packageVersion` 和官方适配器文件的 `sha256`。`version` 仍是适配器探针核对的版本行。
+- DeepSeek Harness 条目含 `id: "dsh"`、`version`、`node` 与 `entry`，两个字段各记录绝对路径 `executable` 和摘要 `sha256`；条目出现未知字段会被拒绝。`entry` 必须是 `<...>/node_modules/@deepseek-ai/dsh/lib/bin.js`，启动固定为 `<node> <entry> --profile acp`，版本探测为 `<node> <entry> --version`（已核实输出 `0.2.1-rc.2`）。dsh 使用本机 Xpod 的模型，不需要单独登录；它所属的 `node_modules` 目录作为只读资源挂载，其中依赖文件没有摘要覆盖，只有 `node` 与 `entry` 两个文件在启动前核对摘要。
+- Codex 条目含 `id: "codex"`、`version`、`node`、`entry` 与 `cli`，可选 `model`，见[外部执行器规格](external-agent-executors.md#322-codexchatgpt-订阅)。
 - `scopes` 的每项包含 `webId`、带尾部斜杠的规范 `podIri`、`grant` 和 `workspaces`。`grant` 记录已授权任务凭据的 `credentialRef` 和 `version`。`workspaces` 的每项含当前 Pod 的工作区 `uri`、已审核的规范本机目录 `directory` 和对应执行器 `executor`。
 
-审批原件留在本机私有目录。Xpod 核对精确版本和摘要，启动后再分别记录能力、官方登录状态和真实回合结果。从审批中移除某个执行器会撤销它的启动资格，并停止它在此设备上仍活跃的回合。仍获批准的执行器可以继续运行。设备范围和任务授权保留时，已提交的状态仍可同步到 Pod。新增执行器、目录或授权版本由 Local API 重启加载。执行器网络沿用宿主机设置。
+审批原件留在本机私有目录。Xpod 核对精确版本和摘要，启动后再分别记录能力、官方登录状态和真实回合结果。从审批中移除某个执行器会撤销它的启动资格，并停止它在此设备上仍活跃的回合。仍获批准的执行器可以继续运行。设备范围和任务授权保留时，已提交的状态仍可同步到 Pod。新增执行器、目录或授权版本由 Local API 重启加载。执行器网络默认沿用宿主机设置，AGY、Claude 和 Codex 条目可用可选的 `proxy` 指定[单独的代理](external-agent-executors.md#代理)。
+
+Claude 条目可选 `model`，启动时作为 `ANTHROPIC_MODEL` 交给 Claude；缺省时用 Claude 自己的默认模型。
+
+### 不运行本机服务，只接任务：`xpod worker`
+
+`xpod worker` 供没有本机 Xpod 服务的设备使用。它从所有者的 Pod 读取派给本机的任务，在已批准的目录里启动 Claude 或 Codex，再把状态和结果写回 Pod。它不监听端口，也不启动 CSS、Gateway 或调度器。命令本身在默认 CLI 中只负责转发，执行代码在按需下载的 `api` 模块里。
+
+```sh
+xpod auth login
+xpod worker allow ~/develop/app --model <模型>                  # 批准一个固定目录
+xpod worker repo add ~/develop/app --prepare -- bun install --frozen-lockfile   # 或登记一个仓库，由设备给每个任务建副本
+xpod worker status
+xpod worker
+xpod task dispatch --instruction "<任务>" --workspace <工作区 URL> --runner acp:claude --execution-device <设备 id>
+xpod task dispatch --instruction "<任务>" --repository <仓库 IRI> --base main --runner acp:claude --execution-device <设备 id>
+```
+
+`xpod task dispatch` 是所有者用自己的登录给 `xpod worker` 派活的正规入口：它把任务写进所有者自己的 Pod，设备上的 worker 读到后执行。它不是 Run 内部专用命令；Run 内部（持 `xpod_inv_v1.*` 调用令牌）派活仍走调用代理，二者的令牌边界互不放宽。
+
+- **批准**：`allow` 把目录、适配器和 Claude CLI 的绝对路径与摘要写进 `~/.xpod/worker/native-acp-review.json`，格式与上文相同。适配器或 CLI 升级后摘要会变，须再次执行 `allow`。`remove` 撤销目录。运行中的 worker 会读到新的批准。
+- **执行器**：默认是 Claude，`--executor codex` 改为批准 Codex。同一个目录可以分别批准两者，派单时用 `--runner acp:codex` 选择。
+- **账号**：`--account <名字>` 让这个目录使用同一供应商的另一个账号，Claude 和 Codex 都支持，例如 `--account 公司`。名字相同的目录共用一次登录，再次 `allow` 时不写就保持原账号，`--account default` 改回默认账号。改动在正在执行的任务结束后生效；由 Local API 执行时须重启它。额度用完时不会自动换账号。
+- **适配器**：默认在 `PATH` 查找 `claude-agent-acp` 与 `claude`，也可用 `--adapter`、`--cli` 指定。找不到时报错，不自动下载。`--cli` 须是可执行程序本体；读取用户主目录的包装脚本会被沙箱拒绝。Codex 查找 `codex-acp`、`codex` 与 `node`，`--node` 指定运行适配器的 Node.js；CLI 是脚本时直接报错。
+- **启动检查**：`--start-check <程序>` 登记所有者自己的检查程序。每次启动执行器前（包括登录、能力探测和历史读取），Xpod 先在沙箱外运行它，退出码不是 `0`、超过 5 分钟或文件摘要已变化时都不启动。它对应审批条目中可选的 `startCheck`（`executable` 与 `sha256`）。
+- **免问范围**：默认每个操作都发审批，审批 12 小时内有效，手机上的审批卡不显示命令和文件内容。`--routine read` 把这个目录的设备上限设为读取，`--routine work` 再加上目录内的编辑、`vitest run` 和 `tsc --noEmit`，`--routine default` 改回全部询问。**它只是设备上限，自己不会让任何操作免问：** 还需要所有者 Pod 里有覆盖同一工作区和同一类操作（读、编辑、测试）的未撤销授权，没有就照常询问，撤销最迟 60 秒内生效。再次 `allow` 时不写就保持原值，每个执行器分别设置。它只在操作系统沙箱经探测证实后生效；联网、安装依赖、`git` 写操作和目录外读写始终询问，见[机主声明的常规范围](external-agent-executors.md)。
+- **代理**：执行器默认沿用启动 `xpod worker` 时的代理环境变量。`--proxy <地址>` 为当前执行器登记单独的代理，例如 `--executor codex --proxy http://127.0.0.1:7897`，对这个执行器的所有目录生效，不影响另一个执行器。再次 `allow` 时不写就保持原值，`--proxy default` 改回环境变量。地址不能带用户名或密码。worker 自己连接 Pod 时不使用它。Codex 须能访问 `auth.openai.com`、`chatgpt.com` 和 `api.openai.com`。
+- **仓库与自动副本**：`xpod worker repo add <目录>` 把一个 git 仓库登记到本机，之后派给本机、带 `--repository <仓库 IRI> [--base <分支或提交>]` 的任务不再需要工作区，设备自己建副本、运行、保存、回收。登记内容留在本机私有文件 `~/.xpod/worker/work-copy-repositories.json`：来源目录、允许的 harness（`--harness claude|codex`，再次执行即追加，`--revoke-harness <名字>` 撤销）、设备上限（`--routine read|work|default`，含义与 `allow` 相同，仍只是上限）、可选准备命令、副本数（默认 4）、磁盘上限（默认 20 GiB）和已保存副本的保留天数（默认 7）。Pod 里只建立或复用对应的仓库资源（`.data/repositories/repo-….ttl`；有 `origin` 的仓库在各设备上得到同一个资源），不含本机路径。`repo list` 显示登记，`repo remove` 撤销登记（已有副本继续按创建时写入账本的保留期和同样的安全规则回收，未保存的仍不删）。`allow` 的行为不变，两种方式可以并存。
+  - **任务怎么写**：`--repository` 与 `--base` 写入共享模型 Task 的 `repository` 和 `baseRef`。`Task.workspace` 是必填字段，仓库任务把它设为仓库 IRI 本身（它指明工作发生的位置；设备只用自己的登记找目录，从不读取任务里的路径）；同时给 `--workspace` 与 `--repository` 会被拒绝。不写 `--base` 时从来源仓库当前的 `HEAD` 起步。
+  - **流程**：核对仓库已登记且 harness 被允许、执行器已审核并通过探测、模型相符 → 从来源目录建独立副本并固定在基线提交（不用 git worktree，不共享对象）→ 在系统沙箱里运行准备命令 → 以副本为工作目录启动 harness → 结束后保存改动 → 标记 → 回收。同一任务重试、续接或 worker 重启复用同一个副本；同一仓库的不同任务各有各的副本，互不影响。未登记、基线不存在、子模块、LFS 等情况把任务标为 `blocked` 并写明不含路径的原因；副本数或磁盘上限已满时任务保持 `blocked` 等待，写明 `Waiting for room`，有空间后自动继续。
+  - **准备命令**：`--prepare -- <程序> <参数…>`，不经 shell，程序须支持 `--version`。登记时固定程序的绝对路径、摘要和版本，运行前核对，不符就不运行。它在系统沙箱里运行，只能写新副本和专属于该仓库的缓存目录（用作 `HOME`），环境变量只有短名单（`PATH`、`HOME`、`TMPDIR`、`CI` 等），看不到 Pod 凭据、harness 登录目录或其他目录；超时 15 分钟，结束或超时后整个进程树被回收。**它可以联网**（装依赖需要）：沙箱的网络开关按次设置，只有准备命令这一次启动放开，保存改动时对副本的 git 检查始终断网；放开是整体的，不能只开放部分主机。没有可用沙箱、程序未固定或沙箱拒绝启动时，命令不运行，任务标为 `blocked`，不会在沙箱外执行。
+  - **保存改动**：副本里的改动保存为来源仓库中的新分支 `xpod/<任务名>`（标题转成最多 40 个小写字母、数字和连字符，没有可用字符时用 `task-<哈希>`；同名已存在则加短后缀，绝不覆盖）。任务自己的提交保留历史，未提交和未跟踪的文件另加一个提交，被忽略的文件不进。来源仓库只新增这一个 ref：不切换分支，不改工作区、index、stash、配置和已有 ref，不运行 hooks，不推送。没有改动就不建分支。副本不可信：沙箱外绝不读取副本的 `config`、`hooks`、`info`、`index`，只用本机另建的可信 git 目录读取它；对象先在临时仓库里通过 `index-pack --strict` 的逐个检查并确认与来源已有对象相连，之后才写入来源并创建分支。任务结果（`notes`）写明分支名和提交，例如 `Changes saved to branch xpod/fix-parser (commit …)`。任务自己 `commit --amend` 或 `reset` 丢弃的提交（只剩 reflog 能找到）不挡保存：照常保存最终状态，任务结果写明 `N commit(s) replaced or discarded by the task … not saved to the branch; the work copy is kept on this device until its retention ends or its space is needed`。副本标记为已保存，保留到保留期满；数量或磁盘不够时，先回收其他副本，最后才轮到它，不会让新任务一直等。保存失败、保存期间副本又有改动、或副本带有 stash、HEAD 之外还有分支指向的提交、子模块引用时，不标记已保存，副本保留，任务保持 `blocked` 并写明原因，条件消失后自动重试。
+  - **回收**：已保存的副本在保存后 7 天、或空间不足时最早的先删；没有保存成功的副本不自动删除。worker 启动时和运行中每 5 分钟检查一次。每个副本的状态（`preparing`、`ready`、`changes_saved`、`failed`、`reclaimed`）写入 Pod 的工作副本资源，不含本机路径；写 Pod 失败不影响本机状态，之后补发。
+  - **对 git 的检查在沙箱里**：对副本运行的 git 命令在系统沙箱里执行（断网、副本只读、只有这一次检查的私有目录可写）；本机没有可用沙箱时退回到只在沙箱外用可信 git 目录读取，并在 worker 输出里说明。
+  - **权限**：带仓库的任务，Pod 授权的 `target` 是仓库 IRI，设备上限来自仓库登记；其余判断与固定目录相同。
+- **接单**：只接受 `executionDeviceId` 等于本机 id 的任务。目录未批准、模型不符或执行器不受支持时，任务标为 `blocked` 并写明原因；批准后自动继续；启动不了的执行器在空闲时每分钟重新检查一次，恢复后自动继续。每个派单对应一个固定的本机任务编号，重启不会重复执行。
+- **回写**：任务状态和执行器的最后一段非空回复（最多 4000 字符）写入所有者 Pod 中该任务的 `notes`。取不到正文时，`notes` 与 worker 输出都会加一行 `Reply unavailable: <原因>`，区分找不到 Run、历史状态（含底层原因）、执行器没有回复文字和读取异常；原因只写归类后的说明，不带本机路径、令牌、登录链接或进程原始输出，异常细节只进本机日志。找不到 Run（可能只是 Pod 写入延迟）、设备尚未恢复、超时或读取异常属于暂时失败：任务保持 `active`，两次读取至少间隔 20 秒（间隔内的轮询直接返回，不计次也不重复输出），最多读 3 次，仍取不到则带原因定稿；已取消的任务不会被覆盖，也不会重复执行。登录密钥不写入 Pod 和批准文件。
+- **登录**：需要带 client credentials 的 `xpod auth login`。登录失效时走手机登录审批（[Claude](external-agent-executors.md#32-claude-code)、[Codex](external-agent-executors.md#322-codexchatgpt-订阅)），使用同一账号的目录共用一次登录。
+- **版本**：需要包含 `agent-worker` 的 `api` 模块。已安装较早版本时先执行 `xpod module install api`；较早版本不认识这个命令，会按 API 服务启动。发布时先发 `api` 模块，再发 CLI。
 
 设备操作者可在本机终端使用 `xpod api agent-login --help` 查看登录参数。选择正在使用的审批文件，并填写其中已审核的设备、WebID、Pod、工作区和执行器。若设备范围正被 Local API 使用，请在停止该 Local 运行实例后登录。登录期间持有与执行器相同的写入锁。
 
@@ -27,11 +67,13 @@ Local API 在启动时从运行数据读取 `<身份 SQLite 文件>.pi-runs/nati
 
 使用 `bun scripts/claude-acp/pack-preview.ts` 可从已独立审核的适配器成员生成私有验证归档。命令参数为 `--output`、`--package-version`、`--adapter-version`、`--adapter` 和 `--sha256`。预览归档用于本地验证，正式分发还需要原件来源与发行许可。
 
-Claude 登录通过已审核的适配器调用官方 CLI。用户直接在终端完成授权。登录使用临时工作目录，并与后续 ACP 会话共用私有原生目录和 `CLAUDE_CONFIG_DIR`。独立安装模式下，Xpod 从同一次启动审核的文件记录设置 `CLAUDE_CODE_EXECUTABLE`，包括登录状态读取、会话恢复和历史读取。
+Claude 登录通过已审核的适配器调用官方 CLI。用户直接在终端完成授权。登录使用临时工作目录，并与后续 ACP 会话共用私有原生目录和 `CLAUDE_CONFIG_DIR`；登录另存于各工作区共用的私有登录目录（`CLAUDE_SECURESTORAGE_CONFIG_DIR`）。独立安装模式下，Xpod 从同一次启动审核的文件记录设置 `CLAUDE_CODE_EXECUTABLE`，包括登录状态读取、会话恢复和历史读取。
 
 独立安装模式拒绝带有会话 MCP 配置的回合，并在启动适配器或占用执行尝试前返回原因。官方适配器在这种模式下会把会话 MCP 配置转换为 CLI 参数，环境变量和请求头可能进入进程参数。[Claude ACP 0.112.0 独立安装说明](https://github.com/agentclientprotocol/claude-agent-acp/blob/v0.112.0/README.md#standalone-executables)
 
-交互登录结束后，Xpod 持续持有同一写入锁，在同一沙箱和原生目录运行 `claude auth status`。状态读取不占用终端输入，最多读取 64 KiB，超过 15 秒或取消时回收进程。只有 CLI 以状态码 `0` 退出、报告 `loggedIn: true` 与 `authMethod: claude.ai`，并且回报的 `configDirectory` 等于当前工作区的 `<原生目录>/.claude`，命令才确认本地登录。Xpod 不输出或保存原始状态 JSON。登录能否用于真实 ACP 回合、套餐用途及计费仍需分别验证。[Claude CLI 命令参考](https://code.claude.com/docs/en/cli-reference) · [Claude 配置目录与凭据](https://code.claude.com/docs/en/authentication)
+Codex 登录在终端显示链接和验证码，所有者在浏览器中输入后自动完成。登录写入同一账号共用的私有登录目录。
+
+交互登录结束后，Xpod 持续持有同一写入锁，在同一沙箱和原生目录运行 `claude auth status`。状态读取不占用终端输入，最多读取 64 KiB，超过 15 秒或取消时回收进程。只有 CLI 以状态码 `0` 退出、报告 `loggedIn: true` 与 `authMethod: claude.ai`，并且回报的 `configDirectory` 等于当前工作区的 `<原生目录>/.claude`，命令才确认本地登录。Codex 使用 `codex login status`，只接受 ChatGPT 登录。Xpod 不输出或保存原始状态 JSON。登录能否用于真实 ACP 回合、套餐用途及计费仍需分别验证。[Claude CLI 命令参考](https://code.claude.com/docs/en/cli-reference) · [Claude 配置目录与凭据](https://code.claude.com/docs/en/authentication)
 
 受审核的 ACP 进程回报需要登录时，Xpod 提示在执行设备上使用官方客户端登录后，再手动发起回合。登录状态须在审核的原生目录内验证。初始化成功或收到会话 ID 只说明相应协议操作成功。断网夹具中，未登录的 AGY 在新建会话时拒绝请求，Claude ACP 则能创建会话，在执行回合时拒绝请求。两者均返回 ACP 的认证错误。 [ACP 认证规范](https://agentclientprotocol.com/protocol/v1/authentication)
 
@@ -217,7 +259,7 @@ owned container identity 回归）。各预览 producer 的调度如下。
 
 ### 查询引擎替换的本地 archive
 
-`dependency-form` 仅保留实际 staging 依赖需要的本地 resolution，并把原始 archive 字节复制到产物 `vendor/`；不依赖源码工作树中的绝对路径。CSS 携带 query-sparql stub 及 models 0.2.65 的同源依赖修订归档。后者只删除废弃引擎补丁和运行依赖，200 个模型/schema 等文件与固定 npm 原始包逐字节相同；来源、重建与证明见 [models packaging](../vendor/MODELS-PACKAGING.md)。上游能力缺口分别记录为 issue，不在 Xpod 复制共享模型定义。
+`dependency-form` 仅保留实际 staging 依赖需要的本地 resolution，并把原始 archive 字节复制到产物 `vendor/`；不依赖源码工作树中的绝对路径。CSS 携带 query-sparql stub 及 models 0.2.68 的同源依赖修订归档。后者只删除废弃引擎补丁和运行依赖，216 个模型/schema 等文件与固定 npm 原始包逐字节相同；来源、重建与证明见 [models packaging](../vendor/MODELS-PACKAGING.md)。上游能力缺口分别记录为 issue，不在 Xpod 复制共享模型定义。
 
 本轮体积、差分与产物检查的实际结果见 [验收记录](testing/comunica-replacement.md)。预览包检查不授予注册表发布、RC 或桌面验收资格。
 

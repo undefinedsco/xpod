@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   HttpHandler, GreedyReadWriteLocker, MemoryResourceLocker, MemoryMapStorage, WrappedExpiringReadWriteLocker,
+  BaseIdentifierStrategy, type AuxiliaryIdentifierStrategy, type ResourceIdentifier, type ResourceStore,
   type HttpHandlerInput, type PodStore,
 } from '@solid/community-server';
 import { PodMutationLockingHttpHandler } from '../../src/http/PodMutationLockingHttpHandler';
@@ -141,4 +142,94 @@ describe('PodMutationLockingHttpHandler', () => {
     await expect(f.handler.handleSafe(input('PUT', '/alice/file'))).rejects.toThrow('POD_DELETE_IN_PROGRESS');
     expect(f.source.handle).toHaveBeenCalledTimes(1);
   });
+});
+
+const redisClient = process.env.XPOD_AGENT_DIRECTORY_TEST_REDIS_URL;
+it.skipIf(!redisClient)('a disconnected POST stops waiting for the Pod gate and releases its namespace reader', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { setTimeout: sleep } = await import('node:timers/promises');
+  const { PodLifecycleRedisLocker } = await import('../../src/storage/locking/PodLifecycleRedisLocker');
+  const locker = new PodLifecycleRedisLocker({ redisClient, namespacePrefix: randomUUID() });
+  const { source, lookup } = fixture();
+  const handler = new PodMutationLockingHttpHandler(source, { findByBaseUrl: lookup } as unknown as PodStore,
+    locker, ':memory:', 'https://pod.example/');
+  const req = input('POST', '/alice/inbox/');
+  const read = vi.spyOn(locker, 'withReadLock');
+  let pending: Promise<string> | undefined;
+  try {
+    await locker.withWriteLock(podMutationLockIdentifier(baseUrl), async () => {
+      pending = handler.handle(req).then(() => 'mutated', (error: Error) => error.name);
+      await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+      Object.assign(req.response, { destroyed: true });
+      expect(await Promise.race([pending, sleep(1000, 'still waiting')])).toBe('AbortError');
+      await locker.withWriteLock(podMutationNamespaceLockIdentifier('https://pod.example/'), () => undefined);
+    });
+    expect(source.handle).not.toHaveBeenCalled();
+  } finally {
+    await pending;
+    await locker.finalize();
+  }
+});
+
+it.skipIf(!redisClient)('aborted Inbox waiters drain both lifecycle gates while the root writer stays active', async () => {
+  const { randomUUID } = await import('node:crypto');
+  const { setTimeout: sleep } = await import('node:timers/promises');
+  const { PodLifecycleRedisLocker } = await import('../../src/storage/locking/PodLifecycleRedisLocker');
+  const { UrlAwareRedisLocker } = await import('../../src/storage/locking/UrlAwareRedisLocker');
+  const { HierarchyLockingResourceStore } = await import('../../src/storage/HierarchyLockingResourceStore');
+  class Strategy extends BaseIdentifierStrategy {
+    public supportsIdentifier(): boolean { return true; }
+    public isRootContainer(id: ResourceIdentifier): boolean { return id.path === baseUrl; }
+  }
+  const options = { redisClient, namespacePrefix: randomUUID() };
+  const gates = new PodLifecycleRedisLocker(options);
+  const locks = new UrlAwareRedisLocker(options);
+  const store = new HierarchyLockingResourceStore({} as ResourceStore, locks,
+    { isAuxiliaryIdentifier: () => false } as unknown as AuxiliaryIdentifierStrategy, new Strategy());
+  const { source, lookup } = fixture();
+  const commit = vi.fn(async () => {});
+  source.handle.mockImplementation(() => store.withMutationLocks({ path: baseUrl + 'inbox/' }, commit));
+  const handler = new PodMutationLockingHttpHandler(source, { findByBaseUrl: lookup } as unknown as PodStore,
+    gates, ':memory:', 'https://pod.example/');
+  const requests = Array.from({ length: 8 }, () => input('POST', '/alice/inbox/'));
+  let pending: Promise<string[]> | undefined;
+  try {
+    await locks.withWriteLock({ path: baseUrl }, async () => {
+      const writer = vi.spyOn(locks, 'withWriteLock');
+      pending = Promise.all(requests.map(req => handler.handle(req).then(() => 'committed', (e: Error) => e.name)));
+      await vi.waitFor(() => expect(writer).toHaveBeenCalledTimes(requests.length));
+      for (const req of requests) Object.assign(req.request, { aborted: true });
+      expect(await Promise.race([pending, sleep(1500, 'stuck')])).toEqual(requests.map(() => 'AbortError'));
+      await gates.withWriteLock(podMutationLockIdentifier(baseUrl), () => undefined);
+      await gates.withWriteLock(podMutationNamespaceLockIdentifier('https://pod.example/'), () => undefined);
+    });
+    expect(commit).not.toHaveBeenCalled();
+    await handler.handle(input('POST', '/alice/inbox/'));
+    expect(commit).toHaveBeenCalledTimes(1);
+  } finally {
+    await pending;
+    await Promise.all([gates.finalize(), locks.finalize()]);
+  }
+});
+
+it('a disconnect during commit keeps the deletion barrier until commit settles', async () => {
+  const { checkHierarchyWait } = await import('../../src/storage/MetadataRequestContext');
+  const f = fixture();
+  const req = input('POST', '/alice/inbox/');
+  const entered = deferred();
+  const release = deferred();
+  const events: string[] = [];
+  f.source.handle.mockImplementation(async () => {
+    entered.resolve();
+    await release.promise;
+    checkHierarchyWait();
+    events.push('commit');
+  });
+  const writing = f.handler.handle(req);
+  await entered.promise;
+  Object.assign(req.response, { destroyed: true });
+  const deletion = f.locker.withWriteLock(podMutationLockIdentifier(baseUrl), async () => { events.push('delete'); });
+  release.resolve();
+  await Promise.all([writing, deletion]);
+  expect(events).toEqual(['commit', 'delete']);
 });

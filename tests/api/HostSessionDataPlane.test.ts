@@ -1,0 +1,565 @@
+import { EventEmitter } from 'node:events';
+import { describe, expect, it } from 'vitest';
+import { HostSessionContinueBroker } from '../../src/api/service/HostSessionContinueBroker';
+import { registerHostSessionRoutes } from '../../src/api/handlers/HostSessionSyncHandler';
+import type { ApiServer, RouteHandler } from '../../src/api/ApiServer';
+import {
+  CloudBrokerRelayTransport,
+  DirectHttpTransport,
+  HostRpcDomainError,
+  HostRpcUnreachableError,
+  HostSessionDataPlane,
+  HostTransportRouter,
+  InMemoryHostSessionCatalogStore,
+  RedisHostSessionCatalogStore,
+  deriveHostSessionCatalogKey,
+  redisCatalogKey,
+  validateDirectHttpUrl,
+  type HostRpcTarget,
+  type HostRpcTransport,
+  type HostSessionCatalogEntry,
+  type HostSessionCatalogRedisClient,
+} from '../../src/api/service/host-sessions';
+
+const ALICE_WEB_ID = 'https://pod.example/alice/profile/card#me';
+const ALICE_POD = 'https://pod.example/alice/';
+const BOB_WEB_ID = 'https://pod.example/bob/profile/card#me';
+const BOB_POD = 'https://pod.example/bob/';
+
+function createMockRedis(): { client: HostSessionCatalogRedisClient; hashes: Map<string, Map<string, string>>; ttls: Map<string, number> } {
+  const hashes = new Map<string, Map<string, string>>();
+  const ttls = new Map<string, number>();
+  const client: HostSessionCatalogRedisClient = {
+    async hset(key, values) {
+      let map = hashes.get(key);
+      if (!map) {
+        map = new Map();
+        hashes.set(key, map);
+      }
+      for (const [k, v] of Object.entries(values)) {
+        map.set(k, v);
+      }
+    },
+    async hget(key, field) {
+      return hashes.get(key)?.get(field) ?? null;
+    },
+    async hgetall(key) {
+      const map = hashes.get(key);
+      return map ? Object.fromEntries(map.entries()) : {};
+    },
+    async expire(key, seconds) {
+      ttls.set(key, seconds);
+    },
+  };
+  return { client, hashes, ttls };
+}
+
+function makeMockServer() {
+  const routes = new Map<string, RouteHandler>();
+  const server = {
+    get: (path: string, handler: RouteHandler) => { routes.set(`GET ${path}`, handler); },
+    post: (path: string, handler: RouteHandler) => { routes.set(`POST ${path}`, handler); },
+  } as unknown as ApiServer;
+  return { routes, server };
+}
+
+async function invokeRoute(
+  handler: RouteHandler,
+  options: {
+    method: string;
+    url: string;
+    params?: Record<string, string>;
+    body?: unknown;
+    auth?: unknown;
+    headers?: Record<string, string>;
+  },
+): Promise<{ status: number; json: any }> {
+  const req = new EventEmitter() as any;
+  req.method = options.method;
+  req.url = options.url;
+  req.headers = options.headers ?? {};
+  req.auth = options.auth;
+  req.resume = () => undefined;
+
+  let output = '';
+  const res = new EventEmitter() as any;
+  res.writableEnded = false;
+  res.destroyed = false;
+  res.statusCode = 200;
+  res.setHeader = () => undefined;
+  res.end = (chunk?: string) => {
+    if (chunk) output += chunk;
+    res.writableEnded = true;
+  };
+
+  const done = handler(req, res, options.params ?? {});
+  if (options.body !== undefined) {
+    queueMicrotask(() => {
+      req.emit('data', Buffer.from(JSON.stringify(options.body), 'utf8'));
+      req.emit('end');
+    });
+  } else {
+    queueMicrotask(() => req.emit('end'));
+  }
+  await done;
+  return { status: res.statusCode, json: output ? JSON.parse(output) : undefined };
+}
+
+describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)', () => {
+  it('routes by ascending priority, falls through on unreachable errors, and never swallows domain errors', async () => {
+    const order: string[] = [];
+    const target: HostRpcTarget = {
+      ownerWebId: ALICE_WEB_ID,
+      podUrl: ALICE_POD,
+      deviceId: 'dev_1',
+      directUrl: 'https://lan.example.local:8443',
+    };
+
+    const publicResolver = async () => [ '93.184.216.34' ];
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 2_000 });
+    try {
+      // DirectHttpTransport returns 503 -> falls through cleanly to CloudBrokerRelayTransport
+      const directDown = new DirectHttpTransport({
+        resolveAddresses: publicResolver,
+        fetchImpl: async () => {
+          order.push('direct-http:503');
+          return new Response('unavailable', { status: 503 });
+        },
+      });
+      const relay = new CloudBrokerRelayTransport({ broker, defaultWaitMs: 2_000 });
+      const router = new HostTransportRouter([ relay, directDown ]);
+      expect(router.listTransports().map((t) => t.id)).toEqual([ 'direct-http', 'cloud-broker-relay' ]);
+
+      const waiter = broker.waitForNextJob({ deviceId: 'dev_1', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const invokePromise = router.invoke(target, 'read_messages', {
+        threadId: 'hs_1',
+        threadIri: 'host-session://dev_1/codex/c1',
+        chatIri: 'host-session://dev_1/codex',
+        harnessId: 'codex',
+        harnessName: 'Codex',
+        nativeSessionId: 'c1',
+        deviceId: 'dev_1',
+        hostId: 'host_1',
+        limit: 10,
+      });
+
+      const claimed = (await waiter)!;
+      order.push(`broker:${claimed.op}`);
+      expect(claimed.op).toBe('read_messages');
+      await broker.completeJob({
+        jobId: claimed.jobId,
+        claimToken: claimed.claimToken,
+        deviceId: 'dev_1',
+        ownerWebId: ALICE_WEB_ID,
+        outcome: {
+          ok: true,
+          messages: [ { key: 'm1', role: 'user', content: 'hi', createdAt: '2026-12-30T00:00:00.000Z' } ],
+          nextCursor: null,
+          hasMore: false,
+        },
+      });
+
+      const routed = await invokePromise;
+      expect(routed.transportId).toBe('cloud-broker-relay');
+      expect(order).toEqual([ 'direct-http:503', 'broker:read_messages' ]);
+      expect((routed.result as any).messages).toHaveLength(1);
+
+      // Domain error (409 session_busy / 401 / 403) MUST NOT fall through!
+      let fallbackCalled = false;
+      const fallbackSpy: HostRpcTransport = {
+        id: 'spy-fallback',
+        priority: 99,
+        canReach: async () => true,
+        invoke: async () => {
+          fallbackCalled = true;
+          throw new HostRpcUnreachableError('must not be called');
+        },
+      };
+      const directBusy = new DirectHttpTransport({
+        resolveAddresses: publicResolver,
+        fetchImpl: async () => new Response(JSON.stringify({ error: 'session_busy', message: 'busy' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      });
+      const routerBusy = new HostTransportRouter([ directBusy, fallbackSpy ]);
+      await expect(routerBusy.invoke(target, 'continue', { mode: 'resume' })).rejects.toBeInstanceOf(HostRpcDomainError);
+      expect(fallbackCalled).toBe(false);
+
+      const direct403 = new DirectHttpTransport({
+        resolveAddresses: publicResolver,
+        fetchImpl: async () => new Response(JSON.stringify({ error: 'forbidden' }), { status: 403 }),
+      });
+      await expect(new HostTransportRouter([ direct403, fallbackSpy ]).invoke(target, 'read_messages', {})).rejects.toMatchObject({
+        statusCode: 403,
+        code: 'forbidden',
+      });
+      expect(fallbackCalled).toBe(false);
+
+      // Unexpected programming errors (TypeError) MUST NOT be swallowed!
+      const buggyInvoke: HostRpcTransport = {
+        id: 'buggy-invoke',
+        priority: 1,
+        canReach: async () => true,
+        invoke: async () => { throw new TypeError('cannot read property of undefined'); },
+      };
+      await expect(new HostTransportRouter([ buggyInvoke, fallbackSpy ]).invoke(target, 'read_messages', {})).rejects.toBeInstanceOf(TypeError);
+      expect(fallbackCalled).toBe(false);
+
+      const buggyCanReach: HostRpcTransport = {
+        id: 'buggy-can-reach',
+        priority: 1,
+        canReach: async () => { throw new TypeError('bad canReach'); },
+        invoke: async () => { throw new Error('unreachable'); },
+      };
+      await expect(new HostTransportRouter([ buggyCanReach, fallbackSpy ]).invoke(target, 'read_messages', {})).rejects.toBeInstanceOf(TypeError);
+      expect(fallbackCalled).toBe(false);
+
+      // Direct URL validation rejects non-http, embedded credentials, localhost, and non-public IP literals
+      expect(validateDirectHttpUrl('https://host.example:8443/')).toBe('https://host.example:8443');
+      expect(validateDirectHttpUrl('ftp://host.example/')).toBeUndefined();
+      expect(validateDirectHttpUrl('https://user:pass@host.example/')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://localhost:3000/')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://127.0.0.1:3000/')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://169.254.169.254/latest/meta-data')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://10.96.0.1:8080/')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://[::1]:8080/')).toBeUndefined();
+      expect(validateDirectHttpUrl('http://[::ffff:127.0.0.1]:8080/')).toBeUndefined();
+    } finally {
+      broker.close();
+    }
+  });
+
+  it('maintains parity between InMemory and Redis catalog stores, enforces 7d TTL, and strips message bodies', async () => {
+    const nowMs = Date.parse('2026-12-30T01:00:00.000Z');
+    const inMem = new InMemoryHostSessionCatalogStore({ now: () => nowMs, maxPerOwner: 2, ttlMs: 60_000 });
+    const mockRedis = createMockRedis();
+    const redisStore = new RedisHostSessionCatalogStore({ client: mockRedis.client });
+
+    const baseEntry = (nativeSessionId: string, updatedAt: string): HostSessionCatalogEntry & { messages?: unknown } => ({
+      sessionKey: deriveHostSessionCatalogKey('dev_1', 'codex', nativeSessionId),
+      ownerWebId: ALICE_WEB_ID,
+      podUrl: ALICE_POD,
+      harnessId: 'codex',
+      harnessName: 'Codex',
+      nativeSessionId,
+      title: `Session ${nativeSessionId}`,
+      deviceId: 'dev_1',
+      hostId: 'host_1',
+      hostName: 'Mac mini',
+      status: 'completed',
+      sessionStatus: 'completed',
+      resumable: true,
+      canTakeover: true,
+      canFork: true,
+      messageCount: 12,
+      lastMessagePreview: 'preview',
+      createdAt: '2026-12-30T00:00:00.000Z',
+      updatedAt,
+      syncedAt: '2026-12-30T01:00:00.000Z',
+      surfaceRole: 'worker',
+      hideableAsWorker: true,
+      source: 'host-harness',
+      directUrl: 'https://user:pass@bad.example/',
+      messages: [ { key: 'secret', role: 'user', content: 'MUST BE STRIPPED' } ],
+    });
+
+    const e1 = baseEntry('s1', '2026-12-30T00:10:00.000Z');
+    const e2 = baseEntry('s2', '2026-12-30T00:20:00.000Z');
+    await inMem.upsertBatch(ALICE_WEB_ID, [ e1, e2 ]);
+    await redisStore.upsertBatch(ALICE_WEB_ID, [ e1, e2 ]);
+
+    const memList = await inMem.list(ALICE_WEB_ID);
+    const redisList = await redisStore.list(ALICE_WEB_ID);
+    expect(memList.map((e) => e.nativeSessionId)).toEqual([ 's2', 's1' ]);
+    expect(redisList.map((e) => e.nativeSessionId)).toEqual([ 's2', 's1' ]);
+    expect((memList[0] as any).messages).toBeUndefined();
+    expect((redisList[0] as any).messages).toBeUndefined();
+    expect(memList[0]!.directUrl).toBeUndefined();
+    expect(redisList[0]!.directUrl).toBeUndefined();
+
+    // Redis TTL set to 7 days and raw JSON contains zero message bodies
+    const key = redisCatalogKey(ALICE_WEB_ID);
+    expect(mockRedis.ttls.get(key)).toBe(7 * 24 * 60 * 60);
+    const rawValues = [ ...mockRedis.hashes.get(key)!.values() ].join('\n');
+    expect(rawValues).not.toContain('MUST BE STRIPPED');
+
+    // Cross-owner isolation
+    expect(await inMem.list(BOB_WEB_ID)).toEqual([]);
+    expect(await redisStore.get(BOB_WEB_ID, e1.sessionKey)).toBeUndefined();
+
+    // Bounded eviction on maxPerOwner = 2
+    await inMem.upsertBatch(ALICE_WEB_ID, [ baseEntry('s3', '2026-12-30T00:30:00.000Z') ]);
+    expect((await inMem.list(ALICE_WEB_ID)).map((e) => e.nativeSessionId)).toEqual([ 's3', 's2' ]);
+  });
+
+  it('blocks SSRF targets (IMDS, loopback, RFC1918, IPv6, IPv4-mapped, private DNS) with zero outbound requests', async () => {
+    let fetchCalls = 0;
+    const direct = new DirectHttpTransport({
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        return new Response('{}', { status: 200 });
+      },
+      resolveAddresses: async (hostname) => {
+        if (hostname === 'rebind-private.example') return [ '10.0.0.5' ];
+        if (hostname === 'rebind-mixed.example') return [ '93.184.216.34', '169.254.169.254' ];
+        if (hostname === 'rebind-v6.example') return [ '::ffff:127.0.0.1' ];
+        return [ '93.184.216.34' ];
+      },
+    });
+
+    const blockedUrls = [
+      'http://169.254.169.254/latest/meta-data/',
+      'http://127.0.0.1:3000/',
+      'http://10.96.0.1:443/',
+      'http://[::1]:8080/',
+      'http://[::ffff:127.0.0.1]:8080/',
+      'http://localhost:3000/',
+      'https://rebind-private.example:8443/',
+      'https://rebind-mixed.example:8443/',
+      'https://rebind-v6.example:8443/',
+    ];
+
+    for (const directUrl of blockedUrls) {
+      const target: HostRpcTarget = {
+        ownerWebId: ALICE_WEB_ID,
+        podUrl: ALICE_POD,
+        deviceId: 'dev_1',
+        directUrl,
+      };
+      expect(await direct.canReach(target), directUrl).toBe(false);
+      await expect(direct.invoke(target, 'read_messages', {}), directUrl).rejects.toBeInstanceOf(HostRpcUnreachableError);
+    }
+    expect(fetchCalls).toBe(0);
+  });
+
+  it('serves sync, list, readMessages, and continue through HTTP routes with zero Pod RDF writes', async () => {
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 2_000 });
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const router = new HostTransportRouter([
+      new DirectHttpTransport(),
+      new CloudBrokerRelayTransport({ broker, defaultWaitMs: 500 }),
+    ]);
+    const dataPlane = new HostSessionDataPlane({
+      catalog,
+      router,
+      defaultReadTimeoutMs: 1_500,
+      defaultContinueTimeoutMs: 1_500,
+      now: () => new Date('2026-12-30T02:00:00.000Z'),
+    });
+
+    // Poisoned legacy service proves zero Pod RDF writes occur!
+    const poisonedLegacyService = {
+      syncBatch: async () => { throw new Error('Legacy Pod syncBatch must NOT be called'); },
+      listSessions: async () => { throw new Error('Legacy Pod listSessions must NOT be called'); },
+    } as any;
+
+    const legacyContinueCalls: string[] = [];
+    const mockLegacyContinueService = {
+      continueSession: async (_context: unknown, threadId: string) => {
+        legacyContinueCalls.push(threadId);
+        return {
+          statusCode: 200,
+          payload: { status: 'continued', source: 'legacy-pod', threadId },
+        };
+      },
+    } as any;
+
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, {
+      service: poisonedLegacyService,
+      continueService: mockLegacyContinueService,
+      dataPlane,
+      broker,
+    });
+
+    const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+    const bobAuth = { type: 'solid' as const, webId: BOB_WEB_ID, requestedPodUrl: BOB_POD };
+
+    try {
+      // 1. POST /api/host-sessions/sync -> catalog only, zero Pod writes
+      const syncRes = await invokeRoute(routes.get('POST /api/host-sessions/sync')!, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          hostId: 'host_mac',
+          hostName: 'Mac mini',
+          deviceId: 'dev_mac',
+          syncedAt: '2026-12-30T01:00:00.000Z',
+          sessions: [
+            {
+              harnessId: 'claude-code',
+              harnessName: 'Claude Code',
+              nativeSessionId: 'cc-zero-1',
+              title: 'Zero-Pod session',
+              status: 'completed',
+              resumable: true,
+              messageCount: 3,
+              updatedAt: '2026-12-30T01:00:00.000Z',
+              messages: [ { key: 'm1', role: 'user', content: 'SHOULD NOT ENTER CATALOG' } ],
+            },
+          ],
+        },
+      });
+      expect(syncRes.status).toBe(200);
+      expect(syncRes.json.storage).toBe('catalog');
+      expect(syncRes.json.podWrites).toBe(0);
+      const sessionKey = syncRes.json.items[0].sessionKey;
+
+      // 2. GET /api/host-sessions -> fast catalog JSON with deviceOnline=false while offline
+      const offlineList = await invokeRoute(routes.get('GET /api/host-sessions')!, {
+        method: 'GET',
+        url: '/api/host-sessions',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+      });
+      expect(offlineList.status).toBe(200);
+      expect(offlineList.json.storage).toBe('catalog');
+      expect(offlineList.json.sessions).toHaveLength(1);
+      expect(offlineList.json.sessions[0].deviceOnline).toBe(false);
+      expect(offlineList.json.sessions[0].messages).toBeUndefined();
+
+      // 3. Cross-owner isolation -> 404
+      const bobRead = await invokeRoute(routes.get('GET /api/host-sessions/:sessionKey/messages')!, {
+        method: 'GET',
+        url: `/api/host-sessions/${sessionKey}/messages`,
+        params: { sessionKey },
+        auth: bobAuth,
+      });
+      expect(bobRead.status).toBe(404);
+      expect(bobRead.json.error).toBe('session_not_found');
+
+      // 4. Host offline -> 503 { error: 'device_offline' }
+      const offlinePlane = new HostSessionDataPlane({
+        catalog,
+        router: new HostTransportRouter([
+          new CloudBrokerRelayTransport({ broker, defaultWaitMs: 30 }),
+        ]),
+        defaultReadTimeoutMs: 30,
+      });
+      const offlineRead = await offlinePlane.readMessages({ auth: aliceAuth, podUrl: ALICE_POD }, sessionKey);
+      expect(offlineRead.statusCode).toBe(503);
+      expect(offlineRead.payload.error).toBe('device_offline');
+
+      // 5. Host online via broker long-poll -> streams redacted page with transportId
+      const readWaiter = broker.waitForNextJob({ deviceId: 'dev_mac', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const readPromise = invokeRoute(routes.get('GET /api/host-sessions/:sessionKey/messages')!, {
+        method: 'GET',
+        url: `/api/host-sessions/${sessionKey}/messages?after=m1&limit=2`,
+        params: { sessionKey },
+        auth: aliceAuth,
+      });
+      const readJob = (await readWaiter)!;
+      expect(readJob.op).toBe('read_messages');
+      expect((readJob.request as any).afterCursor).toBe('m1');
+      expect((readJob.request as any).limit).toBe(2);
+
+      const completeRes = await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${readJob.jobId}/complete`,
+        params: { jobId: readJob.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_mac',
+          claimToken: readJob.claimToken,
+          outcome: {
+            ok: true,
+            messages: [
+              { key: 'm2', role: 'assistant', content: 'Answer with Bearer secret_12345', createdAt: '2026-12-30T01:00:01.000Z' },
+            ],
+            nextCursor: 'm2',
+            hasMore: true,
+          },
+        },
+      });
+      expect(completeRes.status).toBe(200);
+
+      const readRes = await readPromise;
+      expect(readRes.status).toBe(200);
+      expect(readRes.json.transportId).toBe('cloud-broker-relay');
+      expect(readRes.json.deviceOnline).toBe(true);
+      expect(readRes.json.hasMore).toBe(true);
+      expect(readRes.json.nextCursor).toBe('m2');
+      expect(readRes.json.messages[0].content).toBe('Answer with Bearer [REDACTED]');
+
+      // 6. Legacy continue via dataPlane -> still works with transportId
+      const contWaiter = broker.waitForNextJob({ deviceId: 'dev_mac', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const contPromise = invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${sessionKey}/continue`,
+        params: { threadId: sessionKey },
+        auth: aliceAuth,
+        body: { prompt: 'Next step', mode: 'resume' },
+      });
+      const contJob = (await contWaiter)!;
+      expect(contJob.op).toBe('continue');
+      await broker.completeJob({
+        jobId: contJob.jobId,
+        claimToken: contJob.claimToken,
+        deviceId: 'dev_mac',
+        ownerWebId: ALICE_WEB_ID,
+        outcome: { ok: true, replyText: 'Continued ok', newNativeSessionId: 'cc-zero-1' },
+      });
+      const contRes = await contPromise;
+      expect(contRes.status).toBe(200);
+      expect(contRes.json.replyText).toBe('Continued ok');
+      expect(contRes.json.transportId).toBe('cloud-broker-relay');
+      expect(legacyContinueCalls).toEqual([]);
+
+      // 7. Fork via dataPlane registers a new forked catalog entry and preserves #510 response fields
+      const forkWaiter = broker.waitForNextJob({ deviceId: 'dev_mac', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const forkPromise = invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${sessionKey}/continue`,
+        params: { threadId: sessionKey },
+        auth: aliceAuth,
+        body: { prompt: 'Branch off', mode: 'fork' },
+      });
+      const forkJob = (await forkWaiter)!;
+      expect(forkJob.op).toBe('continue');
+      expect((forkJob.request as any).mode).toBe('fork');
+      await broker.completeJob({
+        jobId: forkJob.jobId,
+        claimToken: forkJob.claimToken,
+        deviceId: 'dev_mac',
+        ownerWebId: ALICE_WEB_ID,
+        outcome: { ok: true, replyText: 'Forked answer', newNativeSessionId: 'cc-fork-99' },
+      });
+      const forkRes = await forkPromise;
+      expect(forkRes.status).toBe(200);
+      expect(forkRes.json.mode).toBe('fork');
+      expect(forkRes.json.sourceThreadId).toBe(sessionKey);
+      expect(forkRes.json.sourceThreadIri).toBe('host-session://dev_mac/claude-code/cc-zero-1');
+      expect(forkRes.json.forkedThreadId).toMatch(/^hs_fork_/u);
+      expect(forkRes.json.forkedThreadIri).toContain(forkRes.json.forkedThreadId);
+      expect(forkRes.json.threadId).toBe(forkRes.json.forkedThreadId);
+      expect(forkRes.json.threadIri).toBe(forkRes.json.forkedThreadIri);
+      expect(forkRes.json.newNativeSessionId).toBe('cc-fork-99');
+      expect(forkRes.json.nativeSessionId).toBe('cc-fork-99');
+
+      const afterForkEntry = await catalog.get(ALICE_WEB_ID, forkRes.json.forkedThreadId);
+      expect(afterForkEntry).toBeDefined();
+      expect(afterForkEntry?.title).toBe('[分支] Zero-Pod session');
+      expect(afterForkEntry?.forkedFromThreadIri).toBe('host-session://dev_mac/claude-code/cc-zero-1');
+      expect(afterForkEntry?.forkedFromNativeSessionId).toBe('cc-zero-1');
+      expect(afterForkEntry?.nativeSessionId).toBe('cc-fork-99');
+      expect(legacyContinueCalls).toEqual([]);
+
+      // 8. Unknown-in-catalog legacy Pod-backed thread falls back cleanly to legacy continueService
+      const legacyRes = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: '/api/host-sessions/hs_legacy_pod_thread/continue',
+        params: { threadId: 'hs_legacy_pod_thread' },
+        auth: aliceAuth,
+        body: { prompt: 'Legacy follow-up', mode: 'resume' },
+      });
+      expect(legacyRes.status).toBe(200);
+      expect(legacyRes.json.source).toBe('legacy-pod');
+      expect(legacyContinueCalls).toEqual([ 'hs_legacy_pod_thread' ]);
+    } finally {
+      broker.close();
+    }
+  });
+});

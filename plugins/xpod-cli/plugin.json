@@ -1,0 +1,17 @@
+{
+  "name": "xpod-cli",
+  "displayName": "Xpod CLI",
+  "version": "0.3.21",
+  "description": "Spec-aligned Xpod CLI guidance for Solid Pod resource/RDF/obj/secret operations, server administration, multi-device mesh onboarding, headless runner, device pairing/concurrency, and host harness sessions (scan/sync/list/continue).",
+  "author": {
+    "name": "Undefineds",
+    "url": "https://github.com/undefinedsco"
+  },
+  "homepage": "https://github.com/undefinedsco/xpod",
+  "repository": "https://github.com/undefinedsco/xpod",
+  "suggestedPrompts": [
+    "Review this Xpod CLI change against docs/cli-spec.md and Pod/RDF/obj/secret boundaries.",
+    "Help me manage Solid Pod resources, RDF queries, objects, or secrets safely with xpod CLI.",
+    "Guide me through multi-device mesh onboarding, headless runner setup, device pairing, or host harness sessions."
+  ]
+}

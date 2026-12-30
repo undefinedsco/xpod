@@ -10,7 +10,11 @@ import {
 type DateValue = Date | string | null;
 interface Approval { toolCallId?: string; thread?: string | null; id: string; status: string; toolName?: string; risk?: string; expiresAt?: DateValue }
 interface Inbox { id: string; actor?: string | null; object: string; createdAt: DateValue }
-interface Run { metadata?: unknown; thread?: string | null; id: string; status: string; task?: string | null; prompt?: string | null }
+interface Run {
+  metadata?: unknown; thread?: string | null; id: string; status: string; task?: string | null; prompt?: string | null;
+  /** The Pod-relative Run id the execution device knows, as the Tasks API projects it. */
+  resourceId?: string;
+}
 interface Task { id: string; title?: string | null; createdAt: DateValue }
 
 const RUN_PROJECTION_METADATA = 'xpodRunProjection';
@@ -32,6 +36,13 @@ export interface ShellDeviceAttentionItem extends ShellAttentionItem {
   deviceApproval?: true;
   deviceApprovalDecision?: 'approved' | 'rejected';
   deviceApprovalReceipt?: ShellDeviceDeliveryReceipt;
+  /**
+   * The execution device's own id of this open request (the Approval row's
+   * `toolCallId`) and its Run, used only to ask that device for the detail it
+   * keeps privately. Whether the detail is readable is the device's answer.
+   */
+  deviceApprovalId?: string;
+  deviceRunId?: string;
 }
 
 export function isDeviceApprovalAttention(item: ShellAttentionItem): item is ShellDeviceAttentionItem {
@@ -221,6 +232,7 @@ export function projectShellState({ approvals, inbox, runs, tasks }: { approvals
         risk: row.risk, toolName: row.toolName, expiresAt: dateString(row.expiresAt) || undefined,
         ...(deviceOwned ? { deviceApproval: true as const } : {}),
         ...(deviceMatch?.receipt ? { deviceApprovalReceipt: deviceMatch.receipt } : {}),
+        ...(deviceRun?.resourceId && row.toolCallId ? { deviceApprovalId: row.toolCallId, deviceRunId: deviceRun.resourceId } : {}),
       };
       return item;
     }),
@@ -285,7 +297,9 @@ export async function readShellSnapshot<TSchema extends Record<string, unknown> 
   return projectShellState({
     approvals: (approvals as Approval[]).map(row => ({ ...row, id: db.resolveRowIri(approvalResource, { ...row }), thread: canonicalThread(row.thread) })),
     inbox: (inbox as Inbox[]).map(row => ({ ...row, id: db.resolveRowIri(inboxNotificationResource, { ...row }) })),
-    runs: (runs as Run[]).map(row => ({ ...row, id: db.resolveRowIri(runResource, { ...row }), thread: canonicalThread(row.thread) })),
+    runs: (runs as Run[]).map(row => ({
+      ...row, resourceId: row.id, id: db.resolveRowIri(runResource, { ...row }), thread: canonicalThread(row.thread),
+    })),
     tasks: (tasks as Task[]).map(row => ({ ...row, id: db.resolveRowIri(taskResource, { ...row }) })),
   });
 }

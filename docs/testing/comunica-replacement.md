@@ -10,7 +10,7 @@ CSS RDF PATCH 链保持 N3Patcher 优先，随后等位替换为 `XpodSparqlUpda
 
 旧服务端引擎移出生产导出，留作 dev 测试参照。浏览器显式 Comunica 初始化未改动；它不使用 Node SQLite。CSS 格式转换 actor 依照 spec §9.4 保留，完整 context-entries 也保留。因此旧 §7 的全面归零口径按后增 §9 的分层边界解释，不能声称 CSS 所有 Comunica 包归零。
 
-两个依赖问题先记录再修复：[ORM 隐式加载](../issues/drizzle-solid-comunica-fallback-bundle.md)、[models 运行依赖](../issues/models-comunica-runtime-dependency.md)。ORM 补丁不改查询生成；models 派生 archive 只改两处发布文件，200 个其他文件保留固定 npm 原始字节，见 [可重建证明](../../vendor/MODELS-PACKAGING.md)。
+两个依赖问题先记录再修复：[ORM 隐式加载](../issues/drizzle-solid-comunica-fallback-bundle.md)、[models 运行依赖](../issues/models-comunica-runtime-dependency.md)。ORM 补丁不改查询生成；models 派生 archive 只改两处发布文件，216 个其他文件保留固定 npm 原始字节，见 [可重建证明](../../vendor/MODELS-PACKAGING.md)。
 
 ## 差分依据
 

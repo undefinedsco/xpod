@@ -1,5 +1,6 @@
+import type { ApprovalDetail } from './ApprovalRequestDetail';
 import { createHash } from 'node:crypto';
-import { lstatSync, mkdirSync } from 'node:fs';
+import { lstatSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { getLoggerFor } from 'global-logger-factory';
 import { getSqliteRuntime, type SqliteDatabase } from '../../storage/SqliteRuntime';
@@ -11,16 +12,23 @@ import { resolveTaskResource, taskExecutionDevice, type TaskRecordData } from '.
 import type { TaskServiceOptions } from '../tasks/TaskService';
 import { LocalTaskEventStore, type LocalTaskEventInput, type TaskEventReference } from '../tasks/LocalTaskEventStore';
 import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
-import { parseRunnerReference, type AcpRunnerType, type DeviceTaskExecutors } from './AgentRuntimeTypes';
+import { parseRunnerReference, type AcpConcurrencySnapshot, type AcpRunnerType, type DeviceTaskExecutors } from './AgentRuntimeTypes';
 import type { AcpSessionHistoryReadResult } from './AcpSessionHistoryReplay';
-import { LocalAcpRunDevice } from './LocalAcpRunDevice';
+import {
+  LocalAcpRunDevice,
+  MAX_CONCURRENT_ACP_RUNS_LIMIT,
+  MIN_CONCURRENT_ACP_RUNS,
+  normalizeMaxConcurrentAcpRuns,
+  resolveDefaultMaxConcurrentAcpRuns,
+  type LocalAcpRunDeviceOptions,
+} from './LocalAcpRunDevice';
+import type { NativeLoginSession } from './NativeLoginSession';
 import type { ScheduledLocalRunTransport } from './LocalRunDelivery';
 import { acceptScheduledLocalRun, type EventLocalRunReference, type ScheduledLocalRunReceipt } from './ScheduledLocalRun';
 import type { TaskAgentBinding } from '../tasks/TaskAgentBinding';
 import { DEFAULT_TASK_AGENT } from '../tasks/TaskAgentBinding';
 import { LocalStorageLockBusyError } from './PiDurableStorageLock';
 import { runExecutionScopeKey, type RunProjectionScope } from './RunProjectionOutbox';
-import type { SuperAgentControlBinding } from './SuperAgentControlContext';
 
 export function nativeAcpDeviceStorageRoot(reviewRoot: string): string {
   return path.join(reviewRoot, 'native-acp');
@@ -48,6 +56,16 @@ export interface LocalAcpInstallation {
     scope: RunProjectionScope; workspace: string; executor: AcpRunnerType; threadId: string;
     runId: string; attemptId: string; signal: AbortSignal;
   }): Promise<AcpSessionHistoryReadResult>;
+  /** The named account the approved workspace signs in with. Undefined for the default account. */
+  loginAccount?(input: {
+    scope: RunProjectionScope; workspace: string; executor: AcpRunnerType; threadId: string;
+    runId: string; attemptId: string; signal: AbortSignal;
+  }): Promise<string | undefined>;
+  /** Starts the official login in the approved workspace's native home. Undefined without a verified remote login. */
+  openLogin?(input: {
+    scope: RunProjectionScope; workspace: string; executor: AcpRunnerType; threadId: string;
+    runId: string; attemptId: string; signal: AbortSignal;
+  }): Promise<NativeLoginSession | undefined>;
   close?(): void | Promise<void>;
 }
 
@@ -66,6 +84,8 @@ export class InstalledAcpDevices {
   private readonly logger = getLoggerFor(this);
   private readonly controller = new AbortController();
   private readonly devices = new Map<string, Promise<LocalAcpRunDevice | undefined>>();
+  private readonly openedDevices = new Set<LocalAcpRunDevice>();
+  private customMaxConcurrentRuns?: number;
   private database?: SqliteDatabase;
   private taskEvents?: LocalTaskEventStore;
   private recovering?: Promise<void>;
@@ -84,16 +104,86 @@ export class InstalledAcpDevices {
       'syncNextLocalRunProjection' | 'isProjectedRunCancellationRequested' | 'createRunApprovalSource' |
       'loadTask'> & Partial<Pick<PodChatKitStore, 'loadCommittedTask'>>;
     authorizeScheduledTask(task: Pick<TaskRecordData, 'authBinding'>, context: StoreContext): Promise<boolean>;
-    resolveSuperAgentControl?(input: {
-      runId: string;
-      taskId?: string;
-      threadId: string;
-      workspace: string;
-      scope: RunProjectionScope;
-      context: StoreContext;
-      signal: AbortSignal;
-    }): Promise<SuperAgentControlBinding | undefined>;
-  }) {}
+    resolveSuperAgentControl?: LocalAcpRunDeviceOptions['resolveSuperAgentControl'];
+    openModelAccess?: LocalAcpRunDeviceOptions['openModelAccess'];
+    approvalJudge?: LocalAcpRunDeviceOptions['approvalJudge'];
+    resolveTaskPolicy?: LocalAcpRunDeviceOptions['resolveTaskPolicy'];
+  }) {
+    this.customMaxConcurrentRuns = this.readPersistedMaxConcurrentRuns();
+  }
+
+  private concurrencyFilePath(): string {
+    return path.join(this.options.storageRoot, 'concurrency.json');
+  }
+
+  private readPersistedMaxConcurrentRuns(): number | undefined {
+    try {
+      const parsed = JSON.parse(readFileSync(this.concurrencyFilePath(), 'utf8')) as { maxConcurrentAcpRuns?: unknown };
+      return normalizeMaxConcurrentAcpRuns(parsed?.maxConcurrentAcpRuns);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolveEffectiveLimit(): number {
+    return this.customMaxConcurrentRuns ?? resolveDefaultMaxConcurrentAcpRuns();
+  }
+
+  public concurrencySnapshot(): AcpConcurrencySnapshot {
+    const limit = this.resolveEffectiveLimit();
+    const defaultLimit = resolveDefaultMaxConcurrentAcpRuns();
+    let running = 0;
+    let waitingInput = 0;
+    for (const device of this.openedDevices) {
+      const counts = device.activeCounts();
+      running += counts.running;
+      waitingInput += counts.waitingInput;
+    }
+    return {
+      limit,
+      defaultLimit,
+      mode: this.customMaxConcurrentRuns !== undefined ? 'custom' : 'auto',
+      min: MIN_CONCURRENT_ACP_RUNS,
+      max: MAX_CONCURRENT_ACP_RUNS_LIMIT,
+      running,
+      waitingInput,
+      available: Math.max(0, limit - running),
+    };
+  }
+
+  public setMaxConcurrentRuns(limit: number | null): AcpConcurrencySnapshot {
+    if (limit !== null && normalizeMaxConcurrentAcpRuns(limit) === undefined) {
+      throw new Error(`maxConcurrentRuns must be an integer between ${MIN_CONCURRENT_ACP_RUNS} and ${MAX_CONCURRENT_ACP_RUNS_LIMIT} or null`);
+    }
+    const root = this.options.storageRoot;
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    const file = this.concurrencyFilePath();
+    if (limit === null) {
+      try {
+        unlinkSync(file);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+      }
+      this.customMaxConcurrentRuns = undefined;
+    } else {
+      const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
+      writeFileSync(tmp, JSON.stringify({ maxConcurrentAcpRuns: limit }, null, 2), { encoding: 'utf8', mode: 0o600 });
+      renameSync(tmp, file);
+      this.customMaxConcurrentRuns = limit;
+    }
+    for (const device of this.openedDevices) {
+      device.setMaxConcurrentRuns(limit);
+    }
+    return this.concurrencySnapshot();
+  }
+
+  public async setMaxConcurrentRunsForOwner(limit: number | null, context: StoreContext): Promise<AcpConcurrencySnapshot> {
+    const scope = await this.ownerScope(context);
+    if (!scope || !await this.resolveContext(scope, this.controller.signal)) {
+      throw new Error('Select an authorized execution device');
+    }
+    return this.setMaxConcurrentRuns(limit);
+  }
 
   public start(replayEvent?: ReplayTaskEvent, reconcilePairings?: (signal: AbortSignal) => Promise<void>): void {
     if (this.controller.signal.aborted || this.timer) return;
@@ -130,28 +220,44 @@ export class InstalledAcpDevices {
   public async readSessionHistory(runId: string, owner: Pick<RunProjectionScope, 'webId' | 'podIri'>,
     requestSignal: AbortSignal): Promise<AcpSessionHistoryReadResult> {
     const { installation } = this.options;
-    if (!installation.readSessionHistory) return { status: 'unsupported', items: [] };
+    if (!installation.readSessionHistory) return { status: 'unsupported', items: [], reason: 'this installation does not read conversation history' };
     const signal = AbortSignal.any([requestSignal, this.controller.signal]);
     const scope = { ...owner, deviceId: this.options.deviceId };
     // Startup restores existing writers. A history GET must never enroll a scope,
     // recover a queue, or trigger execution just to look up a conversation.
-    if (!await this.resolveContext(scope, signal)) return { status: 'unavailable', items: [] };
+    if (!await this.resolveContext(scope, signal)) return { status: 'unavailable', items: [], reason: 'the owner login does not open this device scope' };
+    // A scope that startup has not restored yet reads as temporarily unavailable, not as a missing conversation.
     const device = await this.devices.get(runExecutionScopeKey(scope));
-    if (!device) return { status: 'unavailable', items: [] };
+    if (!device) return { status: 'unavailable', items: [], reason: 'the device has not restored this scope yet' };
     const binding = device.findNativeHistoryBinding(runId, scope);
-    if (!binding) return { status: 'missing', items: [] };
+    if (!binding) return { status: 'missing', items: [], reason: 'this device has no conversation recorded for the run' };
     const input = { ...binding, signal };
     const verify = installation.verifyExecution;
-    if (!verify || !await verify(input)) return { status: 'unavailable', items: [] };
+    if (!verify || !await verify(input)) return { status: 'unavailable', items: [], reason: 'the approved workspace is not verified on this device' };
     signal.throwIfAborted();
     const { status, items, reason } = await installation.readSessionHistory(input);
     if (!await verify(input) || !await this.resolveContext(scope, signal)) {
-      return { status: 'unavailable', items: [] };
+      return { status: 'unavailable', items: [], reason: 'the device scope changed during the read' };
     }
     signal.throwIfAborted();
     // The accepted Run owns this reason independently of native history replay.
     const failureReason = device.failureReasonFor(runId, scope);
     return { status, items, reason, ...(failureReason && { failureReason }) };
+  }
+
+  /**
+   * The private detail of one open approval request of an accepted Run on this
+   * device. Like a history read, it never enrolls a scope or starts anything,
+   * and the owner's device scope is revalidated first.
+   */
+  public async readApprovalDetail(runId: string, approvalId: string, owner: Pick<RunProjectionScope, 'webId' | 'podIri'>,
+    requestSignal: AbortSignal): Promise<ApprovalDetail | undefined> {
+    const signal = AbortSignal.any([requestSignal, this.controller.signal]);
+    const scope = { ...owner, deviceId: this.options.deviceId };
+    if (!await this.resolveContext(scope, signal)) return undefined;
+    signal.throwIfAborted();
+    const device = await this.devices.get(runExecutionScopeKey(scope));
+    return device?.readApprovalDetail(runId, approvalId, scope);
   }
 
   public async findReceipt(scope: RunProjectionScope, requestId: string): Promise<ScheduledLocalRunReceipt | undefined> {
@@ -237,6 +343,7 @@ export class InstalledAcpDevices {
       !enabled || enabled.some(executor => entry.runner === `acp:${executor}`));
     const workspaces = await this.options.installation.taskWorkspaces?.(scope, signal);
     return { deviceId: scope.deviceId, executors,
+      concurrency: this.concurrencySnapshot(),
       ...(workspaces && { workspaces: workspaces.filter(({ runner }) => executors.some(executor =>
         executor.runner === runner && executor.probed && executor.availability === 'unverified')) }),
       ...(this.options.installation.authorizeTaskWorkspace && { acceptsTaskAssignments: true as const }) };
@@ -254,7 +361,11 @@ export class InstalledAcpDevices {
         !await this.options.authorizeScheduledTask(task, context) || !await this.openScope(scope, runner.type) || signal.aborted) {
       return false;
     }
-    this.db().prepare(`INSERT INTO acp_task_assignments (scope, task, runner, workspace, grant_id) VALUES (?, ?, ?, ?, ?)`)
+    // A replayed creation verified the same Task again. Both executors keep its latest verified grant.
+    this.db().prepare(`
+      INSERT INTO acp_task_assignments (scope, task, runner, workspace, grant_id) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (scope, task) DO UPDATE SET runner = excluded.runner, workspace = excluded.workspace, grant_id = excluded.grant_id
+    `)
       .run(runExecutionScopeKey(scope), resolveTaskResource(scope.podIri, task.id), task.runner, task.workspace, task.authBinding.id);
     return true;
   };
@@ -433,6 +544,7 @@ export class InstalledAcpDevices {
     await Promise.allSettled([this.recovering, this.pairingPoll]);
     const devices = await Promise.allSettled(this.devices.values());
     await Promise.allSettled(devices.flatMap(entry => entry.status === 'fulfilled' && entry.value ? [entry.value.close()] : []));
+    this.openedDevices.clear();
     try { this.database?.close(); } finally { await this.options.installation.close?.(); }
   }
 
@@ -492,6 +604,8 @@ export class InstalledAcpDevices {
       verifyExecution: installation.verifyExecution && ((workspace, executor, signal) =>
         installation.verifyExecution!({ scope, workspace, executor, signal })),
       hasNativeSession: installation.hasNativeSession && (input => installation.hasNativeSession!({ scope, ...input })),
+      loginAccount: installation.loginAccount && (input => installation.loginAccount!({ scope, ...input })),
+      openLogin: installation.openLogin && (input => installation.openLogin!({ scope, ...input })),
       syncNextProjection: async (outbox, dispatch, signal) => {
         const context = await this.resolveContext(scope, signal);
         if (!context) return false;
@@ -506,6 +620,13 @@ export class InstalledAcpDevices {
         return context ? pod.isProjectedRunCancellationRequested(runId, { ...scope, attemptId }, context, signal) : false;
       },
       ...(this.options.resolveSuperAgentControl ? { resolveSuperAgentControl: this.options.resolveSuperAgentControl } : {}),
+      ...(this.options.openModelAccess ? { openModelAccess: this.options.openModelAccess } : {}),
+      ...(this.options.approvalJudge ? { approvalJudge: this.options.approvalJudge } : {}),
+      ...(this.options.resolveTaskPolicy ? { resolveTaskPolicy: this.options.resolveTaskPolicy } : {}),
+      resolveMaxConcurrentRuns: () => this.resolveEffectiveLimit(),
+    }).then(opened => {
+      if (!this.controller.signal.aborted) this.openedDevices.add(opened);
+      return opened;
     }).catch(error => {
       this.devices.delete(key);
       if (error instanceof LocalStorageLockBusyError) return undefined;
