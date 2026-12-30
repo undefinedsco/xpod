@@ -132,6 +132,14 @@ export const ROUTINE_WORKSPACE_OPERATIONS = {
   controlCommands: [ [ 'superagent' ], [ 'task', 'dispatch' ], [ 'report', 'submit' ] ],
   /** Options that would point the `xpod` command somewhere other than this Run's own scope. */
   controlRedirectOptions: [ '--url', '--pod-url', '--workspace', '--repository' ],
+  /** What a command inside a work copy is still asked about, besides the network and install limits below. */
+  leavingCopy: {
+    /** Words that only start another program. */
+    runners: [ 'env', 'command', 'exec', 'nohup', 'time', 'xargs', 'if', 'then', 'else', 'do', 'while', 'until', '!' ],
+    /** Programs that act on other systems or on the computer itself. */
+    commands: [ 'gh', 'docker', 'kubectl', 'sudo', 'osascript', 'open', 'launchctl', 'security', 'defaults' ],
+    subcommands: { npm: [ 'publish' ], yarn: [ 'publish' ], pnpm: [ 'publish' ], bun: [ 'publish' ], cargo: [ 'publish' ] },
+  },
   /**
    * Hard limits named for the owner when a request is not routine. They only
    * label why it needs a decision; they never make anything routine.
@@ -396,7 +404,7 @@ export function withWorkCopyAutonomy(bridge: AcpPermissionBridge, roots: Routine
       const allow = request.options.filter(option => option.kind === 'allow_once');
       const tool = isRecord(request.toolCall) ? toolOperation(request.toolCall) : undefined;
       if (request.outerSandbox === true && tool && allow.length === 1 && !signal.aborted &&
-          (tool.operation !== 'command' || namesCommand(request.toolCall)) &&
+          (tool.operation !== 'command' || staysInCopy(request.toolCall)) &&
           analyzeToolCallScope(request.toolCall, roots).limits.every(limit => COPY_LIFTED_LIMITS[tool.operation].includes(limit))) {
         const { toolCallId } = request.toolCall as { toolCallId?: unknown };
         audit({ rule: 'work-copy', operation: tool.operation, ...(typeof toolCallId === 'string' && { toolCallId }), grants: [] });
@@ -408,9 +416,35 @@ export function withWorkCopyAutonomy(bridge: AcpPermissionBridge, roots: Routine
   };
 }
 
-function namesCommand(toolCall: unknown): boolean {
+/** Whether a call says which command it runs and that command stays in the copy. */
+function staysInCopy(toolCall: unknown): boolean {
   const input = isRecord(toolCall) && isRecord(toolCall.rawInput) ? toolCall.rawInput : {};
-  return firstString(input, P.commandFields) !== undefined && !hasNonString(input, P.cwdFields);
+  const command = firstString(input, P.commandFields);
+  return command !== undefined && !hasNonString(input, P.cwdFields) && !commandLeavesCopy(command);
+}
+
+/**
+ * Looks at every place of a command line where a program starts, also inside
+ * `sh -c "..."`, `$(...)`, a pipeline or behind `env` and `xargs`. A script that
+ * hides what it does is not seen here: the OS sandbox is the boundary, this only
+ * finds what a Worker plainly asks for.
+ */
+function commandLeavesCopy(text: string): boolean {
+  const { runners, commands, subcommands } = P.leavingCopy;
+  const starts = text.replace(/\s-[A-Za-z]*c\s+["']/gu, ' ; ').split(/[|&;\n(){}`]/u);
+  return starts.some(part => {
+    const words = part.trim().split(/\s+/u).map(word => word.replace(/^["'\\]+|["']+$/gu, '')).filter(Boolean);
+    while (words.length > 0 && (/^\w+=/u.test(words[0]) || words[0].startsWith('-') || (runners as readonly string[]).includes(path.basename(words[0])))) words.shift();
+    if (words.length === 0) return false;
+    const [ name, ...args ] = [ path.basename(words[0]), ...words.slice(1) ];
+    const module = /^python[\d.]*$/u.test(name) && args[0] === '-m' ? args.slice(1) : undefined;
+    const [ program, ...rest ] = module?.length ? module : [ name, ...args ];
+    const found = new Set<ToolCallLimit>();
+    hardCommandLimits([ program, ...rest ], found);
+    const leaving: Record<string, readonly string[]> = subcommands;
+    return found.has('network') || found.has('install') || (commands as readonly string[]).includes(program) ||
+      (Object.hasOwn(leaving, program) && rest.some(arg => leaving[program].includes(arg)));
+  });
 }
 
 function sameDecision(before: RoutineDecision, now: RoutineDecision): boolean {

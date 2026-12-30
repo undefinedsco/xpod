@@ -333,12 +333,15 @@ describe('a copy made for one task', () => {
   };
   const run = (command: string) => ({ kind: 'execute', rawInput: { command } });
 
-  it.each([ 'bun run build', 'node scripts/x.js > out.txt', 'rm -rf dist', 'git commit -m "x"', 'for f in *; do echo $f; done' ])(
+  it.each([ 'bun run build', 'node scripts/x.js > out.txt', 'rm -rf dist', 'git commit -m "x"', 'for f in *; do echo $f; done',
+    '/bin/zsh -lc "bun run build && git status"', 'grep -rn curl src', 'git log --grep "npm install"' ])(
     'runs a command without a question: %s', async command => {
       expect(await ask(run(command))).toBe(false);
     });
 
-  it.each([ 'curl https://example.com', 'bun install', 'npm install jsdom && npm test', 'git push origin main', 'cat ../outside/x' ])(
+  it.each([ 'curl https://example.com', 'bun install', 'npm install jsdom && npm test', 'git push origin main', 'cat ../outside/x',
+    '/bin/zsh -lc "curl -s https://example.com"', 'bash -c \'cd src; npm ci\'', 'echo $(curl -s x)', 'TOKEN=1 env curl x', 'ls | xargs wget', '/usr/bin/curl x',
+    'python3 -m pip install x', 'npm publish', 'gh pr merge 1', '/bin/zsh -lc \'git push\'' ])(
     'passes on what reaches past the copy: %s', async command => {
       expect(await ask(run(command))).toBe(true);
     });
