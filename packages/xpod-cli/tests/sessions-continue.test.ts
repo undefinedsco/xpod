@@ -141,7 +141,7 @@ describe('all 5 built-in continuation adapters', () => {
     });
     expect(claudeResume.strategy).toBe('native-resume');
     expect(claudeResume.executable).toBe('claude');
-    expect(claudeResume.args).toEqual(['--resume', 'cc-1', '-p', injectedPrompt, '--output-format', 'stream-json']);
+    expect(claudeResume.args).toEqual(['--resume', 'cc-1', '-p', injectedPrompt, '--output-format', 'stream-json', '--verbose']);
 
     const claudeFork = claude.buildCommand({
       nativeSessionId: 'cc-1',
@@ -149,7 +149,7 @@ describe('all 5 built-in continuation adapters', () => {
       mode: 'fork',
     });
     expect(claudeFork.strategy).toBe('native-fork');
-    expect(claudeFork.args).toEqual(['--resume', 'cc-1', '--fork-session', '-p', injectedPrompt, '--output-format', 'stream-json']);
+    expect(claudeFork.args).toEqual(['--resume', 'cc-1', '--fork-session', '-p', injectedPrompt, '--output-format', 'stream-json', '--verbose']);
 
     // Codex: native resume, fork falls back to pod-handoff
     const codex = registry.get('codex')!;
@@ -523,7 +523,7 @@ describe('active-write conflict guard & executeContinuation', () => {
       expect(takenOver.replyText).toBe('Resumed after takeover');
     }
     expect(signals).toEqual(['420:SIGTERM', '420:0']);
-    expect(seenArgs[0]).toEqual(['--resume', 'cc-to-1', '-p', 'Take over now', '--output-format', 'stream-json']);
+    expect(seenArgs[0]).toEqual(['--resume', 'cc-to-1', '-p', 'Take over now', '--output-format', 'stream-json', '--verbose']);
 
     // When no owning process is running inside the busy window, takeover proceeds straight to resume.
     let killCalled = false;
