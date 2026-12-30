@@ -18,6 +18,7 @@ import type {
   LocalPendingApproval,
 } from './PiDurableToolRecovery';
 
+import type { ApprovalDelegation } from './DelegatedApproval';
 import {
   isRunApprovalIri,
   isRunApprovalLabel,
@@ -45,6 +46,8 @@ export interface RunApprovalSource {
   publishPending(approval: LocalPendingApproval, signal: AbortSignal): Promise<void>;
   readonly feed: ApprovalFeed;
   readonly receipts: ApprovalReceiptSink;
+  /** Where the owner's assistant shows and records its own decision. */
+  readonly delegation?: ApprovalDelegation;
 }
 
 /** Register a native approval id onto its exact Approval IRI; an existing binding is immutable. */

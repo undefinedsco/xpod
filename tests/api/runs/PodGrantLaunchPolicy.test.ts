@@ -87,17 +87,17 @@ describe.skipIf(process.platform === 'win32').each(HARNESSES)('Pod grants and th
 
   const repository = `${scope.podIri}.data/repositories/repo-1.ttl`;
 
-  it('judges a task of a repository by the grant for the repository', async () => {
-    expect(await turn({ command: status, routine, repository, rows: [ grant({ target: repository }) ] })).toMatchObject({ asked: 0, ran: true, reads: 1 });
+  it('asks nobody inside the copy of a repository: registering it on the device was the consent', async () => {
+    expect(await turn({ command: 'bun run build', repository })).toMatchObject({ asked: 0, ran: true, reads: 0 });
   });
 
-  it('does not take a grant for the workspace of a copy as a grant for its repository', async () => {
-    expect(await turn({ command: status, routine, repository, rows: [ grant() ] })).toMatchObject({ asked: 1, ran: false });
-  });
+  it.each([ 'npm install left-pad', 'git push origin HEAD', 'curl https://example.test' ])(
+    'asks before leaving the copy of a repository: %s', async command => {
+      expect(await turn({ command, routine, repository, rows: [ grant({ target: repository }) ] })).toMatchObject({ asked: 1, ran: false });
+    });
 
-  it('asks when the repository holds a deny beside the allow', async () => {
-    const rows = [ grant({ target: repository }), grant({ iri: 'g2', target: repository, effect: 'deny' }) ];
-    expect(await turn({ command: status, routine, repository, rows })).toMatchObject({ asked: 1, ran: false });
+  it('asks in the copy of a repository when the sandbox was not proven for this launch', async () => {
+    expect(await turn({ command: status, repository, uncertified: true })).toMatchObject({ asked: 1, ran: false });
   });
 
   it('asks when the Pod grants it but the device declared no ceiling', async () => {

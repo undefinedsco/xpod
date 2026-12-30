@@ -373,6 +373,46 @@ export function withRoutineWorkspaceApprovals(bridge: AcpPermissionBridge, roots
   };
 }
 
+/**
+ * Limits a copy lifts, per operation: its files are the task's own, and anything
+ * saved from it is a new branch. Only a command may be one this program does not
+ * recognize; a file tool that does not say where it acts is still asked about.
+ */
+const COPY_LIFTED_LIMITS: Readonly<Record<RoutineOperation, readonly ToolCallLimit[]>> = {
+  read: [], write: [ 'protected-path' ], command: [ 'unrecognized', 'protected-path', 'git-write' ],
+};
+
+/**
+ * The work inside a copy that Xpod made for one task. Registering the
+ * repository on the device and the OS sandbox around the executor are the
+ * owner's consent, so reading, editing, testing and running commands there are
+ * not asked one by one. What reaches past the copy (network, installation, paths
+ * outside, or a tool this program does not know) is the Worker asking, and goes on.
+ */
+export function withWorkCopyAutonomy(bridge: AcpPermissionBridge, roots: RoutineWorkspaceRoots,
+  audit: (entry: RoutineApprovalAudit) => void = logRoutineApproval): AcpPermissionBridge {
+  return {
+    async requestPermission(request: AcpPermissionRequest, signal: AbortSignal) {
+      const allow = request.options.filter(option => option.kind === 'allow_once');
+      const tool = isRecord(request.toolCall) ? toolOperation(request.toolCall) : undefined;
+      if (request.outerSandbox === true && tool && allow.length === 1 && !signal.aborted &&
+          (tool.operation !== 'command' || namesCommand(request.toolCall)) &&
+          analyzeToolCallScope(request.toolCall, roots).limits.every(limit => COPY_LIFTED_LIMITS[tool.operation].includes(limit))) {
+        const { toolCallId } = request.toolCall as { toolCallId?: unknown };
+        audit({ rule: 'work-copy', operation: tool.operation, ...(typeof toolCallId === 'string' && { toolCallId }), grants: [] });
+        return { outcome: 'selected' as const, optionId: allow[0].optionId };
+      }
+      return bridge.requestPermission(request, signal);
+    },
+    ...(bridge.responseWritten && { responseWritten: bridge.responseWritten.bind(bridge) }),
+  };
+}
+
+function namesCommand(toolCall: unknown): boolean {
+  const input = isRecord(toolCall) && isRecord(toolCall.rawInput) ? toolCall.rawInput : {};
+  return firstString(input, P.commandFields) !== undefined && !hasNonString(input, P.cwdFields);
+}
+
 function sameDecision(before: RoutineDecision, now: RoutineDecision): boolean {
   return JSON.stringify(before) === JSON.stringify(now);
 }
