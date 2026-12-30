@@ -76,12 +76,16 @@ import { isAllowedLocalFileWorkspace } from '../runs/InstalledPiDevices';
 interface TaskExecutionDiagnostic {
   stage: TaskFailureStage;
   failure?: TaskRunFailureDiagnostic;
+  /** Subsequent persistence errors cannot revise an already committed outcome. */
+  outcomeCommitted?: boolean;
 }
 
 export interface MaterializedTaskRun {
   task: TaskRecordData;
   run: RunRecordData;
   assistant?: ThreadItem;
+  /** This execution no longer owns the Run and published no outcome. */
+  superseded?: true;
 }
 
 export interface ManualTaskRunInvocation {
@@ -233,7 +237,7 @@ export class TaskMaterializer<TContext = StoreContext> {
       }, context);
       if (claim.status === 'refused') throw new Error('Scheduled Run occurrence claim was refused');
       if (owner.kind === 'legacy' && claim.owner.kind === 'legacy' &&
-          this.store.createQueuedRunIfAbsent && this.store.claimRun && this.store.startClaimedRun) {
+          this.store.createQueuedRunIfAbsent && this.store.claimRun) {
         return this.materializeClaimedLegacyRun(task, input, claim.runId, context);
       }
       if (claim.status === 'existing' && (owner.kind !== 'device' || claim.owner.kind !== 'device' ||
@@ -328,12 +332,13 @@ export class TaskMaterializer<TContext = StoreContext> {
     if (!started) return { task, run: await readRun() };
 
     const diagnostic: TaskExecutionDiagnostic = { stage: 'prepare_execution' };
+    let announced = false;
     try {
       const steps = await this.store.loadRunSteps(runId, context);
       if (!steps.some(step => step.type === RunStepType.CREATED)) await this.recordRunCreated(started, task, trigger, context);
       await this.recordRunStarted(started, executionContext, diagnostic);
       await this.advanceSchedule(task, context, occurrence.schedule, occurrence.scheduledFor);
-      const { assistant, outputSummary } = await this.executeRun({
+      const execution = await this.executeRun({
         task,
         thread,
         run: started,
@@ -343,15 +348,26 @@ export class TaskMaterializer<TContext = StoreContext> {
         diagnostic,
         alreadyStarted: true,
       });
+      if (execution.superseded) return { task, run: started, superseded: true };
+      announced = true;
       await this.emitRunFinishedIfTerminal({
         task,
         run: started,
-        outputSummary,
+        outputSummary: execution.outputSummary,
         context,
       });
-      return { task, run: started, assistant };
+      return { task, run: started, assistant: execution.assistant };
     } catch (error) {
-      await this.finishRun(started, RunStatus.FAILED, executionContext, String(error));
+      if (diagnostic.outcomeCommitted) {
+        // Same as the background path: the committed outcome is still announced once.
+        if (!announced) {
+          await this.emitRunFinishedIfTerminal({ task, run: started, error: started.error, context }).catch(() => undefined);
+        }
+        throw error;
+      }
+      if (!await this.finishRun(started, RunStatus.FAILED, executionContext, String(error), undefined, diagnostic)) {
+        return { task, run: started, superseded: true };
+      }
       await this.emitRunFinishedIfTerminal({
         task,
         run: started,
@@ -547,33 +563,52 @@ export class TaskMaterializer<TContext = StoreContext> {
       };
 
       const execute = async (isolateFinishedErrors: boolean): Promise<MaterializedTaskRun> => {
-        const { assistant, outputSummary } = await this.executeRun({
-          task,
-          thread,
-          run,
-          userMessage,
-          runtimeConfig: resolvedRuntimeConfig,
-          causalChain,
-          context: executionContext,
-          diagnostic,
-        });
-        await this.syncTerminalOnceTask(task, run, context, diagnostic);
-        await emitSafely({ outputSummary }, isolateFinishedErrors);
-        return { task, run, assistant };
+        try {
+          const execution = await this.executeRun({
+            task,
+            thread,
+            run,
+            userMessage,
+            runtimeConfig: resolvedRuntimeConfig,
+            causalChain,
+            context: executionContext,
+            diagnostic,
+          });
+          if (execution.superseded) return { task, run, superseded: true };
+          await this.syncTerminalOnceTask(task, run, context, diagnostic);
+          await emitSafely({ outputSummary: execution.outputSummary }, isolateFinishedErrors);
+          return { task, run, assistant: execution.assistant };
+        } catch (error) {
+          // A rejected start has an explicit result. An exception before the
+          // lease, or after completion committed, remains a visible exception.
+          if (diagnostic.outcomeCommitted) {
+            // Report the committed outcome once even when its following Task,
+            // assistant or step persistence failed. Never report that failure
+            // as a replacement Run result.
+            await emitSafely({ error: run.error }, true);
+            throw error;
+          }
+          if (!run.leaseOwner) throw error;
+          diagnostic.failure ??= { code: 'TASK_BACKGROUND_ERROR', stage: diagnostic.stage, status: 'failed' };
+          if (!await this.finishRun(run, RunStatus.FAILED, executionContext, String(error), diagnostic.failure, diagnostic)) {
+            return { task, run, superseded: true };
+          }
+          if (diagnostic.stage !== 'save_task_terminal') {
+            await this.syncTerminalOnceTask(task, run, context, diagnostic);
+          }
+          await emitSafely({ error: String(error) }, isolateFinishedErrors);
+          if (!isolateFinishedErrors) throw error;
+          return { task, run };
+        }
       };
       if (input.background) {
         const accepted = { task: { ...task }, run: { ...run } };
-        void execute(true).catch(async error => {
-          try {
-            diagnostic.failure ??= { code: 'TASK_BACKGROUND_ERROR', stage: diagnostic.stage, status: 'failed' };
-            await this.finishRun(run, RunStatus.FAILED, executionContext, String(error), diagnostic.failure);
-            if (diagnostic.stage !== 'save_task_terminal') {
-              await this.syncTerminalOnceTask(task, run, context, diagnostic);
-            }
-          } catch (persistenceError) {
-            getLoggerFor(this).error(`Unable to persist background Run failure: ${String(persistenceError)}`);
-          }
-          await emitSafely({ error: String(error) }, true);
+        void execute(true).catch(() => {
+          getLoggerFor(this).error(JSON.stringify({
+            event: 'xpod.task-persistence-error', runId: run.id,
+            stage: diagnostic.stage, status: run.status,
+            outcomeCommitted: diagnostic.outcomeCommitted === true,
+          }));
         });
         return accepted;
       }
@@ -807,22 +842,20 @@ export class TaskMaterializer<TContext = StoreContext> {
     context: TContext;
     diagnostic: TaskExecutionDiagnostic;
     alreadyStarted?: boolean;
-  }): Promise<{ assistant?: ThreadItem; outputSummary?: string }> {
+  }): Promise<{ assistant?: ThreadItem; outputSummary?: string; superseded?: true }> {
     const { task, thread, run, userMessage, causalChain, context, diagnostic } = input;
     diagnostic.stage = 'prepare_execution';
     const runtimeConfig = withInvocationAiConnections(input.runtimeConfig, context);
     const threadRef = this.threadRefFromTask(task);
+    // Assistant persistence is execution work: acquire the running lease first
+    // so a failure can only finish the Run through that same owner.
+    if (!input.alreadyStarted && !await this.markRunStarted(run, context, diagnostic)) {
+      return { superseded: true };
+    }
     diagnostic.stage = 'create_assistant';
     const assistantItem = await this.createAssistantMessage(thread, context);
     diagnostic.stage = 'save_assistant_initial';
     await this.store.addThreadItem(threadRef, assistantItem, context);
-    if (!input.alreadyStarted && !await this.markRunStarted(run, context, diagnostic)) {
-      assistantItem.status = 'incomplete';
-      diagnostic.stage = 'save_terminal_assistant';
-      await this.store.saveItem(threadRef, assistantItem, context);
-      return { assistant: assistantItem };
-    }
-
     let fullText = '';
     let flushedTextLength = 0;
     let lastCancelCheckAt = Date.now();
@@ -868,25 +901,6 @@ export class TaskMaterializer<TContext = StoreContext> {
             run.heartbeatAt = renewed.heartbeatAt;
             run.leaseExpiresAt = renewed.leaseExpiresAt;
             run.updatedAt = renewed.updatedAt;
-          }
-        } else {
-          const fresh = await this.store.loadRun(run.id, context);
-          if (
-            !stopped
-            && !monitor?.signal.aborted
-            && fresh.status === RunStatus.RUNNING
-            && fresh.cancelRequestedAt === undefined
-            && fresh.leaseOwner === activeLeaseOwner
-          ) {
-            fresh.heartbeatAt = now;
-            fresh.leaseExpiresAt = leaseExpiresAt;
-            fresh.updatedAt = now;
-            await this.store.saveRun(fresh, context);
-            if (!stopped && fresh.status === RunStatus.RUNNING) {
-              run.heartbeatAt = fresh.heartbeatAt;
-              run.leaseExpiresAt = fresh.leaseExpiresAt;
-              run.updatedAt = fresh.updatedAt;
-            }
           }
         }
       } catch (heartbeatError) {
@@ -999,15 +1013,29 @@ export class TaskMaterializer<TContext = StoreContext> {
             call_id: event.requestId, status: 'pending', created_at: nowTimestamp(),
             metadata: { runId: run.id, assistantItemId: assistantItem.id },
           };
+          // Approval, Session and tool item are visible side effects with no
+          // atomic tie to the Run write, so a lost lease must be detected before
+          // them. The conditional finish below stays the authoritative gate.
           diagnostic.stage = 'save_tool_item';
+          if (!await this.holdsRunLease(run, context)) return { superseded: true };
           await this.store.addThreadItem(threadRef, toolItem, context);
           diagnostic.stage = 'persist_approval';
-          const approvalIri = await persistRunApproval({ store: this.store, run, event, context });
-          run.metadata = { ...run.metadata, assistantItemId: assistantItem.id,
-            waitingTool: { itemId: toolItem.id, requestId: event.requestId, name: event.name, ...(approvalIri ? { approval: approvalIri } : {}) } };
+          // Write the approval before the waiting checkpoint so a crash can never
+          // leave a waiting Run without its approval (a crash before the checkpoint
+          // leaves a RUNNING Run the watchdog recovers). persistRunApproval records
+          // the Session key on its Run argument, so give it a copy and adopt the
+          // metadata only through `waiting`, which reaches `run` once the finish commits.
+          const approvalRun = { ...run, metadata: { ...run.metadata } };
+          if (event.approval && !await this.holdsRunLease(run, context)) return { superseded: true };
+          const approvalIri = await persistRunApproval({ store: this.store, run: approvalRun, event, context });
+          const waiting = { ...run, metadata: { ...approvalRun.metadata, assistantItemId: assistantItem.id,
+            waitingTool: { itemId: toolItem.id, requestId: event.requestId, name: event.name, ...(approvalIri ? { approval: approvalIri } : {}) } } };
           await stopHeartbeat();
           diagnostic.stage = 'persist_waiting';
-          await this.finishRun(run, RunStatus.WAITING_INPUT, context, `Tool call ${event.name} requires steering`);
+          if (!await this.finishRun(waiting, RunStatus.WAITING_INPUT, context, `Tool call ${event.name} requires steering`, undefined, diagnostic)) {
+            return { superseded: true };
+          }
+          Object.assign(run, waiting);
           this.liveStepBuffer?.markCompleted(run.id);
           assistantItem.status = 'incomplete';
           assistantItem.content = [{ type: 'output_text', text: fullText }];
@@ -1019,14 +1047,16 @@ export class TaskMaterializer<TContext = StoreContext> {
         if (event.type === 'waiting_runner') {
           flushedTextLength = await this.flushBufferedTextStep(run, fullText, flushedTextLength, context, diagnostic);
           runtimeError = event.message;
+          await stopHeartbeat();
+          diagnostic.stage = 'persist_waiting';
+          if (!await this.finishRun(run, RunStatus.WAITING_RUNNER, context, event.message, undefined, diagnostic)) {
+            return { superseded: true };
+          }
           diagnostic.stage = 'append_waiting_step';
           await this.appendRunStep(run, RunStepType.WAITING_RUNNER, context, {
             message: event.message,
             data: { workspace: event.workspace },
           });
-          await stopHeartbeat();
-          diagnostic.stage = 'persist_waiting';
-          await this.finishRun(run, RunStatus.WAITING_RUNNER, context, event.message);
           this.liveStepBuffer?.markCompleted(run.id);
           assistantItem.status = 'incomplete';
           assistantItem.content = [{ type: 'output_text', text: fullText }];
@@ -1046,6 +1076,7 @@ export class TaskMaterializer<TContext = StoreContext> {
       }
 
     } catch (error) {
+      if (diagnostic.outcomeCommitted) throw error;
       if (!monitor?.signal.aborted) {
         diagnostic.failure ??= { code: 'TASK_EXECUTION_ERROR', stage: diagnostic.stage, status: 'failed' };
         runtimeError = String(error);
@@ -1069,13 +1100,14 @@ export class TaskMaterializer<TContext = StoreContext> {
     flushedTextLength = await this.flushBufferedTextStep(run, fullText, flushedTextLength, context, diagnostic);
     assistantItem.content = [{ type: 'output_text', text: fullText }];
     diagnostic.stage = 'persist_terminal';
-    await this.finishRun(
+    if (!await this.finishRun(
       run,
       runtimeError ? RunStatus.FAILED : RunStatus.COMPLETED,
       context,
       runtimeError,
       diagnostic.failure,
-    );
+      diagnostic,
+    )) return { superseded: true };
     this.liveStepBuffer?.markCompleted(run.id);
     diagnostic.stage = 'save_terminal_assistant';
     assistantItem.status = run.status === RunStatus.COMPLETED ? 'completed' : 'incomplete';
@@ -1247,19 +1279,14 @@ export class TaskMaterializer<TContext = StoreContext> {
 
   private async markRunStarted(run: RunRecordData, context: TContext, diagnostic: TaskExecutionDiagnostic): Promise<boolean> {
     diagnostic.stage = 'mark_run_started';
+    if (run.status !== RunStatus.QUEUED || run.cancelRequestedAt !== undefined) return false;
     const now = nowTimestamp();
-    run.status = RunStatus.RUNNING;
-    run.startedAt = now;
-    run.leaseOwner = this.leaseOwner;
-    run.heartbeatAt = now;
-    run.leaseExpiresAt = now + this.leaseDurationSeconds;
-    run.updatedAt = now;
     diagnostic.stage = 'save_started';
-    await this.store.saveRun(run, context);
-    if (run.cancelRequestedAt || (run as RunRecordData).status === RunStatus.CANCELLED) {
-      await this.finishRun(run, RunStatus.CANCELLED, context);
-      return false;
-    }
+    const started = await this.store.startClaimedRun({
+      runId: run.id, leaseOwner: this.leaseOwner, now, acquireUntil: now + this.leaseDurationSeconds,
+    }, context);
+    if (!started) return false;
+    Object.assign(run, started);
     await this.recordRunStarted(run, context, diagnostic);
     return true;
   }
@@ -1279,19 +1306,27 @@ export class TaskMaterializer<TContext = StoreContext> {
     context: TContext,
     error?: string,
     failure?: TaskRunFailureDiagnostic,
-  ): Promise<void> {
+    diagnostic?: TaskExecutionDiagnostic,
+  ): Promise<boolean> {
+    const owner = run.leaseOwner;
+    if (!owner) return false;
     const now = nowTimestamp();
-    run.status = status;
-    run.completedAt = this.isWaitingStatus(status) ? undefined : now;
-    run.leaseOwner = undefined;
-    run.leaseExpiresAt = undefined;
-    run.heartbeatAt = now;
-    run.updatedAt = now;
-    run.error = error;
-    if (status === RunStatus.FAILED && failure) {
-      run.metadata = { ...run.metadata, failureDiagnostic: failure };
-    }
-    await this.store.saveRun(run, context);
+    const proposed: RunRecordData = {
+      ...run,
+      status,
+      completedAt: this.isWaitingStatus(status) ? undefined : now,
+      leaseOwner: undefined,
+      leaseExpiresAt: undefined,
+      heartbeatAt: now,
+      updatedAt: now,
+      error,
+      ...(status === RunStatus.FAILED && failure && { metadata: { ...run.metadata, failureDiagnostic: failure } }),
+    };
+    // The store verifies the running lease and may preserve a concurrent
+    // cancellation. A refusal never changes the caller or publishes an outcome.
+    if (!await this.store.finishOwnedRun(proposed, owner, context)) return false;
+    Object.assign(run, proposed);
+    if (diagnostic) diagnostic.outcomeCommitted = true;
     status = run.status;
     error = run.error;
     await updateRunApprovalSession(this.store, run, status === 'waiting_input' || status === 'waiting_runner' ? 'paused' : status === 'failed' ? 'error' : 'completed', context);
@@ -1304,6 +1339,15 @@ export class TaskMaterializer<TContext = StoreContext> {
         data: { status },
       },
     );
+    return true;
+  }
+
+  /** Exact read of the committed Run: still this execution's RUNNING attempt. */
+  private async holdsRunLease(run: RunRecordData, context: TContext): Promise<boolean> {
+    const current = this.store.loadCommittedRun
+      ? await this.store.loadCommittedRun(run.id, context)
+      : await this.store.loadRun(run.id, context);
+    return current.status === RunStatus.RUNNING && current.leaseOwner === run.leaseOwner;
   }
 
   private isWaitingStatus(status: RunRecordData['status']): boolean {
