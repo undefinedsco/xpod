@@ -20,6 +20,8 @@ import {
 } from './DshAcpCapability';
 import { prepareDshRun } from './DshRunConfiguration';
 import { withRoutineWorkspaceApprovals, withWorkspaceRoots, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
+import { createPodGrantAuthority, grantTargets, POD_GRANT_CACHE_MS, type PodGrantStore } from './WorkerPodGrants';
+import type { StoreContext } from '../chatkit/store';
 import { openNativeLoginSession, NativeLoginOwnerReviewRequiredError, type NativeRemoteLoginSpec } from './NativeLoginSession';
 import { readAcpSessionHistory } from './AcpSessionHistoryReader';
 import type { LibraryLease } from '../../runtime/capability-library';
@@ -366,7 +368,15 @@ export interface ReviewedAcpInstallationOptions {
   resolveWorkspace(input: {
     scope: RunProjectionScope; executor: AcpRunnerType; workspace: string;
     threadId: string; runId: string; attemptId: string; signal: AbortSignal;
-  }): Promise<{ workdir: string; routine?: RoutineWorkspaceScope; account?: string } | undefined>;
+  }): Promise<{ workdir: string; routine?: RoutineWorkspaceScope; account?: string; repository?: string } | undefined>;
+  /**
+   * Where the owner's Pod grants are read, as the owner (`resolveContext`). The device's `routine`
+   * declaration is only a ceiling: without this source, or without a grant in the Pod, every
+   * request still reaches the owner.
+   */
+  podGrants?: PodGrantStore<StoreContext>;
+  /** Test seam; can only shorten how long one read of the Pod grants answers (never beyond 60 seconds). */
+  podGrantCacheMs?: number;
   supervisor?: Supervisor;
   /** Bounds for one in-memory history read; the defaults are fixed and bounded. */
   sessionHistoryLimits?: Partial<AcpSessionHistoryLimits>;
@@ -408,8 +418,13 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
     if (closed || input.signal.aborted || !allowed || !path.isAbsolute(allowed.workdir)) return undefined;
     const workdir = await realpath(allowed.workdir).catch(() => undefined);
     return workdir && !contains(storageRoot, workdir) && !contains(workdir, storageRoot)
-      ? { workdir, routine: allowed.routine, account: allowed.account } : undefined;
+      ? { workdir, routine: allowed.routine, account: allowed.account, repository: allowed.repository } : undefined;
   };
+  const grantAuthority = options.podGrants && createPodGrantAuthority({
+    store: options.podGrants, resolveContext: (scope, signal) => options.resolveContext(scope, signal),
+    ...(options.podGrantCacheMs !== undefined && Number.isFinite(options.podGrantCacheMs) && options.podGrantCacheMs > 0 &&
+      { ttlMs: Math.min(options.podGrantCacheMs, POD_GRANT_CACHE_MS) }),
+  });
   const sessionStore = (scope: RunProjectionScope, workspaceId: string, executor: AcpRunnerType, threadId: string) => {
     db ??= getSqliteRuntime().openDatabase(path.join(storageRoot, 'sessions.sqlite'));
     return new ExternalAgentSessionStore(db, {
@@ -479,7 +494,7 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
             attemptId, executor: id, signal: input.signal,
           });
           if (!approvedWorkspace) return undefined;
-          const { workdir, routine, account } = approvedWorkspace;
+          const { workdir, routine, account, repository } = approvedWorkspace;
 
           const workspaceId = nativeWorkspaceId(input.workspace, workdir);
           // Files a worker leaves in its home must not be loaded by a SuperAgent that holds control.
@@ -514,10 +529,14 @@ export async function createReviewedAcpInstallation(options: ReviewedAcpInstalla
           return {
             policy,
             nativeSession: { store, attempt: { attemptId, expectedPredecessor } },
-            // Only routine work the owner declared for this workspace is answered
-            // directly; everything else still reaches the owner through the Run's bridge.
+            // Routine work is answered directly only while the owner's declaration for this workspace
+            // (the device ceiling) and a grant in the owner's Pod both allow it; everything else
+            // still reaches the owner through the Run's bridge. The judgement sees the operation
+            // and the task's target, never the executor.
             permissionBridge: binding.permissionBridge && withRoutineWorkspaceApprovals(
-              withWorkspaceRoots(binding.permissionBridge, roots), roots, routine),
+              withWorkspaceRoots(binding.permissionBridge, roots), roots, routine,
+              grantAuthority && ((actions, signal) => grantAuthority.authorize(
+                scope, { targets: grantTargets({ workspace: input.workspace, repository }), actions }, signal))),
           };
         },
       } }),

@@ -10,6 +10,7 @@ import {
   ROUTINE_WORKSPACE_OPERATIONS,
   withRoutineWorkspaceApprovals,
   type RoutineWorkspaceRoots,
+  type PodGrantCheck,
   type RoutineWorkspaceScope,
 } from '../../src/api/runs/RoutineWorkspaceApprovals';
 
@@ -133,6 +134,8 @@ describe('routine workspace operations', () => {
       'node_modules/.bin/vitest',
       'node_modules/.bin/tsc -p tsconfig.json',
       'xpod task dispatch --url https://example.invalid/ --title x',
+      'xpod task dispatch --repository https://pod.example/.data/repositories/repo-1.ttl --instruction x',
+      'xpod task dispatch --repository=https://pod.example/.data/repositories/repo-1.ttl --instruction x',
       'xpod task cancel t',
       'xpod rdf sparql "DELETE WHERE { ?s ?p ?o }"',
       'ls &&',
@@ -222,13 +225,15 @@ describe('routine approval bridge', () => {
     workspaceWrite: true, workspaceRead: true, readCommands: [ ...ROUTINE_WORKSPACE_OPERATIONS.readCommands ],
     testCommands: [ 'vitest run', 'tsc --noEmit' ], superagentControl: true,
   });
+  // The owner's Pod allows every class here; these cases are about the device ceiling and the hard limits.
+  const podAllowsAll: PodGrantCheck = async actions => actions.map(action => ({ grant: `grant-${action}`, action }));
   const fixture = (scope: RoutineWorkspaceScope | undefined) => {
     const inner: AcpPermissionBridge = {
       requestPermission: vi.fn(async () => ({ outcome: 'cancelled' as const })),
       responseWritten: vi.fn(),
     };
     const audit = vi.fn();
-    return { inner, audit, bridge: withRoutineWorkspaceApprovals(inner, roots, scope, audit) };
+    return { inner, audit, bridge: withRoutineWorkspaceApprovals(inner, roots, scope, podAllowsAll, audit) };
   };
   const signal = new AbortController().signal;
   const allowed = { outcome: 'selected', optionId: 'allow-once' };
@@ -245,7 +250,7 @@ describe('routine approval bridge', () => {
   it('answers declared routine requests directly with an audit entry and forwards everything else', async () => {
     const f = fixture(full);
     await expect(f.bridge.requestPermission(request(bash('git status')), signal)).resolves.toEqual(allowed);
-    expect(f.audit).toHaveBeenCalledWith({ rule: 'git-read', operation: 'command', toolCallId: 'call' });
+    expect(f.audit).toHaveBeenCalledWith({ rule: 'git-read', operation: 'command', toolCallId: 'call', grants: [ 'grant-read' ] });
     expect(f.inner.requestPermission).not.toHaveBeenCalled();
     await expect(f.bridge.requestPermission(request(tool('write', { file_path: 'src/b.ts', content: 'x' })), signal)).resolves.toEqual(allowed);
     await expect(f.bridge.requestPermission(request(bash('node_modules/.bin/vitest run')), signal)).resolves.toEqual(allowed);

@@ -130,4 +130,33 @@ describe('AgentWorkerCommand host-session bridge wiring', () => {
     }));
     expect(mocked.bridgeStopMock).toHaveBeenCalledTimes(1);
   });
+
+  it('tells the owner a device limit never skips a question without a grant in the Pod', async () => {
+    const pin = (name: string) => ({ executable: `/opt/fixture/${name}`, sha256: 'a'.repeat(64) });
+    const workspace = (directory: string, routine?: object) => ({
+      uri: `https://pod.example.test/alice/${path.basename(directory)}/`, directory, executor: 'dsh' as const, ...(routine && { routine }),
+    });
+    await writeNativeAcpReviewDocument(root, {
+      schemaVersion: 1, deviceId: 'worker-device-test-1',
+      executors: [ { id: 'dsh', version: '1.0.0', node: pin('node'), entry: pin('dsh') } ],
+      scopes: [ {
+        webId: 'https://pod.example.test/alice/profile/card#me', podIri: 'https://pod.example.test/alice/',
+        grant: { credentialRef: 'taskcred_fixture', version: 1 },
+        workspaces: [
+          workspace('/work/a', { workspaceRead: true, readCommands: [ 'ls' ] }),
+          workspace('/work/b', { workspaceRead: true, workspaceWrite: true }),
+          workspace('/work/c'),
+        ],
+      } ],
+    });
+    const out: string[] = [];
+    vi.spyOn(process.stdout, 'write').mockImplementation((chunk) => { out.push(String(chunk)); return true; });
+    await runAgentWorkerCommand([ 'status' ], root);
+    const text = out.join('');
+    expect(text).toContain('device limit at most reading in this directory; everything else is always asked');
+    expect(text).toContain('device limit at most reading, editing and testing in this directory; everything else is always asked');
+    expect(text).toContain('device limit none, everything is asked');
+    expect(text).toContain('A device limit alone never skips a question. Tasks are asked unless a grant in your Pod also allows the same work for this workspace.');
+    expect(text).not.toContain('asks before');
+  });
 });

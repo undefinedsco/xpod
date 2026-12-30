@@ -14,7 +14,7 @@
 |---|---|---|---|---|
 | `xpod` | `docs/superagent-architecture.md`（§5.1） | POA 硬门禁、渐进放权与安全边界 | `权威有效` | 主体规则有效；需补交叉引用说明：`target/action/riskCeiling` 同时承担硬上限与候选粗筛作用，Grant Wiki 语义覆盖与把握度等待窗口以本文为准。 |
 | `xpod` | `docs/superpowers/specs/2026-10-01-xpod-desktop-shell-and-applets-design.md`（§4.1、§5.1、§7、§8） | 桌面外壳、八类模型用途与 `InboxNotification / Approval / Grant` 分层 | `权威有效` | 八类模型用途术语与 `Approval`/`Grant` 单次/长期分离规则有效；需注意 `models@0.2.65` 尚缺 `decision` 类型及音视频/决策默认槽位（见 §3）。 |
-| `xpod` | `docs/external-agent-executors.md`（§3.4） | ACP 执行器隔离与机主声明 `routine` 放行 | `需对齐` | 机主在设备审批文件声明 `routine` 且外层 OS 沙箱运行时探测通过时，允许 `RoutineWorkspaceApprovals` 直接回复 `allow_once`；已拍板保留为独立零等待直通边界（见 §2.4 第 1 条），建议补注交叉引用。 |
+| `xpod` | `docs/external-agent-executors.md`（§3.4） | ACP 执行器隔离与机主声明 `routine` 放行 | `需对齐` | 机主在设备审批文件声明 `routine` 且外层 OS 沙箱运行时探测通过时，允许 `RoutineWorkspaceApprovals` 直接回复 `allow_once`；该直通边界已被取代（见 §2.4 第 1 条）：`routine` 现仅为设备上限，还需 Pod 授权。 |
 | `xpod` | `docs/testing/task-approval-acceptance.md` | 真实 Gateway 任务审批端到端验收基线 | `权威有效` | 仍以 `request_approval` 人工单次决策为准，无 `auto-judge` / Grant 验收步骤；可保持作为 Phase 1 人工审批基线。 |
 | `xpod` | `docs/symphony-decision-upgrade.md` | Jev / Laya 有界决策模型协议差距分析 | `需对齐` | 正确反对用 `chat/completions` 冒充 `decision` 协议，但未与 R6 `auto-judge` 及 TTS/STT 前置分流场景统一收口。 |
 | `LinX` | `docs/superpowers/specs/2026-10-11-linx-r6-interaction-implementation.md`（T5 / W7 / K11 / §3.1–3.3） | R6 交互落地 Spec（含自动判断与 `GrantsView`） | `权威有效` | 核心产品规则（无 Grant 永等人工、高 10m / 中 2h / 低退回、高影响单独确认、复查与撤权）与 `auto-judge.ts` 一致；注：§3.1 仍提及 `services/chatkit-local`（代码历史留存说明），不影响自动审批规则。 |
@@ -105,9 +105,9 @@
 
 跨仓库核查识别的 6 项冲突/张力，已于 **2026-12-27** 由产品负责人全部拍板定案，后续 `xpod` / `LinX` / `@undefineds.co/models` 实现与文档清理均以此为准：
 
-1. **保留本机 `routine` + 外层 OS 沙箱探测通过的零等待直通边界**（独立于 `auto-judge` 反悔窗口）。
-   - 仅限同时满足「机主在本机设备审批文件显式声明 `routine`」且「运行时探测证实外层 OS 沙箱边界有效」的工作区内确定性操作（见 [`docs/external-agent-executors.md`](external-agent-executors.md) §3.4、`src/api/runs/RoutineWorkspaceApprovals.ts`），可直接回复 `allow_once`，不进入 `auto-judge` 10 分钟等待窗口。
-   - 其余需要审批的请求继续统一走 §2.1–2.2 的 Grant + `auto-judge` 流程。
+1. **~~保留本机 `routine` + 外层 OS 沙箱探测通过的零等待直通边界~~（已由新规则取代，见 [`worker-workspace-and-permissions.md`](worker-workspace-and-permissions.md) §3）。**
+   - 新规则：`routine` 只是设备上限，不再单独放行，也不保留“没有 Pod 授权就用本机声明”的回退。读、编辑、测试三类工作区操作，须同时满足程序硬边界、设备上限（`routine`）、所有者 Pod 里未撤销的 `grantResource`（`effect=allow`、`decisionBy` 为所有者、`decisionRole=human`，目标为仓库 IRI，暂无仓库引用时为工作区 IRI，精确匹配；无匹配 `deny`；`riskCeiling` 不低于操作风险）、任务限制（`ownedPaths`、只读角色）和经探测证实的沙箱，才可直接回复 `allow_once`；任一不满足照常审批。
+   - 这三类操作由程序确定判断，不经决策模型，也不进入 `auto-judge` 反悔窗口；读取结果最多缓存 60 秒，撤销最迟 60 秒内恢复询问，读不到按没有授权处理。其余请求继续走 §2.1–2.2 的 Grant + `auto-judge` 流程。实现见 `src/api/runs/RoutineWorkspaceApprovals.ts`、`src/api/runs/WorkerPodGrants.ts`。
 2. **废除 `LinX` `auto-mode.ts` 本地 fallback `reactionWindowMs: 0`**。
    - AI 秘书 / 「决策」模型不可用时，一律退回人工等待，**不得静默放行**（后续需同步清理 `packages/agent-runtime/src/auto-mode.ts:1107-1111` 的 `confidence: 0.7, reactionWindowMs: 0` fallback 及 `@deprecated` 的 5–60s 常量，并收紧 `docs/backend-pod-contract.md` 的 `local trusted-command fallback` 表述）。
 3. **Grant 覆盖采用「硬前置过滤 + 叠加「决策」模型读 Grant Wiki 正文核验」**。

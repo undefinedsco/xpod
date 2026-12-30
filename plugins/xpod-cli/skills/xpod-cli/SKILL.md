@@ -110,9 +110,19 @@ dispatch tasks across machines without copying long-lived credentials.
    - Create and immediately start a device-bound task (calls `POST /api/tasks` +
      `POST /api/tasks/run` with `X-Xpod-Pod-Url`):
      `xpod task run --device <deviceId> --runner <pi:pi|acp:agy> --workspace <file:///...> --instruction '<task>' --json`
-   - Keep `xpod task dispatch` (`PATCH <podUrl>/.data/task/index.ttl`) strictly for
-     inside-Run callers carrying `xpod_inv_v1.*` invocation tokens; never pass
-     human `xpod login` sessions to the invocation proxy or weaken its token boundary.
+   - Offer a task to a device that runs `xpod worker` (no local Xpod service needed) with
+     `xpod task dispatch --instruction '<task>' --execution-device <deviceId> --runner acp:claude`
+     plus either `--workspace <approved workspace IRI>` or
+     `--repository <repository IRI> [--base <branch or commit>]` (never both). It writes the
+     task into the owner's own Pod (`PATCH <podUrl>/.data/task/index.ttl`) with the owner's
+     `xpod auth login`; the worker on that device takes it. With `--repository` the device
+     makes its own copy and saves the changes as a new branch `xpod/<task title>` in the
+     registered source repository (`xpod worker repo add <dir>` on that device); no local
+     path is ever written into the task.
+   - Inside a Run, `xpod task dispatch` is the same command carrying an `xpod_inv_v1.*`
+     invocation token through the invocation proxy; never pass human `xpod login` sessions
+     to the invocation proxy or weaken its token boundary. The proxy builds its
+     worker tasks from its own checked fields and does not carry `--repository` or `--base`.
 
 ## Decoupled Headless Runner & Device Management
 
