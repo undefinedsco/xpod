@@ -54,6 +54,7 @@ export type PostgresRdfTextSearchBackend = 'posting' | 'pg-native-fts' | 'auto';
 
 const PG_NATIVE_FTS_BACKEND_VERSION = 1;
 const PG_RDF_TEXT_SCHEMA_LOCK_KEY = 2026072901;
+const PG_RDF_TEXT_BATCH_SIZE = 1000;
 const PG_RDF_TEXT_DOMAIN_TABLES = [
   'rdf_text_metadata',
   'rdf_text_sources',
@@ -297,48 +298,47 @@ export class PostgresRdfTextIndex implements RdfTextIndexLike {
       await tx.exec('DELETE FROM rdf_text_entities WHERE source_id = $1', [sourceId]);
       await tx.exec('DELETE FROM rdf_text_terms WHERE source_id = $1', [sourceId]);
       await tx.exec('DELETE FROM rdf_text_chunks WHERE source_id = $1', [sourceId]);
-      for (const chunk of indexedChunks) {
-        const normalizedText = normalizeRdfText(chunk.content);
-        const chunkRows = await tx.query<{ id: number | string }>(`
-          INSERT INTO rdf_text_chunks (
-            source_id,
-            chunk_key,
-            retrieval_kind,
-            ordinal,
-            level,
-            heading,
-            path,
-            content,
-            start_offset,
-            end_offset,
-            normalized_text,
-            token_count,
-            updated_at
-          )
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, now())
-          RETURNING id
-        `, [
-          sourceId,
-          chunk.chunkKey,
-          chunk.retrievalKind ?? 'file-chunk',
-          chunk.ordinal,
-          chunk.level,
-          chunk.heading || null,
-          JSON.stringify(chunk.path ?? []),
-          chunk.content,
-          chunk.startOffset,
-          chunk.endOffset,
-          normalizedText,
-          normalizedRdfTextTokenCount(normalizedText),
-        ]);
-        const chunkId = Number(chunkRows[0]?.id);
-        if (!Number.isFinite(chunkId)) {
-          throw new Error(`Failed to insert RDF text chunk for source: ${source.source}`);
+      if (indexedChunks.length > 0) {
+        const preparedChunks = indexedChunks.map((chunk) => {
+          const normalizedText = normalizeRdfText(chunk.content);
+          return {
+            chunk,
+            normalizedText,
+            tokenCount: normalizedRdfTextTokenCount(normalizedText),
+          };
+        });
+        const chunkIdsByKey = await insertChunkRows(tx, sourceId, preparedChunks);
+        const termRows: TermOccurrenceRow[] = [];
+        const entityRows: EntityMentionRow[] = [];
+        const ftsRows: NativeFtsChunkRow[] = [];
+        const nativeFts = this.nativeFtsEnabled();
+        for (const prepared of preparedChunks) {
+          const chunkId = chunkIdsByKey.get(prepared.chunk.chunkKey);
+          if (chunkId === undefined || !Number.isFinite(chunkId)) {
+            throw new Error(`Failed to insert RDF text chunk for source: ${source.source}`);
+          }
+          for (const [term, occurrences] of rdfTextTermOccurrences(prepared.normalizedText)) {
+            if (term.length > RDF_TEXT_TERM_MAX_INDEX_LENGTH) {
+              continue;
+            }
+            termRows.push({ term, chunkId, occurrences });
+          }
+          for (const entity of normalizeEntityMentions(prepared.chunk.entities)) {
+            entityRows.push({ chunkId, entity });
+          }
+          if (nativeFts) {
+            ftsRows.push({
+              chunkId,
+              heading: prepared.chunk.heading ?? '',
+              pathText: (prepared.chunk.path ?? []).join(' '),
+              content: prepared.chunk.content,
+            });
+          }
         }
-        await insertTermOccurrences(tx, sourceId, chunkId, normalizedText);
-        await insertEntityMentions(tx, sourceId, chunkId, chunk.entities);
-        if (this.nativeFtsEnabled()) {
-          await upsertNativeFtsChunk(tx, chunkId, chunk);
+        await insertTermOccurrenceRows(tx, sourceId, termRows);
+        await insertEntityMentionRows(tx, sourceId, entityRows);
+        if (nativeFts) {
+          await upsertNativeFtsChunkRows(tx, ftsRows);
         }
       }
     });
@@ -1186,16 +1186,125 @@ function buildTextSearchPredicate(query: string, params: unknown[]): PgTextSearc
   };
 }
 
-async function insertTermOccurrences(
+interface PreparedTextChunkRow {
+  chunk: RdfTextChunkInput;
+  normalizedText: string;
+  tokenCount: number;
+}
+
+interface TermOccurrenceRow {
+  term: string;
+  chunkId: number;
+  occurrences: number;
+}
+
+interface EntityMentionRow {
+  chunkId: number;
+  entity: RdfTextEntityMention;
+}
+
+interface NativeFtsChunkRow {
+  chunkId: number;
+  heading: string;
+  pathText: string;
+  content: string;
+}
+
+async function insertChunkRows(
   executor: PostgresRdfSqlExecutor,
   sourceId: number,
-  chunkId: number,
-  normalizedText: string,
-): Promise<void> {
-  for (const [term, occurrences] of rdfTextTermOccurrences(normalizedText)) {
-    if (term.length > RDF_TEXT_TERM_MAX_INDEX_LENGTH) {
-      continue;
+  rows: PreparedTextChunkRow[],
+): Promise<Map<string, number>> {
+  const chunkIdsByKey = new Map<string, number>();
+  for (let offset = 0; offset < rows.length; offset += PG_RDF_TEXT_BATCH_SIZE) {
+    const batch = rows.slice(offset, offset + PG_RDF_TEXT_BATCH_SIZE);
+    const inserted = await executor.query<{ id: number | string; chunk_key: string }>(`
+      INSERT INTO rdf_text_chunks (
+        source_id,
+        chunk_key,
+        retrieval_kind,
+        ordinal,
+        level,
+        heading,
+        path,
+        content,
+        start_offset,
+        end_offset,
+        normalized_text,
+        token_count,
+        updated_at
+      )
+      SELECT
+        $1::bigint,
+        input.chunk_key,
+        input.retrieval_kind,
+        input.ordinal,
+        input.level,
+        input.heading,
+        input.path,
+        input.content,
+        input.start_offset,
+        input.end_offset,
+        input.normalized_text,
+        input.token_count,
+        now()
+      FROM UNNEST(
+        $2::text[],
+        $3::text[],
+        $4::integer[],
+        $5::integer[],
+        $6::text[],
+        $7::text[],
+        $8::text[],
+        $9::integer[],
+        $10::integer[],
+        $11::text[],
+        $12::integer[]
+      ) AS input(
+        chunk_key,
+        retrieval_kind,
+        ordinal,
+        level,
+        heading,
+        path,
+        content,
+        start_offset,
+        end_offset,
+        normalized_text,
+        token_count
+      )
+      RETURNING id, chunk_key
+    `, [
+      sourceId,
+      batch.map((item) => item.chunk.chunkKey),
+      batch.map((item) => item.chunk.retrievalKind ?? 'file-chunk'),
+      batch.map((item) => item.chunk.ordinal),
+      batch.map((item) => item.chunk.level),
+      batch.map((item) => item.chunk.heading || null),
+      batch.map((item) => JSON.stringify(item.chunk.path ?? [])),
+      batch.map((item) => item.chunk.content),
+      batch.map((item) => item.chunk.startOffset),
+      batch.map((item) => item.chunk.endOffset),
+      batch.map((item) => item.normalizedText),
+      batch.map((item) => item.tokenCount),
+    ]);
+    for (const row of inserted) {
+      const chunkId = Number(row.id);
+      if (Number.isFinite(chunkId)) {
+        chunkIdsByKey.set(row.chunk_key, chunkId);
+      }
     }
+  }
+  return chunkIdsByKey;
+}
+
+async function insertTermOccurrenceRows(
+  executor: PostgresRdfSqlExecutor,
+  sourceId: number,
+  rows: TermOccurrenceRow[],
+): Promise<void> {
+  for (let offset = 0; offset < rows.length; offset += PG_RDF_TEXT_BATCH_SIZE) {
+    const batch = rows.slice(offset, offset + PG_RDF_TEXT_BATCH_SIZE);
     await executor.exec(`
       INSERT INTO rdf_text_terms (
         term,
@@ -1204,80 +1313,88 @@ async function insertTermOccurrences(
         occurrences,
         updated_at
       )
-      VALUES ($1, $2, $3, $4, now())
-    `, [term, sourceId, chunkId, occurrences]);
+      SELECT
+        input.term,
+        $1::bigint,
+        input.chunk_id,
+        input.occurrences,
+        now()
+      FROM UNNEST(
+        $2::text[],
+        $3::bigint[],
+        $4::integer[]
+      ) AS input(term, chunk_id, occurrences)
+      ON CONFLICT (term, chunk_id)
+      DO UPDATE SET
+        occurrences = EXCLUDED.occurrences,
+        updated_at = EXCLUDED.updated_at
+    `, [
+      sourceId,
+      batch.map((row) => row.term),
+      batch.map((row) => row.chunkId),
+      batch.map((row) => row.occurrences),
+    ]);
   }
 }
 
-async function upsertNativeFtsChunk(
+async function upsertNativeFtsChunkRows(
   executor: PostgresRdfSqlExecutor,
-  chunkId: number,
-  chunk: RdfTextChunkInput,
+  rows: NativeFtsChunkRow[],
 ): Promise<void> {
-  await upsertNativeFtsProjection(executor, chunkId, {
-    heading: chunk.heading,
-    path: chunk.path ?? [],
-    content: chunk.content,
-  });
-}
-
-async function upsertNativeFtsProjection(
-  executor: PostgresRdfSqlExecutor,
-  chunkId: number,
-  projection: {
-    heading?: string;
-    path?: string[];
-    content: string;
-  },
-): Promise<void> {
-  const heading = projection.heading ?? '';
-  const pathText = (projection.path ?? []).join(' ');
-  const content = projection.content;
-  const projectionHash = rdfTextSha256(JSON.stringify({
-    version: PG_NATIVE_FTS_BACKEND_VERSION,
-    heading,
-    path: pathText,
-    content,
-  }));
-  await executor.exec(`
-    INSERT INTO rdf_text_fts_pg (
-      chunk_id,
-      backend_version,
-      config,
-      projection_hash,
-      fts_vector,
-      updated_at
-    )
-    VALUES (
-      $1,
-      $2,
-      'simple'::regconfig,
-      $3,
-      setweight(to_tsvector('simple', COALESCE($4, '')), 'A')
-        || setweight(to_tsvector('simple', COALESCE($5, '')), 'B')
-        || setweight(to_tsvector('simple', COALESCE($6, '')), 'C'),
-      now()
-    )
-    ON CONFLICT (chunk_id)
-    DO UPDATE SET
-      backend_version = EXCLUDED.backend_version,
-      config = EXCLUDED.config,
-      projection_hash = EXCLUDED.projection_hash,
-      fts_vector = EXCLUDED.fts_vector,
-      updated_at = CASE
-        WHEN rdf_text_fts_pg.backend_version <> EXCLUDED.backend_version
-          OR rdf_text_fts_pg.projection_hash <> EXCLUDED.projection_hash
-        THEN EXCLUDED.updated_at
-        ELSE rdf_text_fts_pg.updated_at
-      END
-  `, [
-    chunkId,
-    PG_NATIVE_FTS_BACKEND_VERSION,
-    projectionHash,
-    heading,
-    pathText,
-    content,
-  ]);
+  for (let offset = 0; offset < rows.length; offset += PG_RDF_TEXT_BATCH_SIZE) {
+    const batch = rows.slice(offset, offset + PG_RDF_TEXT_BATCH_SIZE);
+    const projectionHashes = batch.map((row) => rdfTextSha256(JSON.stringify({
+      version: PG_NATIVE_FTS_BACKEND_VERSION,
+      heading: row.heading,
+      path: row.pathText,
+      content: row.content,
+    })));
+    await executor.exec(`
+      INSERT INTO rdf_text_fts_pg (
+        chunk_id,
+        backend_version,
+        config,
+        projection_hash,
+        fts_vector,
+        updated_at
+      )
+      SELECT
+        input.chunk_id,
+        $1::integer,
+        'simple'::regconfig,
+        input.projection_hash,
+        setweight(to_tsvector('simple', COALESCE(input.heading, '')), 'A')
+          || setweight(to_tsvector('simple', COALESCE(input.path_text, '')), 'B')
+          || setweight(to_tsvector('simple', COALESCE(input.content, '')), 'C'),
+        now()
+      FROM UNNEST(
+        $2::bigint[],
+        $3::text[],
+        $4::text[],
+        $5::text[],
+        $6::text[]
+      ) AS input(chunk_id, projection_hash, heading, path_text, content)
+      ON CONFLICT (chunk_id)
+      DO UPDATE SET
+        backend_version = EXCLUDED.backend_version,
+        config = EXCLUDED.config,
+        projection_hash = EXCLUDED.projection_hash,
+        fts_vector = EXCLUDED.fts_vector,
+        updated_at = CASE
+          WHEN rdf_text_fts_pg.backend_version <> EXCLUDED.backend_version
+            OR rdf_text_fts_pg.projection_hash <> EXCLUDED.projection_hash
+          THEN EXCLUDED.updated_at
+          ELSE rdf_text_fts_pg.updated_at
+        END
+    `, [
+      PG_NATIVE_FTS_BACKEND_VERSION,
+      batch.map((row) => row.chunkId),
+      projectionHashes,
+      batch.map((row) => row.heading),
+      batch.map((row) => row.pathText),
+      batch.map((row) => row.content),
+    ]);
+  }
 }
 
 function appendEntitySearchFilter(entities: string[], conditions: string[], params: unknown[]): void {
@@ -1295,13 +1412,13 @@ function appendEntitySearchFilter(entities: string[], conditions: string[], para
   `);
 }
 
-async function insertEntityMentions(
+async function insertEntityMentionRows(
   executor: PostgresRdfSqlExecutor,
   sourceId: number,
-  chunkId: number,
-  entities: RdfTextChunkInput['entities'] | undefined,
+  rows: EntityMentionRow[],
 ): Promise<void> {
-  for (const entity of normalizeEntityMentions(entities)) {
+  for (let offset = 0; offset < rows.length; offset += PG_RDF_TEXT_BATCH_SIZE) {
+    const batch = rows.slice(offset, offset + PG_RDF_TEXT_BATCH_SIZE);
     await executor.exec(`
       INSERT INTO rdf_text_entities (
         entity,
@@ -1316,18 +1433,50 @@ async function insertEntityMentions(
         occurrences,
         updated_at
       )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+      SELECT
+        input.entity,
+        $1::bigint,
+        input.chunk_id,
+        input.predicate,
+        input.label,
+        input.value,
+        input.datatype,
+        input.language,
+        input.policy_role,
+        input.occurrences,
+        now()
+      FROM UNNEST(
+        $2::text[],
+        $3::bigint[],
+        $4::text[],
+        $5::text[],
+        $6::text[],
+        $7::text[],
+        $8::text[],
+        $9::text[],
+        $10::integer[]
+      ) AS input(
+        entity,
+        chunk_id,
+        predicate,
+        label,
+        value,
+        datatype,
+        language,
+        policy_role,
+        occurrences
+      )
     `, [
-      entity.entity,
       sourceId,
-      chunkId,
-      entity.predicate ?? null,
-      entity.label ?? null,
-      entity.value ?? null,
-      entity.datatype ?? null,
-      entity.language ?? null,
-      entity.policyRole ?? null,
-      entity.occurrences,
+      batch.map((row) => row.entity.entity),
+      batch.map((row) => row.chunkId),
+      batch.map((row) => row.entity.predicate ?? null),
+      batch.map((row) => row.entity.label ?? null),
+      batch.map((row) => row.entity.value ?? null),
+      batch.map((row) => row.entity.datatype ?? null),
+      batch.map((row) => row.entity.language ?? null),
+      batch.map((row) => row.entity.policyRole ?? null),
+      batch.map((row) => row.entity.occurrences),
     ]);
   }
 }
