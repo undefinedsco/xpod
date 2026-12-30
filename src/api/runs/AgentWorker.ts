@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
 import { AgentWorkerAnnouncement } from './AgentWorkerAnnouncement';
+import {
+  AGENT_WORKER_GRANT_VERSION, agentWorkerCredentialRef, createAgentWorkerPodAccess, type AgentWorkerLogin,
+} from './AgentWorkerPodAccess';
 import { cancelRun } from './RunCancellation';
 import { loadApprovedNativeAcpReview, readNativeAcpReviewDocument, type NativeAcpReviewDocument } from './ApprovedNativeAcpReview';
 import type { AgentProcessSupervisor } from './AgentProcessSupervisor';
@@ -10,33 +13,23 @@ import { InstalledAcpDevices, nativeAcpDeviceStorageRoot, type LocalAcpInstallat
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
 import { extractAcpWorkerTaskPolicy } from './LocalAcpRunDevice';
 import { PodDocumentChanges } from './PodDocumentChanges';
+import { WorkCopyRepositoryRegistry } from './WorkCopyRepositoryRegistry';
 import type { RunProjectionScope } from './RunProjectionOutbox';
-import { OwnerPodAccess, type TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
+import type { TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
 import { normalizeVerifiedPodRoot, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
-import { SolidSessionFactory } from '../auth/SolidSessionFactory';
 import { PodChatKitStore } from '../chatkit/pod-store';
 import type { StoreContext } from '../chatkit/store';
 import { TaskStatus } from '../tasks/schema';
 import { generateTaskResourceId, hasEndedTaskStatus, taskExecutionDevice, type TaskRecordData } from '../tasks/store';
 import { TaskAuthBindingService } from '../tasks/TaskAuthBinding';
-import { TASK_CREDENTIAL_REF_PREFIX } from '../tasks/TaskCredentialStore';
 import { TaskService } from '../tasks/TaskService';
 
-/** The login's grant is not rotated in place: another login is another binding. */
-export const AGENT_WORKER_GRANT_VERSION = 1;
-/** How many times the executor's reply is read before the task is settled without it. */
-export const REPLY_READ_ATTEMPTS = 3;
+export { AGENT_WORKER_GRANT_VERSION, agentWorkerCredentialRef, type AgentWorkerLogin };
 const EXECUTOR_RETRY_MS = 60_000;
 /** Longer than one pass of the device restoring its scopes, so two reads never fall into the same pass. */
 const REPLY_RETRY_MS = 20_000;
-
-/** The owner's existing CLI login. Its secret is read again for every use and is never stored by the worker. */
-export interface AgentWorkerLogin {
-  issuer: string;
-  webId: string;
-  podIri: string;
-  readCredential(): { clientId: string; clientSecret: string } | undefined;
-}
+/** How many times the executor's reply is read before the task is settled without it. */
+export const REPLY_READ_ATTEMPTS = 3;
 
 export interface AgentWorkerOptions {
   /** Private directory holding the approval file and this worker's own state. */
@@ -60,10 +53,6 @@ interface OpenedDevices {
   tasks: TaskService;
   approvedWorkspaces: NonNullable<LocalAcpInstallation['taskWorkspaces']>;
   announcement: AgentWorkerAnnouncement;
-}
-
-export function agentWorkerCredentialRef(login: Pick<AgentWorkerLogin, 'issuer' | 'webId'>): string {
-  return TASK_CREDENTIAL_REF_PREFIX + createHash('sha256').update(`${login.issuer}\0${login.webId}`).digest('hex').slice(0, 32);
 }
 
 /** The device-side Task created for one offer. The same offer always names the same Task, so taking it twice cannot run it twice. */
@@ -96,27 +85,12 @@ export class AgentWorker {
 
   private constructor(private readonly options: AgentWorkerOptions, private readonly lock: LocalStorageLock) {
     const { login } = options;
-    const podIri = normalizeVerifiedPodRoot(login.podIri);
-    const credentialRef = agentWorkerCredentialRef(login);
-    const lease = (webId: string) => {
-      const credential = webId === login.webId ? login.readCredential() : undefined;
-      return credential && { ...credential, credentialRef, version: AGENT_WORKER_GRANT_VERSION };
-    };
-    this.taskCredentials = {
-      activeFor: async ownerWebId => lease(ownerWebId),
-      forRef: async ({ credentialRef: requested, ownerWebId, version }) =>
-        requested === credentialRef && (version === undefined || version === AGENT_WORKER_GRANT_VERSION) ? lease(ownerWebId) : undefined,
-    };
-    this.resolvePod = async (webId, requested) =>
-      webId === login.webId && (requested === undefined || normalizeVerifiedPodRoot(requested) === podIri) ? podIri : undefined;
-    const podAccess = new OwnerPodAccess({
-      sessions: new SolidSessionFactory({ tokenEndpoint: new URL('.oidc/token', login.issuer).href, publicBaseUrl: login.issuer }),
-      taskCredentials: this.taskCredentials,
-    });
-    this.store = new PodChatKitStore({ podAccess, podBaseUrlResolver: this.resolvePod });
-    this.podFetch = () => podAccess.getPodFetch(login.webId, {
-      podBaseUrl: podIri, taskCredential: { credentialRef, version: AGENT_WORKER_GRANT_VERSION },
-    });
+    const access = createAgentWorkerPodAccess(login);
+    const podIri = access.podIri;
+    this.taskCredentials = access.taskCredentials;
+    this.resolvePod = access.resolvePod;
+    this.store = new PodChatKitStore({ podAccess: access.podAccess, podBaseUrlResolver: this.resolvePod });
+    this.podFetch = access.podFetch;
     this.taskChanges = new PodDocumentChanges({
       topic: new URL('.data/task/index.ttl', podIri).href, podFetch: this.podFetch,
     });
@@ -204,7 +178,8 @@ export class AgentWorker {
     const review = fingerprint === undefined ? undefined : JSON.parse(fingerprint) as NativeAcpReviewDocument;
     const approved = review?.scopes.find(scope => scope.webId === login.webId &&
       normalizeVerifiedPodRoot(scope.podIri) === normalizeVerifiedPodRoot(login.podIri));
-    if (!review || fingerprint === undefined || !approved?.workspaces.length) {
+    const repositories = review ? (await WorkCopyRepositoryRegistry.load(root, review.deviceId)).list() : [];
+    if (!review || fingerprint === undefined || !approved || (!approved.workspaces.length && repositories.length === 0)) {
       throw new Error('No directory is approved for this login. Run: xpod worker allow <directory>');
     }
     const loaded = await loadApprovedNativeAcpReview({

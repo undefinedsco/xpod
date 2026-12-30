@@ -224,6 +224,18 @@ rl.on('line', (line) => {
         });
         return;
       }
+      // Edits the working directory like a coding agent: files, deletions and git commands, from one JSON line.
+      if (text.startsWith('fixture-edit:')) {
+        const spec = JSON.parse(text.slice('fixture-edit:'.length).split('\n')[0]);
+        for (const [file, content] of Object.entries(spec.write || {})) {
+          fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+          fs.writeFileSync(file, content);
+        }
+        for (const file of spec.remove || []) fs.rmSync(file, { force: true });
+        for (const args of spec.git || []) {
+          require('node:child_process').execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', ...args], { stdio: 'ignore' });
+        }
+      }
       if (text.startsWith('fixture-fs-boundary-probe')) {
         if (probeDir) {
           startFsBoundaryProbe(id, sessionId);
