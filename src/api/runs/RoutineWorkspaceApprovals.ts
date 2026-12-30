@@ -131,7 +131,7 @@ export const ROUTINE_WORKSPACE_OPERATIONS = {
   /** `xpod` subcommands a Run uses to claim, dispatch and report; they reach only the Run's control relay. */
   controlCommands: [ [ 'superagent' ], [ 'task', 'dispatch' ], [ 'report', 'submit' ] ],
   /** Options that would point the `xpod` command somewhere other than this Run's own scope. */
-  controlRedirectOptions: [ '--url', '--pod-url', '--workspace' ],
+  controlRedirectOptions: [ '--url', '--pod-url', '--workspace', '--repository' ],
   /**
    * Hard limits named for the owner when a request is not routine. They only
    * label why it needs a decision; they never make anything routine.

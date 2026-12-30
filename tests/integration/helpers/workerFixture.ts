@@ -2,11 +2,11 @@ import { execFileSync } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, realpath, writeFile } from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import path from 'node:path';
-import { vi } from 'vitest';
+import { vi, type Mock } from 'vitest';
 import { saveCredentials } from '../../../packages/xpod-client/src/credentials-store';
 import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
 import { AgentWorker, offeredTaskExecutionKey } from '../../../src/api/runs/AgentWorker';
-import type { AgentProcessPolicy } from '../../../src/api/runs/AgentProcessSupervisor';
+import type { AgentProcessLaunch, AgentProcessPolicy } from '../../../src/api/runs/AgentProcessSupervisor';
 import { runAgentWorkerCommand } from '../../../src/api/runs/AgentWorkerCommand';
 import { readNativeAcpReviewDocument } from '../../../src/api/runs/ApprovedNativeAcpReview';
 import { generateTaskResourceId } from '../../../src/api/tasks/store';
@@ -24,12 +24,12 @@ export interface WorkerFixture {
   session: Awaited<ReturnType<typeof loginWithClientCredentials>>;
   workerRoot: string;
   reports: string[];
-  launch: ReturnType<typeof vi.fn>;
+  launch: Mock<[ AgentProcessPolicy ], Promise<AgentProcessLaunch>>;
   /** Registers the repository with the harness executors pinned to the fixture adapters. */
   registerRepository(source: string, harnesses: FixtureHarness[], extra?: string[]): Promise<string>;
   /** Writes the dispatch SPARQL the CLI builds and returns the task id. */
   patch(body: string): Promise<void>;
-  openWorker(options?: { supervisor?: ConstructorParameters<typeof AgentWorker>[0]['supervisor'] }): Promise<AgentWorker>;
+  openWorker(options?: Partial<Omit<Parameters<typeof AgentWorker.open>[0], 'root' | 'login' | 'report'>>): Promise<AgentWorker>;
   load(id: string): Promise<Awaited<ReturnType<PodChatKitStore['loadTask']>>>;
   executionOf(id: string, deviceId: string): string;
   deviceId(): Promise<string>;
@@ -104,7 +104,8 @@ require(${echo});
     },
     openWorker(options = {}) {
       return AgentWorker.open({
-        root: workerRoot, report: message => reports.push(message), supervisor: options.supervisor ?? { launch }, executorRetryMs: 1_000,
+        executorRetryMs: 1_000, supervisor: { launch }, ...options,
+        root: workerRoot, report: message => reports.push(message),
         login: {
           issuer: stack.baseUrl, webId: owner.webId, podIri: owner.podUrl,
           readCredential: () => ({ clientId: owner.clientId, clientSecret: owner.clientSecret }),

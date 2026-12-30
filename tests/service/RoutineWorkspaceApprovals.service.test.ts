@@ -134,6 +134,8 @@ describe('routine workspace operations', () => {
       'node_modules/.bin/vitest',
       'node_modules/.bin/tsc -p tsconfig.json',
       'xpod task dispatch --url https://example.invalid/ --title x',
+      'xpod task dispatch --repository https://pod.example/.data/repositories/repo-1.ttl --instruction x',
+      'xpod task dispatch --repository=https://pod.example/.data/repositories/repo-1.ttl --instruction x',
       'xpod task cancel t',
       'xpod rdf sparql "DELETE WHERE { ?s ?p ?o }"',
       'ls &&',

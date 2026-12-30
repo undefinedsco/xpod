@@ -200,10 +200,29 @@ rl.on('line', (line) => {
       }
       const sessionId = params && params.sessionId;
       const prompt = params && Array.isArray(params.prompt) ? params.prompt : [];
-      const text = prompt.map((b) => (b && b.type === 'text' ? b.text : '')).join('');
+      let text = prompt.map((b) => (b && b.type === 'text' ? b.text : '')).join('');
       if (text.startsWith('fixture-require-native-restore:') && sessionId !== loadedSession) {
         write({ jsonrpc: '2.0', id, error: { code: -32000, message: 'Expected restored session' } });
         return;
+      }
+      // Edits the working directory like a coding agent: files, deletions and git commands, from one JSON line.
+      // `then` is written after the git commands, `hold` waits for the owner like a permission request and `fail` ends the process abruptly.
+      if (text.startsWith('fixture-edit:')) {
+        const spec = JSON.parse(text.slice('fixture-edit:'.length).split('\n')[0]);
+        const put = (files) => {
+          for (const [file, content] of Object.entries(files || {})) {
+            fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
+            fs.writeFileSync(file, content);
+          }
+        };
+        put(spec.write);
+        for (const file of spec.remove || []) fs.rmSync(file, { force: true });
+        for (const args of spec.git || []) {
+          require('node:child_process').execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', ...args], { stdio: 'ignore' });
+        }
+        put(spec.then);
+        if (spec.fail) process.exit(3);
+        if (spec.hold) text = 'fixture-request-permission: hold';
       }
       if (text.startsWith('fixture-request-permission:') || text.startsWith('fixture-request-command:')) {
         pendingTool = { promptId: id, permissionId: 'native-fixture-permission' };
@@ -223,18 +242,6 @@ rl.on('line', (line) => {
           },
         });
         return;
-      }
-      // Edits the working directory like a coding agent: files, deletions and git commands, from one JSON line.
-      if (text.startsWith('fixture-edit:')) {
-        const spec = JSON.parse(text.slice('fixture-edit:'.length).split('\n')[0]);
-        for (const [file, content] of Object.entries(spec.write || {})) {
-          fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
-          fs.writeFileSync(file, content);
-        }
-        for (const file of spec.remove || []) fs.rmSync(file, { force: true });
-        for (const args of spec.git || []) {
-          require('node:child_process').execFileSync('git', ['-c', 'user.name=fixture', '-c', 'user.email=fixture@example.test', ...args], { stdio: 'ignore' });
-        }
       }
       if (text.startsWith('fixture-fs-boundary-probe')) {
         if (probeDir) {

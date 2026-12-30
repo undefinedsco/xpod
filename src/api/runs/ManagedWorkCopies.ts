@@ -202,6 +202,16 @@ export class ManagedWorkCopies {
     return records.sort((left, right) => left.createdAt - right.createdAt);
   }
 
+  /**
+   * The directory of a copy its task works in: registered, ready or just saved (the task's conversation is
+   * still read from there), and exactly the directory this module created. Anything else gives nothing, so a
+   * name from outside can never lead to another path.
+   */
+  async workingDirectory(copyId: string): Promise<string | undefined> {
+    const record = await this.readRecord(copyId).catch(() => undefined);
+    return record?.state === 'ready' || record?.state === 'changes_saved' ? this.verifiedDirectory(record) : undefined;
+  }
+
   /** Marks a copy as being read or written; a copy in use is never reclaimed. Call the returned function when done. */
   beginUse(copyId: string): () => void {
     this.users.set(copyId, (this.users.get(copyId) ?? 0) + 1);
@@ -382,7 +392,7 @@ export class ManagedWorkCopies {
         throw new WorkCopyError('save_failed', 'The changes could not be saved as a branch, so the copy was kept', copyId);
       }
     } finally {
-      await this.removeTrash(holder).catch(error => logger.warn(`Work copy save cleanup failed: ${String(error)}`));
+      if (await exists(holder)) await this.removeTrash(holder).catch(error => logger.warn(`Work copy save cleanup failed: ${String(error)}`));
     }
   }
 
@@ -919,6 +929,10 @@ async function fingerprintFiles(directory: string, paths: string[]): Promise<str
   };
   for (const relative of paths) await visit(relative.replace(/\/$/u, ''));
   return result;
+}
+
+export function workCopyIdFor(taskId: string, key: string): string {
+  return copyIdFor(taskId, key);
 }
 
 function copyIdFor(taskId: string, key: string): string {

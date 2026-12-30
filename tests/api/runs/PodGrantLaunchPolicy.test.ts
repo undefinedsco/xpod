@@ -33,7 +33,7 @@ describe.skipIf(process.platform === 'win32').each(HARNESSES)('Pod grants and th
 
   /** One turn that asks to run `command`; reports whether the owner was asked and whether the command ran. */
   async function turn(input: {
-    command: string; routine?: RoutineWorkspaceScope; rows?: unknown[] | Error | 'hang'; uncertified?: boolean; withGrantStore?: boolean;
+    command: string; routine?: RoutineWorkspaceScope; repository?: string; rows?: unknown[] | Error | 'hang'; uncertified?: boolean; withGrantStore?: boolean;
   }) {
     const workdir = path.join(root, 'workspace');
     fs.mkdirSync(workdir, { recursive: true });
@@ -52,7 +52,7 @@ describe.skipIf(process.platform === 'win32').each(HARNESSES)('Pod grants and th
       storageRoot: path.join(root, 'private'),
       // The same reviewed fixture client stands in for each harness: the policy must not care which one it is.
       executors: [{ ...fixture, id: harness, probe: async (...args) => ({ ...(await fixture.probe(...args)), id: harness }) }],
-      resolveWorkspace: async () => ({ workdir, ...(input.routine && { routine: input.routine }) }),
+      resolveWorkspace: async () => ({ workdir, ...(input.routine && { routine: input.routine }), ...(input.repository && { repository: input.repository }) }),
       resolveContext: async () => context,
       supervisor: { launch },
       ...(input.withGrantStore === false ? {} : { podGrants: { listAutonomyGrants } }),
@@ -83,6 +83,21 @@ describe.skipIf(process.platform === 'win32').each(HARNESSES)('Pod grants and th
 
   it('asks when the owner declared a device ceiling but the Pod holds no grant', async () => {
     expect(await turn({ command: status, routine, rows: [] })).toMatchObject({ asked: 1, ran: false });
+  });
+
+  const repository = `${scope.podIri}.data/repositories/repo-1.ttl`;
+
+  it('judges a task of a repository by the grant for the repository', async () => {
+    expect(await turn({ command: status, routine, repository, rows: [ grant({ target: repository }) ] })).toMatchObject({ asked: 0, ran: true, reads: 1 });
+  });
+
+  it('does not take a grant for the workspace of a copy as a grant for its repository', async () => {
+    expect(await turn({ command: status, routine, repository, rows: [ grant() ] })).toMatchObject({ asked: 1, ran: false });
+  });
+
+  it('asks when the repository holds a deny beside the allow', async () => {
+    const rows = [ grant({ target: repository }), grant({ iri: 'g2', target: repository, effect: 'deny' }) ];
+    expect(await turn({ command: status, routine, repository, rows })).toMatchObject({ asked: 1, ran: false });
   });
 
   it('asks when the Pod grants it but the device declared no ceiling', async () => {

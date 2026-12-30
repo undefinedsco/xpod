@@ -184,6 +184,17 @@ function reviewedExecutor(executor: ExecutorApproval, review: DeviceReview) {
   };
 }
 
+/**
+ * Work copies the device itself makes for tasks that name a repository. They are not in the review file: the
+ * owner approved the repository's registration instead, and the directory of a copy is only ever one this
+ * resolver found in its own ledger.
+ */
+export interface ManagedWorkspaceResolver {
+  resolve(input: { workspace: string; executor: AcpRunnerType }): Promise<{ workdir: string; routine?: RoutineWorkspaceScope; repository: string } | undefined>;
+  /** The executors the owner allowed for at least one registered repository. */
+  harnesses(): Promise<readonly string[]>;
+}
+
 /** Read the host's explicit approval. Missing approval leaves optional executors disabled. */
 export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAccess, 'taskCredentials' | 'resolvePod'> & {
   storageRoot: string;
@@ -193,6 +204,8 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
    * ceiling: without this source every request still reaches the owner.
    */
   podGrants?: ReviewOptions['podGrants'];
+  /** Where the directory of a work copy comes from. A copy is approved only for a reviewed executor the repository allows. */
+  managedWorkspaces?: ManagedWorkspaceResolver;
 }): Promise<ReviewOptions | undefined> {
   const raw = await readReview(input.storageRoot);
   if (!raw) return undefined;
@@ -231,16 +244,28 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
       return JSON.stringify(live.routine) === JSON.stringify(entry.routine) ? [ entry ] : [ { ...entry, routine: undefined } ];
     }) ?? [];
   };
+  /** Whether this executor is the one the owner reviewed, unchanged since the review was loaded. */
+  const unchangedExecutor = (executor: AcpRunnerType, current: DeviceReview) => {
+    const prior = approved.executors.get(executor);
+    const live = current.executors.get(executor);
+    return Boolean(prior && live && JSON.stringify(prior) === JSON.stringify(live));
+  };
   const approvedWorkspace = async ({ scope, workspace, executor, signal }: {
     scope: RunProjectionScope; workspace: string; executor: AcpRunnerType; signal: AbortSignal;
-  }) => {
+  }): Promise<{ workdir: string; routine?: RoutineWorkspaceScope; account?: string; repository?: string } | undefined> => {
     const current = await readCurrent(signal);
     const approval = current && activeWorkspaces(scope, executor, current).find(entry => entry.uri === workspace);
     const workdir = await resolveApprovedWorkdir(input.storageRoot, approval);
     signal.throwIfAborted();
-    return workdir ? {
-      workdir, ...(approval?.routine && { routine: approval.routine }), ...(approval?.account && { account: approval.account }),
-    } : undefined;
+    if (workdir) {
+      return {
+        workdir, ...(approval?.routine && { routine: approval.routine }), ...(approval?.account && { account: approval.account }),
+      };
+    }
+    if (!current || !input.managedWorkspaces || !matchScope(scope, current) || !unchangedExecutor(executor, current)) return undefined;
+    const copy = await input.managedWorkspaces.resolve({ workspace, executor });
+    signal.throwIfAborted();
+    return copy && { workdir: copy.workdir, repository: copy.repository, ...(copy.routine && { routine: copy.routine }) };
   };
 
   return {
@@ -254,7 +279,11 @@ export async function loadApprovedNativeAcpReview(input: Pick<LocalDevicePodAcce
     },
     async enabledExecutors(scope, signal) {
       const review = await readCurrent(signal);
-      return review ? [...approved.executors.keys()].filter(executor => activeWorkspaces(scope, executor, review).length > 0) : [];
+      if (!review) return [];
+      const repositories = new Set(await input.managedWorkspaces?.harnesses() ?? []);
+      signal.throwIfAborted();
+      return [...approved.executors.keys()].filter(executor => activeWorkspaces(scope, executor, review).length > 0 ||
+        (repositories.has(executor) && Boolean(matchScope(scope, review)) && unchangedExecutor(executor, review)));
     },
     async taskWorkspaces(scope, signal) {
       const review = await readCurrent(signal);
