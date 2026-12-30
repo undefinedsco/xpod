@@ -23,11 +23,16 @@ if [ -n "${2:-}" ]; then
   allow_empty=(--passWithNoTests)
 fi
 slow_filters=(tests/storage/rdf/PostgresRdf tests/runtime/XpodRuntime.integration.test.ts)
+approval_suite=tests/integration/PodRunApprovalDelivery.integration.test.ts
 # vitest takes a single --exclude, so the globs are joined into one brace pattern.
-slow_excludes='tests/storage/rdf/PostgresRdf*,tests/runtime/XpodRuntime.integration.test.ts'
+slow_excludes="tests/storage/rdf/PostgresRdf*,tests/runtime/XpodRuntime.integration.test.ts,${approval_suite}"
 
 if [ "$mode" = slow ]; then
-  exec bun run test:run "${slow_filters[@]}"
+  # The approval suite takes the shared runtime start lock, so isolate it and still require both gates.
+  slow_status=0
+  bun run test:run "$approval_suite" || slow_status=$?
+  bun run test:run "${slow_filters[@]}" || slow_status=$?
+  exit "$slow_status"
 fi
 [ "$mode" = main ] || { echo "unknown mode: $mode" >&2; exit 64; }
 
