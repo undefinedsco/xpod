@@ -37,6 +37,7 @@ export interface HostSessionCatalogEntry {
   resumable: boolean;
   canTakeover: boolean;
   canFork: boolean;
+  canContinueWhileActive?: boolean;
   executorId?: string;
   messageCount: number;
   lastMessagePreview?: string;

@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { authenticatedFetch } from '../solid-auth.js';
+import { defaultContinuationQueue, type PerSessionContinuationQueue } from './continue-queue.js';
 import {
   createDefaultContinuationRegistry,
   defaultPiSessionRoots,
@@ -117,6 +118,7 @@ export interface HostSessionContinueWorkerOptions {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   continuationRegistry?: HostHarnessContinuationRegistry;
+  queue?: PerSessionContinuationQueue;
   scannerRegistry?: HostHarnessScannerRegistry;
   homeDir?: string;
   allowedSessionRoots?: readonly string[];
@@ -318,6 +320,7 @@ export async function runHostSessionContinueWorkerLoop(
   const registry = options.continuationRegistry ?? createDefaultContinuationRegistry({
     allowedSessionRoots,
   });
+  const continuationQueue = options.queue ?? defaultContinuationQueue;
 
   const stats: HostSessionContinueWorkerStats = {
     polls: 0,
@@ -362,6 +365,7 @@ export async function runHostSessionContinueWorkerLoop(
       peerManager = new HostWebRtcPeerManager({
         scannerRegistry: options.scannerRegistry,
         continuationRegistry: registry,
+        queue: continuationQueue,
         homeDir: options.homeDir,
         allowedSessionRoots,
         runner: options.runner,
@@ -446,7 +450,7 @@ export async function runHostSessionContinueWorkerLoop(
     });
 
     let outcome:
-      | { ok: true; replyText: string; newNativeSessionId?: string; model?: string }
+      | { ok: true; replyText: string; newNativeSessionId?: string; model?: string; queued?: boolean; queuedMessageId?: string }
       | { ok: true; messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
       | { ok: true; answer: WebRtcSessionDescriptionPayload }
       | {
@@ -537,6 +541,7 @@ export async function runHostSessionContinueWorkerLoop(
           allowedSessionRoots: req.harnessId === 'pi' ? allowedSessionRoots : undefined,
           timeoutMs: options.timeoutMs,
           registry,
+          queue: continuationQueue,
           runner: options.runner,
         });
 
@@ -546,6 +551,8 @@ export async function runHostSessionContinueWorkerLoop(
             replyText: redactSecrets(execResult.replyText),
             ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
             ...(execResult.model ? { model: execResult.model } : {}),
+            ...(execResult.queued ? { queued: true } : {}),
+            ...(execResult.queuedMessageId ? { queuedMessageId: execResult.queuedMessageId } : {}),
           };
         } else if (execResult.code === 'session_busy' && 'capabilities' in execResult) {
           outcome = {
@@ -652,6 +659,7 @@ export async function runHostSessionContinueWorkerLoop(
         listenAddress: options.directListen,
         scannerRegistry: options.scannerRegistry,
         continuationRegistry: registry,
+        queue: continuationQueue,
         homeDir: options.homeDir,
         allowedSessionRoots,
         runner: options.runner,

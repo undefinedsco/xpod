@@ -1,3 +1,4 @@
+import { defaultContinuationQueue, type PerSessionContinuationQueue } from './continue-queue.js';
 import {
   createDefaultContinuationRegistry,
   defaultPiSessionRoots,
@@ -6,6 +7,7 @@ import {
   type ContinueCommandRunner,
   type ContinueMode,
   type HostHarnessContinuationRegistry,
+  type HostSessionActionCapabilities,
 } from './continue.js';
 import { redactSecrets } from './redaction.js';
 import type { HostHarnessScannerRegistry } from './registry.js';
@@ -19,7 +21,14 @@ export type HostRpcResult =
     ok: true;
     result:
       | { messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
-      | { replyText: string; newNativeSessionId?: string; model?: string; cwd?: string };
+      | {
+        replyText: string;
+        newNativeSessionId?: string;
+        model?: string;
+        cwd?: string;
+        queued?: boolean;
+        queuedMessageId?: string;
+      };
   }
   | {
     ok: false;
@@ -28,13 +37,14 @@ export type HostRpcResult =
       message: string;
       sessionStatus?: 'active';
       suggestion?: 'fork_or_wait';
-      capabilities?: { canTakeover: boolean; canFork: boolean };
+      capabilities?: HostSessionActionCapabilities;
     };
   };
 
 export interface HostRpcExecutorOptions {
   scannerRegistry?: HostHarnessScannerRegistry;
   continuationRegistry?: HostHarnessContinuationRegistry;
+  queue?: PerSessionContinuationQueue;
   homeDir?: string;
   allowedSessionRoots?: readonly string[];
   runner?: ContinueCommandRunner;
@@ -118,6 +128,7 @@ export async function executeHostRpc(
         allowedSessionRoots: harnessId === 'pi' ? allowedSessionRoots : undefined,
         timeoutMs: options.timeoutMs,
         registry,
+        queue: options.queue ?? defaultContinuationQueue,
         runner: options.runner,
       });
       if (execResult.ok) {
@@ -127,6 +138,8 @@ export async function executeHostRpc(
             replyText: redactSecrets(execResult.replyText),
             ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
             ...(execResult.model ? { model: execResult.model } : {}),
+            ...(execResult.queued ? { queued: true } : {}),
+            ...(execResult.queuedMessageId ? { queuedMessageId: execResult.queuedMessageId } : {}),
           },
         };
       }

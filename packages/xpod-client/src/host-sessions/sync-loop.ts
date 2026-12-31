@@ -3,6 +3,12 @@ import { watch as fsWatch, type FSWatcher } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import {
+  createDefaultContinuationRegistry,
+  resolveEffectiveHostSessionCapabilities,
+  type HostHarnessContinuationRegistry,
+  type HostSessionCapabilities,
+} from './continue.js';
 import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
 import type { HostHarnessSessionSummary, HostHarnessSyncBatch } from './types.js';
@@ -46,6 +52,7 @@ export interface HostSessionSyncLoopOptions {
   auth?: HostSessionWorkerAuth;
   getAuthHeaders?: () => Promise<Record<string, string>>;
   registry?: HostHarnessScannerRegistry;
+  continuationRegistry?: HostHarnessContinuationRegistry;
   homeDir?: string;
   cwd?: string;
   harnessIds?: string[];
@@ -101,9 +108,15 @@ function deriveHostIdForSync(hostname: string): string {
 }
 
 export function sessionSyncFingerprint(
-  session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'> & { title?: string },
+  session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'> & {
+    title?: string;
+    canContinueWhileActive?: boolean;
+  },
 ): string {
-  return `${session.nativeSessionId}\0${session.updatedAt}\0${session.messageCount}\0${session.title ?? ''}`;
+  const base = `${session.nativeSessionId}\0${session.updatedAt}\0${session.messageCount}\0${session.title ?? ''}`;
+  return typeof session.canContinueWhileActive === 'boolean'
+    ? `${base}\0${session.canContinueWhileActive ? '1' : '0'}`
+    : base;
 }
 
 export function sessionSyncFingerprintKey(
@@ -280,6 +293,7 @@ export async function runHostSessionSyncLoop(
   }
 
   const registry = options.registry ?? createDefaultScannerRegistry();
+  const continuationRegistry = options.continuationRegistry ?? createDefaultContinuationRegistry();
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleepImpl = options.sleepImpl ?? defaultSleep;
   const nowImpl = options.nowImpl ?? (() => new Date());
@@ -345,11 +359,36 @@ export async function runHostSessionSyncLoop(
 
       if (options.signal?.aborted) break;
 
-      scannedCount = scanned.length;
+      const capabilityCache = new Map<string, Promise<HostSessionCapabilities>>();
+      const resolveSessionCapabilities = async (session: HostHarnessSessionSummary): Promise<HostSessionCapabilities | undefined> => {
+        const adapter = continuationRegistry.get(session.harnessId);
+        if (!adapter || (!adapter.resolveCapabilities && !adapter.probeRuntimeCapabilities)) {
+          return undefined;
+        }
+        const cacheKey = `${session.harnessId}\0${session.sourcePath ?? ''}`;
+        let pending = capabilityCache.get(cacheKey);
+        if (!pending) {
+          pending = resolveEffectiveHostSessionCapabilities(adapter, { sourcePath: session.sourcePath });
+          capabilityCache.set(cacheKey, pending);
+        }
+        return pending;
+      };
+
+      const enriched: HostHarnessSessionSummary[] = await Promise.all(
+        scanned.map(async (session) => {
+          const caps = await resolveSessionCapabilities(session);
+          if (typeof caps?.canContinueWhileActive === 'boolean') {
+            return { ...session, canContinueWhileActive: caps.canContinueWhileActive };
+          }
+          return session;
+        }),
+      );
+
+      scannedCount = enriched.length;
       stats.scanned += scannedCount;
       const changed: HostHarnessSessionSummary[] = [];
 
-      for (const session of scanned) {
+      for (const session of enriched) {
         const key = sessionSyncFingerprintKey(session);
         const fp = sessionSyncFingerprint(session);
         if (fingerprints.get(key) === fp) {

@@ -891,4 +891,69 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
       }
     }
   });
+
+  it('forwards active resume when canContinueWhileActive is true and returns 200 delivery=queued without persisting a fake reply', async () => {
+    const fixedNow = new Date('2026-12-30T10:00:00.000Z');
+    const capturedExec: HostSessionContinuationRequest[] = [];
+    const pod = createInMemorySolidPod({
+      now: () => fixedNow,
+      executor: {
+        continueSession: async (req) => {
+          capturedExec.push(req);
+          return {
+            replyText: '',
+            newNativeSessionId: req.nativeSessionId,
+            queued: true,
+            queuedMessageId: 'msg-pod-queued-1',
+          };
+        },
+      },
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { service: pod.syncService, continueService: pod.continueService });
+    const handler = routes.get('POST /api/host-sessions/:threadId/continue')!;
+
+    await pod.syncService.syncBatch(context, {
+      hostId: 'host_codex',
+      deviceId: 'dev_codex',
+      syncedAt: '2026-12-30T09:59:58.000Z',
+      sessions: [
+        {
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          nativeSessionId: 'cx-active-svc-1',
+          title: 'Active Codex thread',
+          status: 'active',
+          resumable: true,
+          canContinueWhileActive: true,
+          createdAt: '2026-12-30T09:50:00.000Z',
+          updatedAt: '2026-12-30T09:59:58.000Z',
+          messageCount: 1,
+          messages: [{ key: 'm1', role: 'user', content: 'Initial', createdAt: '2026-12-30T09:50:00.000Z' }],
+        },
+      ],
+    });
+    const threadLocalId = hostHarnessThreadLocalId('dev_codex', 'codex', 'cx-active-svc-1');
+
+    const res = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${threadLocalId}/continue`,
+      params: { threadId: threadLocalId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'Queued turn', mode: 'resume' },
+    });
+    expect(res.status).toBe(200);
+    expect(res.json.ok).toBe(true);
+    expect(res.json.delivery).toBe('queued');
+    expect(res.json.queued).toBe(true);
+    expect(res.json.queuedMessageId).toBe('msg-pod-queued-1');
+    expect(res.json.replyText).toBe('');
+    expect(res.json.sessionKey).toBe(threadLocalId);
+    expect(res.json.nativeSessionId).toBe('cx-active-svc-1');
+    expect(res.json.mode).toBe('resume');
+    expect(capturedExec).toHaveLength(1);
+    // No fake assistant "(no output)" turn persisted
+    expect(pod.store.getQuads(null, DataFactory.namedNode(RDF_TYPE), DataFactory.namedNode(messageResource.config.type), null)).toHaveLength(1);
+  });
 });

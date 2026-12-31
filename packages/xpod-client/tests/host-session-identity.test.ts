@@ -8,7 +8,7 @@ const reply = JSON.stringify({ type: 'item.completed', item: { type: 'agent_mess
 function runnerFor(threadId?: string): ContinueCommandRunner {
   return async (input) => {
     expect(input.executable).toBe('codex');
-    expect(input.args).toEqual(['exec', 'resume', originalId, 'fixture prompt', '--json']);
+    expect(input.args).toEqual(['exec', 'resume', originalId, '--json', '--', 'fixture prompt']);
     return {
       exitCode: 0,
       stdout: [threadId ? JSON.stringify({ type: 'thread.started', thread_id: threadId }) : '', reply].join('\n'),
