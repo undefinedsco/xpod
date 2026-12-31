@@ -50,6 +50,7 @@ export {
   HOST_SESSIONS_SYNC_PATH,
   HostHarnessContinuationRegistry,
   HostHarnessScannerRegistry,
+  isClaudeRemoteControlBridgeSource,
   isPathInsideRoots,
   MAX_NATIVE_SESSION_ID_LENGTH,
   MAX_WORKER_WAIT_SECONDS,
