@@ -153,14 +153,14 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
         ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
       };
     }
-    if (obj.code === 'execution_failed') {
+    if (obj.code === 'execution_failed' || obj.code === 'invalid_request' || obj.code === 'create_unsupported') {
       return {
         ok: false,
-        code: 'execution_failed',
+        code: obj.code,
         ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
       };
     }
-    throw Object.assign(new Error('outcome.code must be "session_busy" or "execution_failed"'), { statusCode: 400 });
+    throw Object.assign(new Error('outcome.code must be "session_busy", "invalid_request", "create_unsupported", or "execution_failed"'), { statusCode: 400 });
   }
   throw Object.assign(new Error('outcome.ok must be a boolean'), { statusCode: 400 });
 }
@@ -277,6 +277,33 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
 
   if (options.dataPlane) {
     const dataPlane = options.dataPlane;
+    server.post('/api/host-sessions/start', guarded(async (request, context) => {
+      const buffers = await readBoundedRequestBody(
+        request,
+        MAX_CONTINUE_BODY_BYTES,
+        'Host session start payload exceeds maximum size',
+      );
+      const rawText = Buffer.concat(buffers).toString('utf8');
+      let parsed: unknown;
+      try {
+        parsed = rawText ? JSON.parse(rawText) : undefined;
+      } catch {
+        throw Object.assign(new Error('Request body must be valid JSON'), { statusCode: 400 });
+      }
+      const deviceId = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        && typeof (parsed as Record<string, unknown>).deviceId === 'string'
+        ? ((parsed as Record<string, unknown>).deviceId as string).trim()
+        : '';
+      const hasOwnedDirectEndpoint = Boolean(
+        deviceId
+        && isSolidAuth(context.auth)
+        && options.directEndpoints?.isOwnedBy(deviceId, context.auth.webId),
+      );
+      return {
+        ...(await dataPlane.startSession(context, parsed, { hasOwnedDirectEndpoint })),
+        headers: { 'Cache-Control': 'no-store' },
+      };
+    }));
     server.get('/api/host-sessions/:sessionKey/messages', guarded(async (request, context, params) => {
       const url = new URL(request.url ?? '', 'http://localhost');
       const afterCursor = url.searchParams.get('after') ?? undefined;

@@ -43,10 +43,18 @@ export interface HostSessionReadMessagesResult {
   transportId: string;
 }
 
+export interface HostSessionHarnessCapability {
+  harnessId: string;
+  harnessName: string;
+  supportsCreate: boolean;
+}
+
 export interface HostSessionDataPlaneOptions {
   catalog: HostSessionCatalogStore;
   router: HostTransportRouter;
   continuationRegistry?: HostHarnessContinuationRegistry;
+  /** Optional authoritative device ownership resolver (required for fail-closed cloud ownership checks). */
+  ownedDeviceIds?: (webId: string) => Promise<string[]>;
   activeWithinSeconds?: number;
   now?: () => Date;
   defaultReadTimeoutMs?: number;
@@ -62,6 +70,13 @@ const DEFAULT_READ_MESSAGES_LIMIT = 50;
 const MAX_READ_MESSAGES_LIMIT = 200;
 const DEFAULT_READ_TIMEOUT_MS = 10_000;
 const DEFAULT_CONTINUE_TIMEOUT_MS = 25_000;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
+
+function isValidAbsoluteCwd(raw: string): boolean {
+  return Boolean(raw)
+    && !CONTROL_CHAR_RE.test(raw)
+    && (raw.startsWith('/') || /^[a-zA-Z]:[\\/]/u.test(raw));
+}
 
 function requireOwner(context: HostSessionSyncContext): { ownerWebId: string; podUrl: string } {
   if (!isSolidAuth(context.auth)) {
@@ -110,6 +125,7 @@ export class HostSessionDataPlane {
   private readonly catalog: HostSessionCatalogStore;
   private readonly router: HostTransportRouter;
   private readonly continuationRegistry: HostHarnessContinuationRegistry;
+  private readonly ownedDeviceIds?: (webId: string) => Promise<string[]>;
   private readonly activeWithinSeconds: number;
   private readonly now: () => Date;
   private readonly defaultReadTimeoutMs: number;
@@ -119,10 +135,28 @@ export class HostSessionDataPlane {
     this.catalog = options.catalog;
     this.router = options.router;
     this.continuationRegistry = options.continuationRegistry ?? createDefaultContinuationRegistry();
+    this.ownedDeviceIds = options.ownedDeviceIds;
     this.activeWithinSeconds = Math.max(1, options.activeWithinSeconds ?? 30);
     this.now = options.now ?? (() => new Date());
     this.defaultReadTimeoutMs = Math.max(100, options.defaultReadTimeoutMs ?? DEFAULT_READ_TIMEOUT_MS);
     this.defaultContinueTimeoutMs = Math.max(0, options.defaultContinueTimeoutMs ?? DEFAULT_CONTINUE_TIMEOUT_MS);
+  }
+
+  public listHarnesses(): HostSessionHarnessCapability[] {
+    return this.continuationRegistry.list().map((adapter) => ({
+      harnessId: adapter.harnessId,
+      harnessName: adapter.displayName ?? adapter.harnessId,
+      supportsCreate: adapter.supportsCreate === true,
+    }));
+  }
+
+  private async isDeviceOwnedBy(ownerWebId: string, deviceId: string): Promise<boolean> {
+    if (this.ownedDeviceIds) {
+      const owned = await this.ownedDeviceIds(ownerWebId);
+      return owned.includes(deviceId);
+    }
+    const existing = await this.catalog.list(ownerWebId, { device: deviceId, limit: 1 });
+    return existing.length > 0;
   }
 
   public async syncCatalog(
@@ -189,12 +223,18 @@ export class HostSessionDataPlane {
   public async listSessions(
     context: HostSessionSyncContext,
     filter?: HostSessionCatalogFilter,
-  ): Promise<{ podUrl: string; storage: 'catalog'; sessions: Array<HostSessionCatalogEntry & { deviceOnline: boolean }> }> {
+  ): Promise<{
+    podUrl: string;
+    storage: 'catalog';
+    harnesses: HostSessionHarnessCapability[];
+    sessions: Array<HostSessionCatalogEntry & { deviceOnline: boolean }>;
+  }> {
     const { ownerWebId, podUrl } = requireOwner(context);
     const entries = await this.catalog.list(ownerWebId, filter);
     return {
       podUrl,
       storage: 'catalog',
+      harnesses: this.listHarnesses(),
       sessions: entries.map((entry) => ({
         ...entry,
         deviceOnline: this.router.isDeviceOnline(entry.deviceId),
@@ -488,6 +528,205 @@ export class HostSessionDataPlane {
             message: error.message,
             sessionKey: entry.sessionKey,
             deviceId: entry.deviceId,
+            deviceOnline: false,
+          },
+        };
+      }
+      if (error instanceof HostRpcDomainError) {
+        return {
+          statusCode: error.statusCode,
+          payload: {
+            error: error.code,
+            message: error.message,
+            ...(error.payload ?? {}),
+          },
+        };
+      }
+      throw error;
+    }
+  }
+
+  public async startSession(
+    context: HostSessionSyncContext,
+    rawInput: unknown,
+    options: { hasOwnedDirectEndpoint?: boolean } = {},
+  ): Promise<HostSessionDataPlaneHttpResult> {
+    const { ownerWebId, podUrl } = requireOwner(context);
+    if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+      throw Object.assign(new Error('Request body must be a JSON object'), { statusCode: 400 });
+    }
+    const input = rawInput as Record<string, unknown>;
+    const deviceId = typeof input.deviceId === 'string' ? input.deviceId.trim() : '';
+    if (!deviceId || deviceId.length > 128) {
+      return {
+        statusCode: 400,
+        payload: { error: 'invalid_request', message: 'deviceId must be a non-empty string up to 128 characters' },
+      };
+    }
+    const harnessId = typeof input.harnessId === 'string' ? input.harnessId.trim().toLowerCase() : '';
+    if (!harnessId) {
+      return {
+        statusCode: 400,
+        payload: { error: 'invalid_request', message: 'harnessId must be a non-empty string' },
+      };
+    }
+    const rawCwd = typeof input.cwd === 'string' ? input.cwd : '';
+    if (!rawCwd || CONTROL_CHAR_RE.test(rawCwd) || !isValidAbsoluteCwd(rawCwd.trim())) {
+      return {
+        statusCode: 400,
+        payload: { error: 'invalid_request', message: 'cwd must be a non-empty absolute directory path without control characters' },
+      };
+    }
+    const cwd = rawCwd.trim();
+    const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
+    if (!prompt) {
+      return {
+        statusCode: 400,
+        payload: { error: 'invalid_request', message: 'prompt must be a non-empty string' },
+      };
+    }
+    const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+    const waitMs = typeof input.waitMs === 'number' && Number.isFinite(input.waitMs) && input.waitMs >= 0
+      ? Math.floor(input.waitMs)
+      : this.defaultContinueTimeoutMs;
+
+    const ownsDevice = await this.isDeviceOwnedBy(ownerWebId, deviceId)
+      || (!this.ownedDeviceIds && options.hasOwnedDirectEndpoint === true);
+    if (!ownsDevice) {
+      return {
+        statusCode: 403,
+        payload: { error: 'forbidden', message: 'Device does not belong to authenticated owner' },
+      };
+    }
+
+    const adapter = this.continuationRegistry.get(harnessId);
+    if (!adapter || adapter.supportsCreate !== true) {
+      return {
+        statusCode: 400,
+        payload: {
+          error: 'create_unsupported',
+          message: `Creating a new session is not supported for harness "${harnessId}"`,
+        },
+      };
+    }
+    const harnessName = adapter.displayName ?? harnessId;
+    const existingDeviceEntries = await this.catalog.list(ownerWebId, { device: deviceId, limit: 1 });
+    const existingDevice = existingDeviceEntries[0];
+    const pendingKey = `hs_start_${randomBytes(6).toString('hex')}`;
+
+    try {
+      const routed = await this.router.invoke<Record<string, unknown>, Record<string, unknown>>(
+        {
+          ownerWebId,
+          podUrl: existingDevice?.podUrl ?? podUrl,
+          deviceId,
+          directUrl: existingDevice?.directUrl,
+        },
+        'start',
+        {
+          threadId: pendingKey,
+          threadIri: `host-session://${deviceId}/${harnessId}/${pendingKey}`,
+          chatIri: `host-session://${deviceId}/${harnessId}`,
+          harnessId,
+          harnessName,
+          nativeSessionId: pendingKey,
+          deviceId,
+          hostId: existingDevice?.hostId ?? deviceId,
+          cwd,
+          prompt: sanitizeHostSessionText(prompt, 4_000),
+          ...(model ? { model } : {}),
+        },
+        { timeoutMs: waitMs },
+      );
+
+      if (routed.result.status === 'queued') {
+        const jobId = typeof routed.result.jobId === 'string' ? routed.result.jobId : '';
+        const pollPath = typeof routed.result.pollPath === 'string'
+          ? routed.result.pollPath
+          : (jobId ? `/api/host-sessions/jobs/${jobId}` : undefined);
+        return {
+          statusCode: 202,
+          payload: {
+            ...routed.result,
+            ...(pollPath ? { pollUrl: pollPath, pollPath } : {}),
+            deviceId,
+            harnessId,
+            harnessName,
+            cwd,
+            transportId: routed.transportId,
+          },
+        };
+      }
+
+      const rawNativeId = typeof routed.result.newNativeSessionId === 'string'
+        ? routed.result.newNativeSessionId.trim()
+        : '';
+      const resolvedCwd = typeof routed.result.cwd === 'string' && routed.result.cwd.trim()
+        ? routed.result.cwd.trim()
+        : cwd;
+      const replyText = typeof routed.result.replyText === 'string' ? routed.result.replyText : '';
+      const resolvedModel = typeof routed.result.model === 'string' && routed.result.model.trim()
+        ? routed.result.model.trim()
+        : model;
+
+      let sessionKey: string | undefined;
+      if (rawNativeId) {
+        sessionKey = deriveHostSessionCatalogKey(deviceId, harnessId, rawNativeId);
+        const nowIso = this.now().toISOString();
+        await this.catalog.upsertBatch(ownerWebId, [{
+          sessionKey,
+          ownerWebId,
+          podUrl: existingDevice?.podUrl ?? podUrl,
+          harnessId,
+          harnessName,
+          nativeSessionId: rawNativeId,
+          title: sanitizeHostSessionText(prompt, 80) || harnessName,
+          deviceId,
+          hostId: existingDevice?.hostId ?? deviceId,
+          hostName: existingDevice?.hostName ?? deviceId,
+          cwd: resolvedCwd,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          ...(existingDevice?.directUrl ? { directUrl: existingDevice.directUrl } : {}),
+          status: 'completed',
+          sessionStatus: 'completed',
+          resumable: adapter.supportsResume === true,
+          canTakeover: adapter.supportsTakeover === true,
+          canFork: true,
+          ...(adapter.executorId ? { executorId: adapter.executorId } : {}),
+          messageCount: replyText ? 2 : 1,
+          ...(replyText ? { lastMessagePreview: sanitizeHostSessionText(replyText, 240) } : {}),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          syncedAt: nowIso,
+          surfaceRole: 'worker',
+          hideableAsWorker: true,
+          source: 'host-harness',
+        }]);
+      }
+
+      return {
+        statusCode: 200,
+        payload: {
+          ok: true,
+          ...(sessionKey ? { sessionKey } : {}),
+          harnessId,
+          harnessName,
+          ...(rawNativeId ? { nativeSessionId: rawNativeId } : {}),
+          deviceId,
+          cwd: resolvedCwd,
+          replyText,
+          ...(resolvedModel ? { model: resolvedModel } : {}),
+          transportId: routed.transportId,
+        },
+      };
+    } catch (error) {
+      if (error instanceof HostRpcUnreachableError) {
+        return {
+          statusCode: 503,
+          payload: {
+            error: 'device_offline',
+            message: error.message,
+            deviceId,
             deviceOnline: false,
           },
         };

@@ -4,6 +4,7 @@ import {
   createDefaultContinuationRegistry,
   defaultPiSessionRoots,
   executeContinuation,
+  executeCreateSession,
   type ContinueCommandRunner,
   type ContinueMode,
   type HostHarnessContinuationRegistry,
@@ -37,7 +38,7 @@ export type HostSessionWorkerAuth =
   | { type: 'solid'; token: string; podUrl?: string }
   | { type: 'node'; nodeToken: string };
 
-export type HostSessionJobOp = 'continue' | 'read_messages' | 'webrtc_offer';
+export type HostSessionJobOp = 'continue' | 'read_messages' | 'start' | 'webrtc_offer';
 
 export interface ReadMessagesJobRequest {
   threadId: string;
@@ -75,6 +76,7 @@ export interface ClaimedContinuationJob {
     prompt?: string;
     handoffContext?: string;
     cwd?: string;
+    model?: string;
     sourcePath?: string;
     afterCursor?: string;
     limit?: number;
@@ -137,6 +139,8 @@ export interface HostSessionContinueWorkerOptions {
   directUrl?: string;
   /** Optional local listen address for direct HTTP RPC server (default `127.0.0.1:4190`). */
   directListen?: string;
+  /** Optional best-effort callback invoked after a `start` job succeeds (e.g. trigger immediate catalog rescan). */
+  onSessionCreated?: (info: { harnessId: string; nativeSessionId?: string; cwd?: string }) => void | Promise<void>;
 }
 
 function normalizeOrigin(raw: string): string {
@@ -426,9 +430,11 @@ export async function runHostSessionContinueWorkerLoop(
     const req = job.request;
     const op: HostSessionJobOp = job.op === 'read_messages'
       ? 'read_messages'
-      : job.op === 'webrtc_offer'
-        ? 'webrtc_offer'
-        : 'continue';
+      : job.op === 'start'
+        ? 'start'
+        : job.op === 'webrtc_offer'
+          ? 'webrtc_offer'
+          : 'continue';
     const mode: ContinueMode = req.mode ?? 'resume';
     options.onJobEvent?.({
       jobId: job.jobId,
@@ -451,7 +457,7 @@ export async function runHostSessionContinueWorkerLoop(
         suggestion: 'fork_or_wait';
         capabilities: HostSessionActionCapabilities;
       }
-      | { ok: false; code: 'execution_failed'; message: string };
+      | { ok: false; code: 'execution_failed' | 'invalid_request' | 'create_unsupported'; message: string };
 
     try {
       if (op === 'webrtc_offer') {
@@ -467,6 +473,40 @@ export async function runHostSessionContinueWorkerLoop(
           });
           startCandidatePolling(req.signalId);
           outcome = { ok: true, answer };
+        }
+      } else if (op === 'start') {
+        const execResult = await executeCreateSession({
+          harnessId: req.harnessId,
+          prompt: req.prompt ?? '',
+          cwd: req.cwd ?? '',
+          ...(req.model !== undefined ? { model: req.model } : {}),
+          timeoutMs: options.timeoutMs,
+          registry,
+          runner: options.runner,
+        });
+        if (execResult.ok) {
+          outcome = {
+            ok: true,
+            replyText: redactSecrets(execResult.replyText),
+            ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
+            ...(execResult.model ? { model: execResult.model } : {}),
+          };
+          if (options.onSessionCreated) {
+            void Promise.resolve(options.onSessionCreated({
+              harnessId: req.harnessId,
+              nativeSessionId: execResult.newNativeSessionId,
+              cwd: execResult.cwd,
+            })).catch(() => undefined);
+          }
+        } else {
+          const code = execResult.code === 'invalid_request' || execResult.code === 'create_unsupported'
+            ? execResult.code
+            : 'execution_failed';
+          outcome = {
+            ok: false,
+            code,
+            message: redactSecrets(execResult.message),
+          };
         }
       } else if (op === 'read_messages') {
         const page = await executeReadMessagesJob(

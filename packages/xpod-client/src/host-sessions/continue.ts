@@ -42,6 +42,14 @@ export const DEFAULT_HANDOFF_CONTEXT_CHARS = 4_000;
 export const MAX_NATIVE_SESSION_ID_LENGTH = 128;
 
 const SAFE_NATIVE_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
+const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/u;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
+
+export interface CreateSessionCommandInput {
+  prompt: string;
+  cwd: string;
+  model?: string;
+}
 
 export interface ContinueCommandInput {
   nativeSessionId: string;
@@ -73,15 +81,19 @@ export interface ParsedContinueOutput {
 
 export interface HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId;
+  readonly displayName?: string;
   readonly supportsResume: boolean;
   readonly supportsTakeover: boolean;
   readonly supportsFork: boolean;
+  /** Declarative flag indicating this harness can start a brand-new session. */
+  readonly supportsCreate?: boolean;
   /** Declarative UI/API capabilities resolved for a specific session source path. */
   resolveCapabilities?(input: { sourcePath?: string }): HostSessionCapabilities;
   /** Resume must confirm the original native identity, including at Pod persistence. */
   readonly preservesNativeSessionIdentityOnResume?: boolean;
   readonly executorId?: string;
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec;
+  buildCreateCommand?(input: CreateSessionCommandInput): ContinueCommandSpec;
   parseOutput(stdout: string): ParsedContinueOutput;
 }
 
@@ -204,6 +216,66 @@ export interface ExecuteContinuationOptions {
   registry?: HostHarnessContinuationRegistry;
   runner?: ContinueCommandRunner;
   takeover?: TakeoverProcessControl;
+}
+
+export interface CreateSessionExecutionSuccess {
+  ok: true;
+  harnessId: string;
+  cwd: string;
+  newNativeSessionId?: string;
+  model?: string;
+  replyText: string;
+  exitCode: number | null;
+  command: {
+    executable: string;
+    args: string[];
+    note?: string;
+  };
+}
+
+export interface CreateSessionExecutionError {
+  ok: false;
+  code: 'invalid_request' | 'create_unsupported' | 'execution_timeout' | 'execution_failed';
+  status: number;
+  message: string;
+  harnessId: string;
+  command?: {
+    executable: string;
+    args: string[];
+    note?: string;
+  };
+}
+
+export type CreateSessionExecutionResult =
+  | CreateSessionExecutionSuccess
+  | CreateSessionExecutionError;
+
+export interface ExecuteCreateSessionOptions {
+  harnessId: string;
+  prompt: string;
+  cwd: string;
+  model?: string;
+  timeoutMs?: number;
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
+  registry?: HostHarnessContinuationRegistry;
+  runner?: ContinueCommandRunner;
+}
+
+/**
+ * Strictly validate an optional model identifier before placing it into argv.
+ */
+export function validateModelName(raw?: string): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error('Invalid model: must be a string');
+  }
+  const value = raw.trim();
+  if (!value) return undefined;
+  if (value.startsWith('-') || !SAFE_MODEL_NAME_RE.test(value)) {
+    throw new Error('Invalid model: contains disallowed characters');
+  }
+  return value;
 }
 
 /**
@@ -332,9 +404,20 @@ export async function checkSessionActiveWrite(
   }
 }
 
-export async function validateWorkingDirectory(cwd?: string): Promise<string | undefined> {
-  if (!cwd?.trim()) return undefined;
-  const resolved = path.resolve(cwd.trim());
+export async function validateWorkingDirectory(
+  cwd?: string,
+  options: { requireAbsolute?: boolean } = {},
+): Promise<string | undefined> {
+  if (cwd === undefined) return undefined;
+  if (CONTROL_CHAR_RE.test(cwd)) {
+    throw new Error('Working directory must not contain control characters');
+  }
+  const trimmed = cwd.trim();
+  if (!trimmed) return undefined;
+  if (options.requireAbsolute && !path.isAbsolute(trimmed)) {
+    throw new Error(`Working directory must be an absolute path: ${trimmed}`);
+  }
+  const resolved = path.resolve(trimmed);
   let info;
   try {
     info = await stat(resolved);
@@ -376,9 +459,11 @@ export function isClaudeRemoteControlBridgeSource(sourcePath?: string): boolean 
 
 export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'claude-code';
+  readonly displayName = 'Claude Code';
   readonly supportsResume = true;
   readonly supportsTakeover = true;
   readonly supportsFork = true;
+  readonly supportsCreate = true;
   readonly executorId = 'claude-acp';
 
   resolveCapabilities(input?: { sourcePath?: string }): HostSessionCapabilities {
@@ -386,6 +471,24 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
       return { resumable: true, canTakeover: false, canFork: true };
     }
     return { resumable: true, canTakeover: true, canFork: true };
+  }
+
+  buildCreateCommand(input: CreateSessionCommandInput): ContinueCommandSpec {
+    const prompt = assertPrompt(input.prompt);
+    const model = validateModelName(input.model);
+    const args = ['-p', '--output-format', 'stream-json', '--verbose'];
+    if (model) {
+      args.push('--model', model);
+    }
+    args.push('--', prompt);
+    return {
+      harnessId: this.harnessId,
+      strategy: 'native-resume',
+      executable: 'claude',
+      args,
+      prompt,
+      usedHandoff: false,
+    };
   }
 
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
@@ -459,14 +562,34 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
 
 export class CodexContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'codex';
+  readonly displayName = 'Codex';
   readonly supportsResume = true;
   readonly supportsTakeover = true;
   readonly supportsFork = false;
+  readonly supportsCreate = true;
   readonly preservesNativeSessionIdentityOnResume = true;
   readonly executorId = 'codex-acp';
 
   resolveCapabilities(): HostSessionCapabilities {
     return { resumable: true, canTakeover: true, canFork: true };
+  }
+
+  buildCreateCommand(input: CreateSessionCommandInput): ContinueCommandSpec {
+    const prompt = assertPrompt(input.prompt);
+    const model = validateModelName(input.model);
+    const args = ['exec', '--json', '--skip-git-repo-check'];
+    if (model) {
+      args.push('--model', model);
+    }
+    args.push('--', prompt);
+    return {
+      harnessId: this.harnessId,
+      strategy: 'native-resume',
+      executable: 'codex',
+      args,
+      prompt,
+      usedHandoff: false,
+    };
   }
 
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
@@ -579,9 +702,11 @@ export interface PiContinuationAdapterOptions {
 
 export class PiContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'pi';
+  readonly displayName = 'Pi';
   readonly supportsResume = true;
   readonly supportsTakeover = true;
   readonly supportsFork = false;
+  readonly supportsCreate = false;
   readonly executorId = 'pi';
 
   resolveCapabilities(): HostSessionCapabilities {
@@ -677,9 +802,11 @@ function extractAntigravityRecordText(record: Record<string, unknown>): string {
  */
 export class AntigravityContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'antigravity';
+  readonly displayName = 'Antigravity';
   readonly supportsResume = true;
   readonly supportsTakeover = true;
   readonly supportsFork = false;
+  readonly supportsCreate = false;
   readonly executorId = 'agy-acp';
 
   private readonly cliBrainRoots: readonly string[];
@@ -807,9 +934,11 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
 
 export class OpenCodeContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'opencode';
+  readonly displayName = 'OpenCode';
   readonly supportsResume = false;
   readonly supportsTakeover = false;
   readonly supportsFork = false;
+  readonly supportsCreate = false;
 
   resolveCapabilities(): HostSessionCapabilities {
     return { resumable: false, canTakeover: false, canFork: true };
@@ -1321,6 +1450,163 @@ export async function executeContinuation(
     dryRun: false,
     exitCode: runResult.exitCode,
     activeCheck,
+    command: displayCommand,
+  };
+}
+
+/**
+ * Start a brand-new host harness session in a validated absolute working directory.
+ * Always spawns with `shell: false`, bounds output, redacts secrets, and fails
+ * cleanly with structured `invalid_request` / `create_unsupported` errors.
+ */
+export async function executeCreateSession(
+  options: ExecuteCreateSessionOptions,
+): Promise<CreateSessionExecutionResult> {
+  const harnessId = typeof options.harnessId === 'string' ? options.harnessId.trim().toLowerCase() : '';
+  if (!harnessId) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      message: 'harnessId must be a non-empty string',
+      harnessId,
+    };
+  }
+
+  if (typeof options.prompt !== 'string' || !options.prompt.trim()) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      message: 'prompt must be a non-empty string',
+      harnessId,
+    };
+  }
+
+  if (typeof options.cwd !== 'string' || CONTROL_CHAR_RE.test(options.cwd) || !options.cwd.trim()) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      message: typeof options.cwd === 'string' && CONTROL_CHAR_RE.test(options.cwd)
+        ? 'Working directory must not contain control characters'
+        : 'cwd must be a non-empty absolute directory path',
+      harnessId,
+    };
+  }
+  const rawCwd = options.cwd.trim();
+
+  let validatedCwd: string | undefined;
+  try {
+    validatedCwd = await validateWorkingDirectory(rawCwd, { requireAbsolute: true });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      message: redactSecrets(error instanceof Error ? error.message : 'Invalid working directory'),
+      harnessId,
+    };
+  }
+  if (!validatedCwd) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      message: 'cwd must be a non-empty absolute directory path',
+      harnessId,
+    };
+  }
+
+  const registry = options.registry ?? createDefaultContinuationRegistry();
+  const adapter = registry.get(harnessId);
+  if (!adapter || !adapter.supportsCreate || !adapter.buildCreateCommand) {
+    return {
+      ok: false,
+      code: 'create_unsupported',
+      status: 400,
+      message: `Creating a new session is not supported for harness "${harnessId}"`,
+      harnessId,
+    };
+  }
+
+  let spec: ContinueCommandSpec;
+  try {
+    spec = adapter.buildCreateCommand({
+      prompt: options.prompt,
+      cwd: validatedCwd,
+      ...(options.model !== undefined ? { model: options.model } : {}),
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      message: redactSecrets(error instanceof Error ? error.message : String(error)),
+      harnessId,
+    };
+  }
+
+  const displayCommand = {
+    executable: spec.executable,
+    args: redactCommandArgsForDisplay(spec.args, spec.prompt),
+    ...(spec.note ? { note: spec.note } : {}),
+  };
+
+  const runner = options.runner ?? createDefaultContinueRunner();
+  let runResult: ContinueRunnerOutput;
+  try {
+    runResult = await runner({
+      executable: spec.executable,
+      args: spec.args,
+      cwd: validatedCwd,
+      timeoutMs: options.timeoutMs ?? DEFAULT_CONTINUE_TIMEOUT_MS,
+      maxStdoutBytes: options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES,
+      maxStderrBytes: options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES,
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'execution_failed',
+      status: 500,
+      message: redactSecrets(error instanceof Error ? error.message : String(error)),
+      harnessId,
+      command: displayCommand,
+    };
+  }
+
+  if (runResult.timedOut) {
+    return {
+      ok: false,
+      code: 'execution_timeout',
+      status: 504,
+      message: `Session creation command "${spec.executable}" timed out`,
+      harnessId,
+      command: displayCommand,
+    };
+  }
+
+  if (runResult.exitCode !== 0) {
+    const stderrSummary = redactSecrets(sanitizeSingleLine(runResult.stderr, 240));
+    return {
+      ok: false,
+      code: 'execution_failed',
+      status: 502,
+      message: `Session creation command "${spec.executable}" exited with code ${runResult.exitCode}${stderrSummary ? `: ${stderrSummary}` : ''}`,
+      harnessId,
+      command: displayCommand,
+    };
+  }
+
+  const parsed = adapter.parseOutput(runResult.stdout);
+  return {
+    ok: true,
+    harnessId,
+    cwd: validatedCwd,
+    ...(parsed.newNativeSessionId ? { newNativeSessionId: parsed.newNativeSessionId } : {}),
+    ...(parsed.model ? { model: parsed.model } : {}),
+    replyText: redactSecrets(parsed.replyText),
+    exitCode: runResult.exitCode,
     command: displayCommand,
   };
 }
