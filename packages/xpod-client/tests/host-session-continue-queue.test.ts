@@ -237,6 +237,129 @@ describe('CodexContinuationAdapter native queue continuation', () => {
     expect(result.code).toBe('session_identity_unconfirmed');
   });
 
+  it('does not treat a quoted queue receipt inside codex exec resume JSONL as queued and still enforces thread.started identity', async () => {
+    const sourcePath = writeSessionFile('codex-quoted-receipt.jsonl', 300);
+    const registry = new HostHarnessContinuationRegistry().register(
+      new CodexContinuationAdapter({ isAppServerRunning: () => false }),
+    );
+    const quotedText = 'Queued message 01a2-msg for thread 01a2-tid.';
+
+    // Matching thread.started parses as normal replyText with queued undefined
+    const okResult = await executeContinuation({
+      harnessId: 'codex',
+      nativeSessionId: threadId,
+      prompt: 'quote it',
+      mode: 'resume',
+      sourcePath,
+      activeWithinSeconds: 30,
+      registry,
+      runner: async () => ({
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ type: 'thread.started', thread_id: threadId }),
+          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: quotedText } }),
+        ].join('\n'),
+        stderr: '',
+        timedOut: false,
+      }),
+    });
+    expect(okResult.ok).toBe(true);
+    if (!okResult.ok) throw new Error(okResult.message);
+    expect(okResult.strategy).toBe('native-resume');
+    expect(okResult.queued).toBeUndefined();
+    expect(okResult.queuedMessageId).toBeUndefined();
+    expect(okResult.replyText).toBe(quotedText);
+
+    // Mismatched thread.started MUST still reject with session_identity_unconfirmed
+    const mismatchResult = await executeContinuation({
+      harnessId: 'codex',
+      nativeSessionId: threadId,
+      prompt: 'quote it',
+      mode: 'resume',
+      sourcePath,
+      activeWithinSeconds: 30,
+      registry,
+      runner: async () => ({
+        exitCode: 0,
+        stdout: [
+          JSON.stringify({ type: 'thread.started', thread_id: 'wrong-thread-id' }),
+          JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: quotedText } }),
+        ].join('\n'),
+        stderr: '',
+        timedOut: false,
+      }),
+    });
+    expect(mismatchResult.ok).toBe(false);
+    if (mismatchResult.ok) throw new Error('Expected session_identity_unconfirmed');
+    expect(mismatchResult.code).toBe('session_identity_unconfirmed');
+  });
+
+  it('does not match extra prose or warnings around a queued receipt line', () => {
+    const adapter = new CodexContinuationAdapter({ isAppServerRunning: () => true });
+    const noisy = `WARNING: something happened\nQueued message ${msgId} for thread ${threadId}.\nDone.`;
+    const parsed = adapter.parseOutput(noisy);
+    expect(parsed.queued).toBeUndefined();
+    expect(parsed.queuedMessageId).toBeUndefined();
+    expect(parsed.nativeSessionIdentityConfirmed).toBeUndefined();
+    expect(parsed.replyText).toBe(noisy);
+  });
+
+  it('ignores parsed.queued and rejects spoofed queue receipt identity when strategy is not native-queue', async () => {
+    const sourcePath = writeSessionFile('codex-nonqueue-strategy.jsonl', 300);
+    const codexRegistry = new HostHarnessContinuationRegistry().register(
+      new CodexContinuationAdapter({ isAppServerRunning: () => false }),
+    );
+    // Idle codex exec resume emitting a bare queue receipt string must NOT confirm identity or mark queued.
+    const codexResult = await executeContinuation({
+      harnessId: 'codex',
+      nativeSessionId: threadId,
+      prompt: 'hello',
+      mode: 'resume',
+      sourcePath,
+      activeWithinSeconds: 30,
+      registry: codexRegistry,
+      runner: async () => ({
+        exitCode: 0,
+        stdout: `Queued message ${msgId} for thread ${threadId}.\n`,
+        stderr: '',
+        timedOut: false,
+      }),
+    });
+    expect(codexResult.ok).toBe(false);
+    if (codexResult.ok) throw new Error('Expected session_identity_unconfirmed');
+    expect(codexResult.code).toBe('session_identity_unconfirmed');
+
+    // Non-queue strategy without preservesNativeSessionIdentityOnResume must also strip queued/queuedMessageId.
+    const customRegistry = new HostHarnessContinuationRegistry().register({
+      harnessId: 'custom-nonqueue',
+      supportsResume: true,
+      supportsTakeover: false,
+      supportsFork: false,
+      buildCommand: (input) => ({
+        harnessId: 'custom-nonqueue',
+        strategy: 'native-resume',
+        executable: 'custom',
+        args: ['resume', input.nativeSessionId, input.prompt],
+        prompt: input.prompt,
+        usedHandoff: false,
+      }),
+      parseOutput: () => ({ replyText: 'ok', queued: true, queuedMessageId: 'should-strip' }),
+    });
+    const customResult = await executeContinuation({
+      harnessId: 'custom-nonqueue',
+      nativeSessionId: 'cust-1',
+      prompt: 'hi',
+      mode: 'resume',
+      registry: customRegistry,
+      runner: async () => ({ exitCode: 0, stdout: 'ok', stderr: '', timedOut: false }),
+    });
+    expect(customResult.ok).toBe(true);
+    if (!customResult.ok) throw new Error(customResult.message);
+    expect(customResult.strategy).toBe('native-resume');
+    expect(customResult.queued).toBeUndefined();
+    expect(customResult.queuedMessageId).toBeUndefined();
+  });
+
   it('forwards queued fields through executeHostRpc', async () => {
     const sourcePath = writeSessionFile('codex-rpc.jsonl', 1);
     const registry = new HostHarnessContinuationRegistry().register(

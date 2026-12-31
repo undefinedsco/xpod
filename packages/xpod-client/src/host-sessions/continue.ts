@@ -596,7 +596,7 @@ export interface CodexContinuationAdapterOptions {
   socketPath?: string;
 }
 
-const CODEX_QUEUED_OUTPUT_RE = /Queued message\s+([^\s]+)\s+for thread\s+([^\s.]+)\.?/iu;
+const CODEX_QUEUED_OUTPUT_RE = /^Queued message\s+(\S+)\s+for thread\s+([^\s.]+)\.?$/iu;
 const CODEX_SOCKET_CACHE_TTL_MS = 2_000;
 
 function defaultCodexAppServerSocketPath(): string {
@@ -705,20 +705,20 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
   }
 
   parseOutput(stdout: string): ParsedContinueOutput {
-    const queuedMatch = stdout.match(CODEX_QUEUED_OUTPUT_RE);
-    if (queuedMatch?.[1] && queuedMatch[2]) {
-      return {
-        replyText: '',
-        queued: true,
-        queuedMessageId: queuedMatch[1],
-        newNativeSessionId: queuedMatch[2],
-        nativeSessionIdentityConfirmed: true,
-      };
-    }
-
     const records = parseJsonLines(stdout);
     if (records.length === 0) {
-      return { replyText: redactSecrets(stdout.trim()) };
+      const trimmed = stdout.trim();
+      const queuedMatch = trimmed.match(CODEX_QUEUED_OUTPUT_RE);
+      if (queuedMatch?.[1] && queuedMatch[2]) {
+        return {
+          replyText: '',
+          queued: true,
+          queuedMessageId: queuedMatch[1],
+          newNativeSessionId: queuedMatch[2],
+          nativeSessionIdentityConfirmed: true,
+        };
+      }
+      return { replyText: redactSecrets(trimmed) };
     }
 
     const officialSessionIds = new Set<string>();
@@ -1579,8 +1579,11 @@ export async function executeContinuation(
     }
 
     const parsed = adapter.parseOutput(runResult.stdout);
+    const isQueued = spec.strategy === 'native-queue' && parsed.queued === true;
+    const identityConfirmed = Boolean(parsed.nativeSessionIdentityConfirmed)
+      && (spec.strategy === 'native-queue' || parsed.queued !== true);
     if ((mode === 'resume' || mode === 'takeover') && adapter.preservesNativeSessionIdentityOnResume
-      && (!parsed.nativeSessionIdentityConfirmed || parsed.nativeSessionIdentityConflict || parsed.newNativeSessionId !== nativeSessionId)) {
+      && (!identityConfirmed || parsed.nativeSessionIdentityConflict || parsed.newNativeSessionId !== nativeSessionId)) {
       return {
         ok: false,
         code: 'session_identity_unconfirmed',
@@ -1601,8 +1604,8 @@ export async function executeContinuation(
       nativeSessionId,
       ...(parsed.newNativeSessionId ? { newNativeSessionId: parsed.newNativeSessionId } : {}),
       ...(parsed.model ? { model: parsed.model } : {}),
-      ...(parsed.queued ? { queued: true } : {}),
-      ...(parsed.queuedMessageId ? { queuedMessageId: parsed.queuedMessageId } : {}),
+      ...(isQueued ? { queued: true } : {}),
+      ...(isQueued && parsed.queuedMessageId ? { queuedMessageId: parsed.queuedMessageId } : {}),
       replyText: redactSecrets(parsed.replyText),
       usedHandoff: spec.usedHandoff,
       dryRun: false,
