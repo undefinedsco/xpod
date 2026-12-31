@@ -317,10 +317,10 @@ let cachedWeriftPromise: Promise<WeriftModule> | undefined;
 
 async function defaultLoadWerift(): Promise<WeriftModule> {
   if (!cachedWeriftPromise) {
-    // Dynamic specifier keeps werift optional for standalone CLI builds where
-    // the peerDependency is absent, while still keeping it lazy and external.
-    const moduleName = 'werift';
-    cachedWeriftPromise = (import(moduleName) as unknown as Promise<WeriftModule>).catch((error) => {
+    // Minimal ambient declaration in werift-optional.d.ts keeps standalone CLI
+    // builds compiling when the optional peerDependency is absent, while the
+    // literal specifier stays lazy, external, and analyzable by API bundling.
+    cachedWeriftPromise = (import('werift') as unknown as Promise<WeriftModule>).catch((error) => {
       cachedWeriftPromise = undefined;
       throw error;
     });
