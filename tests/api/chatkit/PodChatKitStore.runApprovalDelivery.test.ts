@@ -48,7 +48,7 @@ function approvalTurtle(row: ApprovalRow): string {
  * One conditional Pod document per exact URL. Approval documents are read as
  * the shared ORM would read them; only the Run document is written here.
  */
-function documentServer(options: { approval?: ApprovalRow; runMetadata?: Record<string, unknown>; runAttemptId?: string; runDeviceId?: string; runThread?: string; runStatusValue?: string; runPuts?: boolean }) {
+function documentServer(options: { approval?: ApprovalRow; runMetadata?: Record<string, unknown>; runAttemptId?: string; runDeviceId?: string; runThread?: string; runStatusValue?: string; runPuts?: boolean; cancelRequested?: boolean; cancelOnFirstRunWrite?: boolean }) {
   const documents = new Map<string, { body: string; version: number }>();
   const writes: string[] = [];
   if (options.approval) documents.set(approvalIri.split('#')[0], { body: approvalTurtle(options.approval), version: 1 });
@@ -57,7 +57,10 @@ function documentServer(options: { approval?: ApprovalRow; runMetadata?: Record<
       version: 1, digest: 'a'.repeat(64), deviceId: options.runDeviceId ?? deviceId, attemptId: options.runAttemptId ?? attemptId,
     } }),
   };
-  let body = `<${iri}> a <${Run.config.type}>; <${runStatus}> "${options.runStatusValue ?? 'running'}";
+  const cancelRequest = options.cancelRequested
+    ? `<${Run.columns.cancelRequestedAt.options.predicate}> "${createdAt.toISOString()}";`
+    : '';
+  let body = `<${iri}> a <${Run.config.type}>; <${runStatus}> "${options.runStatusValue ?? 'running'}"; ${cancelRequest}
     <${runThread}> <${options.runThread ?? threadIri}>; <${metaPredicate}> <${iri}/metadata-1>;
     <urn:untouched> "preserve this field".
 <${iri}/metadata-1>`
@@ -68,12 +71,18 @@ function documentServer(options: { approval?: ApprovalRow; runMetadata?: Record<
 <${documentUrl}#step> <urn:message> "preserve this step".
 `;
   documents.set(documentUrl, { body, version: 1 });
+  let cancelledOnWrite = false;
   const request = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
     const url = String(input);
     const document = documents.get(url);
     if (init?.method === 'PUT') {
       if (options.runPuts === false) throw new Error('Unexpected Run document write');
       if (!document) return new Response(null, { status: 404 });
+      if (url === documentUrl && options.cancelOnFirstRunWrite && !cancelledOnWrite) {
+        cancelledOnWrite = true;
+        document.body = document.body.replace(`<${runStatus}> "running"`, `<${runStatus}> "cancelled"`);
+        document.version += 1;
+      }
       if (new Headers(init.headers).get('if-match') !== `"${document.version}"`) return new Response(null, { status: 412 });
       document.body = String(init.body);
       document.version += 1;
@@ -262,6 +271,55 @@ describe('Run attempt approval delivery through the bound Pod store', () => {
     expect(server.marker()?.receipts).toEqual(first);
     expect(server.writes.length).toBe(writesAfterWinner);
     await expect(source.feed.listDecided(attemptId)).resolves.toEqual([]);
+  });
+
+  it('rechecks terminal status after a concurrent Stop wins the Run document write', async () => {
+    const { server, writer } = fixture({}, { cancelOnFirstRunWrite: true });
+    await expect(writer.store.registerRunApprovalBinding({
+      runId, approval: approvalIri, approvalId: 'native-approval-1', scope,
+    }, writer.context)).rejects.toThrow('Run no longer accepts new approvals');
+    expect(server.values(iri, runStatus)).toEqual(['cancelled']);
+    expect(server.marker()).toBeUndefined();
+    expect(server.writes).toEqual([]);
+  });
+
+  it('rejects a new binding after a durable Stop request while the Run is still running', async () => {
+    const { server, writer } = fixture({}, { cancelRequested: true });
+    await expect(writer.store.registerRunApprovalBinding({
+      runId, approval: approvalIri, approvalId: 'native-approval-1', scope,
+    }, writer.context)).rejects.toThrow('Run no longer accepts new approvals');
+    expect(server.values(iri, runStatus)).toEqual(['running']);
+    expect(server.marker()).toBeUndefined();
+    expect(server.writes).toEqual([]);
+  });
+
+  it('preserves an existing binding and its receipt on a cancelled Run', async () => {
+    const { server, writer } = fixture({}, {
+      runStatusValue: 'cancelled',
+      runMetadata: {
+        xpodRunProjection: { version: 1, digest: 'a'.repeat(64), deviceId, attemptId },
+        [RUN_APPROVAL_DELIVERY_METADATA]: {
+          version: 1, deviceId, attemptId,
+          bindings: { 'native-approval-1': approvalIri }, receipts: {},
+        },
+      },
+    });
+    await expect(writer.store.registerRunApprovalBinding({
+      runId, approval: approvalIri, approvalId: 'native-approval-1', scope,
+    }, writer.context)).resolves.toEqual({ approval: approvalIri, approvalId: 'native-approval-1' });
+    expect(server.writes).toEqual([]);
+    await expect(writer.store.registerRunApprovalBinding({
+      runId, approval: approvalIri, approvalId: 'native-approval-2', scope,
+    }, writer.context)).rejects.toThrow('Run no longer accepts new approvals');
+    const source = writer.store.createRunApprovalSource({ runId, scope }, writer.context);
+    await source.receipts.writeDeliveryReceipt({
+      approvalId: 'native-approval-1', attemptId, status: 'closed', at: 3_000,
+    });
+    expect(server.marker()?.bindings).toEqual({ 'native-approval-1': approvalIri });
+    expect(server.marker()?.receipts).toMatchObject({
+      'native-approval-1': { approval: approvalIri, status: 'closed' },
+    });
+    expect(server.values(iri, runStatus)).toEqual(['cancelled']);
   });
 
   it('records a closed receipt as the winner and refuses a receipt for an unbound native approval', async () => {
