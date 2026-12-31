@@ -222,7 +222,7 @@ describe('all 5 built-in continuation adapters', () => {
     });
     expect(agyCliResume.strategy).toBe('native-resume');
     expect(agyCliResume.executable).toBe('agy');
-    expect(agyCliResume.args).toEqual(['--resume', 'brain-cli-1', '-p', injectedPrompt, '--output-format', 'json']);
+    expect(agyCliResume.args).toEqual(['--resume', 'brain-cli-1', `-p=${injectedPrompt}`, '--output-format', 'json']);
     expect(agyCliResume.usedHandoff).toBe(false);
 
     const agyNoSourceResume = agy.buildCommand({
@@ -231,7 +231,7 @@ describe('all 5 built-in continuation adapters', () => {
       mode: 'resume',
     });
     expect(agyNoSourceResume.strategy).toBe('native-resume');
-    expect(agyNoSourceResume.args).toEqual(['--resume', 'brain-cli-1', '-p', 'Continue CLI', '--output-format', 'json']);
+    expect(agyNoSourceResume.args).toEqual(['--resume', 'brain-cli-1', '-p=Continue CLI', '--output-format', 'json']);
 
     const agyAppResume = agy.buildCommand({
       nativeSessionId: 'brain-app-1',
@@ -566,11 +566,13 @@ describe('active-write conflict guard & executeContinuation', () => {
       resumable: true,
       canTakeover: true,
       canFork: true,
+      canContinueWhileActive: true,
     });
     expect(agy.resolveCapabilities?.({ sourcePath: agyAppTranscript })).toEqual({
       resumable: false,
       canTakeover: false,
       canFork: true,
+      canContinueWhileActive: false,
     });
 
     const appRejected = await executeContinuation({
