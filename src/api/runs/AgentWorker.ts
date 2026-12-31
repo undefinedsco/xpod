@@ -9,6 +9,8 @@ import { cancelRun } from './RunCancellation';
 import {
   loadApprovedNativeAcpReview, readNativeAcpReviewDocument, type ManagedWorkspaceResolver, type NativeAcpReviewDocument,
 } from './ApprovedNativeAcpReview';
+import { createApprovalJudge, type ApprovalJudge } from './ApprovalJudge';
+import { createAssistantJudgeModels } from './AssistantJudgeModels';
 import { AgentProcessSupervisor } from './AgentProcessSupervisor';
 import { parseRunnerReference } from './AgentRuntimeTypes';
 import { readExecutorReply, type ReplyUnavailable } from './AgentWorkerReply';
@@ -45,6 +47,8 @@ export interface AgentWorkerOptions {
   login: AgentWorkerLogin;
   report(message: string): void;
   supervisor?: Pick<AgentProcessSupervisor, 'launch'>;
+  /** Test seam: judges the requests the owner leaves to the assistant; asks the owner's own models when absent. */
+  approvalJudge?: ApprovalJudge;
   /** Pause before an executor that could not start is checked again. */
   executorRetryMs?: number;
   /** Least pause between two reads of a finished execution's reply. */
@@ -284,6 +288,12 @@ export class AgentWorker {
       ownsRemoteTaskScope: async (webId, podIri) => webId === scope.webId && normalizeVerifiedPodRoot(podIri) === scope.podIri,
       authorizeScheduledTask: async (task, context) => Boolean(task.authBinding &&
         await this.bindings.resolveRunContext(task.authBinding.id, context)),
+      approvalJudge: this.options.approvalJudge ?? createApprovalJudge({ models: createAssistantJudgeModels({
+        login, assistantModel: async signal => {
+          const context = await installation.resolveContext(scope, signal);
+          return context && this.store.readAssistantModel(context);
+        },
+      }) }),
       resolveTaskPolicy: async ({ taskId, context }) => {
         const task = await this.store.loadCommittedTask(taskId, context);
         return extractAcpWorkerTaskPolicy(task?.metadata);

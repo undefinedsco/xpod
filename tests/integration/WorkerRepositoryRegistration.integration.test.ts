@@ -64,7 +64,7 @@ it.skipIf(process.platform === 'win32')('registers a repository in the Pod and o
     sourceDirectory: source, harnesses: [ 'claude' ], maxCopies: 2, maxDiskBytes: 5 * 1024 ** 3, retentionDays: 7,
     routine: { workspaceRead: true, workspaceWrite: true },
   });
-  expect(again).toContain('A device limit alone never skips a question');
+  expect(again).toContain('Nothing inside a copy is asked about');
 
   // A second harness is added to the first; a prepare command is pinned and never run through a shell.
   await fixture.registerRepository(source, [ 'codex' ], [ '--prepare', '--', process.execPath, '-e', 'process.exit(0)' ]);

@@ -323,7 +323,7 @@ export function registerMatrixInviteRoutes(server: ApiServer, options: MatrixInv
         roomName: consumed.invite.roomName ?? '群聊房间',
         status,
         alreadyRedeemed: consumed.alreadyRedeemed,
-        ...(status === 'joined' ? { storageBinding } : {}),
+        ...(status === 'joined' ? { storageBinding: { storage: invite.storage, ...storageBinding } } : {}),
         ...(superAgentRedemptionStatus ? {
           superAgent: {
             agentUri: bringSuperAgent!.agentUri,

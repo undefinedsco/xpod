@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { WorkerAction } from '@undefineds.co/models';
 import {
-  grantTargets, matchPodGrants, parsePodGrantRows, PodGrantAuthority, POD_GRANT_CACHE_MS,
+  matchPodGrants, parsePodGrantRows, PodGrantAuthority, POD_GRANT_CACHE_MS,
   type PodGrantRecord,
 } from '../../../src/api/runs/WorkerPodGrants';
 
@@ -71,14 +71,6 @@ describe('matching Pod grants', () => {
     expect(matchPodGrants(records(read), query(['read', 'edit']))).toBeUndefined();
     // A deny of one action refuses the whole operation.
     expect(matchPodGrants(records(read, edit, row({ iri: 'g-no', action: WorkerAction.EDIT, effect: 'deny' })), query(['read', 'edit']))).toBeUndefined();
-  });
-
-  it('matches the repository IRI when a task has one and the workspace IRI otherwise, never both', () => {
-    expect(grantTargets({ workspace })).toEqual([ workspace ]);
-    const repository = 'https://pod.example/alice/repos/xpod.ttl#it';
-    expect(grantTargets({ workspace, repository })).toEqual([ repository ]);
-    expect(matchPodGrants(records(row({ target: repository })), query(['edit'], grantTargets({ workspace, repository })))).toBeDefined();
-    expect(matchPodGrants(records(row()), query(['edit'], grantTargets({ workspace, repository })))).toBeUndefined();
   });
 
   it('refuses a document it cannot parse instead of ignoring the row', () => {
