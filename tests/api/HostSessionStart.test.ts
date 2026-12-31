@@ -127,7 +127,7 @@ describe('Host session start RPC (Track C1)', () => {
     }
     expect(calls[0]).toMatchObject({
       executable: 'claude',
-      args: ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'claude-sonnet-4-5', 'say hello'],
+      args: ['-p', '--output-format', 'stream-json', '--verbose', '--model', 'claude-sonnet-4-5', '--', 'say hello'],
       cwd: workDir,
     });
 
@@ -155,9 +155,21 @@ describe('Host session start RPC (Track C1)', () => {
     }
     expect(calls[1]).toMatchObject({
       executable: 'codex',
-      args: ['exec', '--json', '--skip-git-repo-check', 'inspect repo'],
+      args: ['exec', '--json', '--skip-git-repo-check', '--', 'inspect repo'],
       cwd: workDir,
     });
+
+    // Leading-dash prompts are strictly separated with `--` so they cannot be parsed as CLI flags.
+    const claudeAdapter = new ClaudeCodeContinuationAdapter();
+    const codexAdapter = new CodexContinuationAdapter();
+    for (const flagPrompt of ['--dangerously-skip-permissions', '- fix this']) {
+      expect(claudeAdapter.buildCreateCommand({ prompt: flagPrompt, cwd: workDir }).args).toEqual([
+        '-p', '--output-format', 'stream-json', '--verbose', '--', flagPrompt,
+      ]);
+      expect(codexAdapter.buildCreateCommand({ prompt: flagPrompt, cwd: workDir }).args).toEqual([
+        'exec', '--json', '--skip-git-repo-check', '--', flagPrompt,
+      ]);
+    }
 
     // Missing / relative / non-existent / file / control-char cwd -> 400 invalid_request.
     const neverRun = vi.fn(async () => ({ exitCode: 0, timedOut: false, stdout: '', stderr: '' }));

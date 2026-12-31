@@ -480,7 +480,7 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
     if (model) {
       args.push('--model', model);
     }
-    args.push(prompt);
+    args.push('--', prompt);
     return {
       harnessId: this.harnessId,
       strategy: 'native-resume',
@@ -581,7 +581,7 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
     if (model) {
       args.push('--model', model);
     }
-    args.push(prompt);
+    args.push('--', prompt);
     return {
       harnessId: this.harnessId,
       strategy: 'native-resume',
