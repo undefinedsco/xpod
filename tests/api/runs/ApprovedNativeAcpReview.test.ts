@@ -238,7 +238,7 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     // The environment comes from the already bound descriptor, not a fresh read of the review.
     expect(claude.nativeEnvironment?.(path.join(f.directory, 'home'), descriptor, path.join(f.directory, 'login'))).toEqual({
       CLAUDE_CONFIG_DIR: path.join(f.directory, 'home', '.claude'),
-      CLAUDE_SECURESTORAGE_CONFIG_DIR: path.join(f.directory, 'login'),
+      CLAUDE_SECURESTORAGE_CONFIG_DIR: path.join(f.directory, 'login', 'claude'),
       CLAUDE_CODE_TMPDIR: path.join(f.directory, 'home', 'tmp'),
       CLAUDE_CODE_EXECUTABLE: canonicalCli,
     });
