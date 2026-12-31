@@ -18,6 +18,7 @@ import { beginCodexLogin } from './CodexLoginTransaction';
 import {
   dshAcpDescriptor, dshDependencyRoot, probeDshAcpCapability, type ReviewedDshAcpBundle,
 } from './DshAcpCapability';
+import { claudeLoginStore, prepareClaudeLoginStore } from './ClaudeLoginStore';
 import { prepareDshRun } from './DshRunConfiguration';
 import { withRoutineWorkspaceApprovals, withWorkCopyAutonomy, withWorkspaceRoots, type RoutineWorkspaceScope } from './RoutineWorkspaceApprovals';
 import { createPodGrantAuthority, POD_GRANT_CACHE_MS, type PodGrantStore } from './WorkerPodGrants';
@@ -128,12 +129,13 @@ export function reviewedClaudeAcpExecutor(bundle: ReviewedClaudeAcpBundle, readO
       // Only the login is shared. Claude keys its macOS credential entry, its credential
       // file and its token refresh lock to this directory; conversations, settings and
       // hooks stay in the workspace's own config directory above.
-      CLAUDE_SECURESTORAGE_CONFIG_DIR: loginDir,
+      CLAUDE_SECURESTORAGE_CONFIG_DIR: claudeLoginStore(loginDir),
       // The CLI ignores TMPDIR and would otherwise need the shared host /tmp.
       CLAUDE_CODE_TMPDIR: path.join(home, 'tmp'),
       ...claudeAcpExecutableEnvironment(reviewed, descriptor),
       ...(reviewed.model && { ANTHROPIC_MODEL: reviewed.model }),
     }),
+    prepareHome: (_home, { loginDir }) => prepareClaudeLoginStore(loginDir),
     probe: (supervisor, policy) => probeClaudeAcpCapability({
       bundle: reviewed, reviewedDescriptor: policy.descriptor, supervisor, policy,
     }),
