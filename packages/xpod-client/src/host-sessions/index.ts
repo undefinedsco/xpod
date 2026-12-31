@@ -2,6 +2,7 @@ export * from './types.js';
 export * from './redaction.js';
 export * from './fs-utils.js';
 export * from './continue.js';
+export * from './continue-queue.js';
 export * from './worker.js';
 export * from './registry.js';
 export * from './sync-loop.js';

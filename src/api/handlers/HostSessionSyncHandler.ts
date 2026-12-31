@@ -134,6 +134,10 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
       ...(typeof obj.model === 'string' && obj.model.trim()
         ? { model: obj.model.trim().slice(0, 160) }
         : {}),
+      ...(obj.queued === true ? { queued: true } : {}),
+      ...(typeof obj.queuedMessageId === 'string' && obj.queuedMessageId.trim()
+        ? { queuedMessageId: obj.queuedMessageId.trim().slice(0, 256) }
+        : {}),
     };
   }
   if (obj.ok === false) {
@@ -142,7 +146,13 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
         ? obj.capabilities as Record<string, unknown>
         : undefined;
       const capabilities = rawCaps && typeof rawCaps.canTakeover === 'boolean' && typeof rawCaps.canFork === 'boolean'
-        ? { canTakeover: rawCaps.canTakeover, canFork: rawCaps.canFork }
+        ? {
+          canTakeover: rawCaps.canTakeover,
+          canFork: rawCaps.canFork,
+          ...(typeof rawCaps.canContinueWhileActive === 'boolean'
+            ? { canContinueWhileActive: rawCaps.canContinueWhileActive }
+            : {}),
+        }
         : undefined;
       return {
         ok: false,

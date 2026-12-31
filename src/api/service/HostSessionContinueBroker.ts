@@ -88,6 +88,8 @@ export type HostSessionContinueJobOutcome =
     replyText: string;
     newNativeSessionId?: string;
     model?: string;
+    queued?: boolean;
+    queuedMessageId?: string;
   }
   | {
     ok: true;
@@ -169,6 +171,8 @@ export type HostSessionContinueJobCompletionCallback = (outcome: {
   replyText: string;
   newNativeSessionId?: string;
   model?: string;
+  queued?: boolean;
+  queuedMessageId?: string;
 }) => Promise<Record<string, unknown>>;
 
 export interface EnqueueHostSessionContinueJobInput {
@@ -380,6 +384,8 @@ export class HostSessionContinueBroker {
         replyText: result.replyText,
         ...(result.newNativeSessionId ? { newNativeSessionId: result.newNativeSessionId } : {}),
         ...(result.model ? { model: result.model } : {}),
+        ...(result.queued ? { queued: true } : {}),
+        ...(result.queuedMessageId ? { queuedMessageId: result.queuedMessageId } : {}),
       };
     }
     if (result.code === 'session_busy') {
@@ -654,12 +660,19 @@ export class HostSessionContinueBroker {
         record.status = 'completed';
       } else if (input.outcome.ok) {
         const sanitizedReply = sanitizeHostSessionText(input.outcome.replyText, 4_000);
+        const queuedFields = {
+          ...(input.outcome.queued === true ? { queued: true } : {}),
+          ...(typeof input.outcome.queuedMessageId === 'string' && input.outcome.queuedMessageId.trim()
+            ? { queuedMessageId: input.outcome.queuedMessageId.trim() }
+            : {}),
+        };
         if (callback) {
           try {
             const persisted = await callback({
               replyText: sanitizedReply,
               ...(input.outcome.newNativeSessionId ? { newNativeSessionId: input.outcome.newNativeSessionId } : {}),
               ...(input.outcome.model ? { model: input.outcome.model } : {}),
+              ...queuedFields,
             });
             record.result = persisted;
             record.status = 'completed';
@@ -678,6 +691,7 @@ export class HostSessionContinueBroker {
             replyText: sanitizedReply,
             ...(input.outcome.newNativeSessionId ? { newNativeSessionId: input.outcome.newNativeSessionId } : {}),
             ...(input.outcome.model ? { model: input.outcome.model } : {}),
+            ...queuedFields,
             bypassedSuperAgent: true,
           };
           record.status = 'completed';

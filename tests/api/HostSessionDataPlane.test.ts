@@ -562,4 +562,159 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       broker.close();
     }
   });
+
+  it('forwards active resume when canContinueWhileActive is true and returns HTTP 200 delivery=queued, while keeping 409 when false', async () => {
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 2_000 });
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const router = new HostTransportRouter([
+      new CloudBrokerRelayTransport({ broker, defaultWaitMs: 2_000 }),
+    ]);
+    const dataPlane = new HostSessionDataPlane({
+      catalog,
+      router,
+      defaultContinueTimeoutMs: 2_000,
+      now: () => new Date('2026-12-30T02:00:00.000Z'),
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { dataPlane, broker });
+    const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+
+    try {
+      const syncRes = await invokeRoute(routes.get('POST /api/host-sessions/sync')!, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          hostId: 'host_mac',
+          hostName: 'Mac mini',
+          deviceId: 'dev_q',
+          syncedAt: '2026-12-30T02:00:00.000Z',
+          sessions: [
+            {
+              harnessId: 'codex',
+              harnessName: 'Codex',
+              nativeSessionId: 'cx-active-queue-1',
+              title: 'Active Codex session',
+              status: 'active',
+              resumable: true,
+              canContinueWhileActive: true,
+              updatedAt: '2026-12-30T02:00:00.000Z',
+              messageCount: 1,
+            },
+            {
+              harnessId: 'claude-code',
+              harnessName: 'Claude Code',
+              nativeSessionId: 'cc-active-busy-1',
+              title: 'Active Claude session',
+              status: 'active',
+              resumable: true,
+              canContinueWhileActive: false,
+              updatedAt: '2026-12-30T02:00:00.000Z',
+              messageCount: 1,
+            },
+          ],
+        },
+      });
+      expect(syncRes.status).toBe(200);
+      const codexKey = syncRes.json.items.find((i: any) => i.harnessId === 'codex').sessionKey;
+      const claudeKey = syncRes.json.items.find((i: any) => i.harnessId === 'claude-code').sessionKey;
+
+      // Active Claude session with canContinueWhileActive=false still short-circuits to 409 session_busy
+      const busyRes = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${claudeKey}/continue`,
+        params: { threadId: claudeKey },
+        auth: aliceAuth,
+        body: { prompt: 'Should be busy', mode: 'resume' },
+      });
+      expect(busyRes.status).toBe(409);
+      expect(busyRes.json.error).toBe('session_busy');
+      expect(busyRes.json.capabilities.canContinueWhileActive).toBe(false);
+
+      // Active Codex session forwards continue RPC and returns HTTP 200 delivery: 'queued'
+      const waiter = broker.waitForNextJob({ deviceId: 'dev_q', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const queuePromise = invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${codexKey}/continue`,
+        params: { threadId: codexKey },
+        auth: aliceAuth,
+        body: { prompt: 'Queued follow-up', mode: 'resume' },
+      });
+      const job = (await waiter)!;
+      expect(job.op).toBe('continue');
+
+      const completeRes = await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${job.jobId}/complete`,
+        params: { jobId: job.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_q',
+          claimToken: job.claimToken,
+          outcome: {
+            ok: true,
+            replyText: '',
+            newNativeSessionId: 'cx-active-queue-1',
+            queued: true,
+            queuedMessageId: 'msg-q-123',
+          },
+        },
+      });
+      expect(completeRes.status).toBe(200);
+
+      const queueRes = await queuePromise;
+      expect(queueRes.status).toBe(200);
+      expect(queueRes.json).toEqual({
+        ok: true,
+        delivery: 'queued',
+        queued: true,
+        queuedMessageId: 'msg-q-123',
+        replyText: '',
+        sessionKey: codexKey,
+        nativeSessionId: 'cx-active-queue-1',
+        mode: 'resume',
+        transportId: 'cloud-broker-relay',
+      });
+
+      // Host returning session_busy with canContinueWhileActive=false preserves the flag through HostSessionSyncHandler
+      const busyWaiter = broker.waitForNextJob({ deviceId: 'dev_q', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const daemonDownPromise = invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${codexKey}/continue`,
+        params: { threadId: codexKey },
+        auth: aliceAuth,
+        body: { prompt: 'Daemon stopped', mode: 'resume' },
+      });
+      const busyJob = (await busyWaiter)!;
+      await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${busyJob.jobId}/complete`,
+        params: { jobId: busyJob.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_q',
+          claimToken: busyJob.claimToken,
+          outcome: {
+            ok: false,
+            code: 'session_busy',
+            sessionStatus: 'active',
+            suggestion: 'fork_or_wait',
+            capabilities: { canTakeover: true, canFork: true, canContinueWhileActive: false },
+            message: 'daemon stopped',
+          },
+        },
+      });
+      const daemonDownRes = await daemonDownPromise;
+      expect(daemonDownRes.status).toBe(409);
+      expect(daemonDownRes.json.error).toBe('session_busy');
+      expect(daemonDownRes.json.capabilities).toEqual({
+        canTakeover: true,
+        canFork: true,
+        canContinueWhileActive: false,
+      });
+    } finally {
+      broker.close();
+    }
+  });
 });

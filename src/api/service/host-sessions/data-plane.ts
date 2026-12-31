@@ -194,6 +194,7 @@ export class HostSessionDataPlane {
         resumable: session.resumable,
         canTakeover: session.canTakeover,
         canFork: session.canFork,
+        ...(typeof session.canContinueWhileActive === 'boolean' ? { canContinueWhileActive: session.canContinueWhileActive } : {}),
         ...(session.executorId ? { executorId: session.executorId } : {}),
         messageCount: session.messageCount,
         ...(preview ? { lastMessagePreview: preview } : {}),
@@ -365,9 +366,13 @@ export class HostSessionDataPlane {
       canTakeover: adapter?.supportsTakeover === true,
       canFork: true,
     };
+    const canContinueWhileActive = entry.canContinueWhileActive === true || adapterCaps.canContinueWhileActive === true;
     const actionCapabilities = {
       canTakeover: entry.canTakeover && adapterCaps.canTakeover,
       canFork: entry.canFork && adapterCaps.canFork,
+      ...(typeof entry.canContinueWhileActive === 'boolean' || typeof adapterCaps.canContinueWhileActive === 'boolean'
+        ? { canContinueWhileActive }
+        : {}),
     };
 
     if (mode === 'takeover' && !actionCapabilities.canTakeover) {
@@ -386,7 +391,7 @@ export class HostSessionDataPlane {
     const updatedMs = Date.parse(entry.updatedAt);
     const recentlyActive = Number.isFinite(updatedMs)
       && this.now().getTime() - updatedMs < this.activeWithinSeconds * 1_000;
-    if (mode === 'resume' && (entry.sessionStatus === 'active' || recentlyActive)) {
+    if (mode === 'resume' && (entry.sessionStatus === 'active' || recentlyActive) && !canContinueWhileActive) {
       return {
         statusCode: 409,
         payload: {
@@ -435,6 +440,26 @@ export class HostSessionDataPlane {
             ...routed.result,
             sessionKey: entry.sessionKey,
             ...(mode === 'fork' ? { sourceThreadId: entry.sessionKey, sourceThreadIri } : {}),
+            mode,
+            transportId: routed.transportId,
+          },
+        };
+      }
+
+      if (routed.result.queued === true) {
+        const queuedMessageId = typeof routed.result.queuedMessageId === 'string' && routed.result.queuedMessageId.trim()
+          ? routed.result.queuedMessageId.trim()
+          : undefined;
+        return {
+          statusCode: 200,
+          payload: {
+            ok: true,
+            delivery: 'queued',
+            queued: true,
+            ...(queuedMessageId ? { queuedMessageId } : {}),
+            replyText: typeof routed.result.replyText === 'string' ? routed.result.replyText : '',
+            sessionKey: entry.sessionKey,
+            nativeSessionId: entry.nativeSessionId,
             mode,
             transportId: routed.transportId,
           },

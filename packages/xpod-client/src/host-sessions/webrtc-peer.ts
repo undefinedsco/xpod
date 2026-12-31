@@ -1,4 +1,10 @@
-import { type ContinueCommandRunner, type ContinueMode, type HostHarnessContinuationRegistry } from './continue.js';
+import type { PerSessionContinuationQueue } from './continue-queue.js';
+import {
+  type ContinueCommandRunner,
+  type ContinueMode,
+  type HostHarnessContinuationRegistry,
+  type HostSessionActionCapabilities,
+} from './continue.js';
 import { redactSecrets } from './redaction.js';
 import type { HostHarnessScannerRegistry } from './registry.js';
 import { executeHostRpc } from './rpc-executor.js';
@@ -65,7 +71,13 @@ export type HostRpcDataChannelResponse =
     ok: true;
     result:
       | { messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
-      | { replyText: string; newNativeSessionId?: string; model?: string };
+      | {
+        replyText: string;
+        newNativeSessionId?: string;
+        model?: string;
+        queued?: boolean;
+        queuedMessageId?: string;
+      };
   }
   | {
     type: 'rpc_response';
@@ -76,7 +88,7 @@ export type HostRpcDataChannelResponse =
       message: string;
       sessionStatus?: 'active';
       suggestion?: 'fork_or_wait';
-      capabilities?: { canTakeover: boolean; canFork: boolean };
+      capabilities?: HostSessionActionCapabilities;
     };
   };
 
@@ -268,6 +280,7 @@ export class DataChannelFrameAssembler {
 export interface HostWebRtcPeerManagerOptions {
   scannerRegistry?: HostHarnessScannerRegistry;
   continuationRegistry?: HostHarnessContinuationRegistry;
+  queue?: PerSessionContinuationQueue;
   homeDir?: string;
   allowedSessionRoots?: readonly string[];
   runner?: ContinueCommandRunner;
@@ -542,6 +555,7 @@ export class HostWebRtcPeerManager {
     const outcome = await executeHostRpc(op, rawPayload, {
       scannerRegistry: this.options.scannerRegistry,
       continuationRegistry: this.options.continuationRegistry,
+      queue: this.options.queue,
       homeDir: this.options.homeDir,
       allowedSessionRoots: this.options.allowedSessionRoots,
       runner: this.options.runner,

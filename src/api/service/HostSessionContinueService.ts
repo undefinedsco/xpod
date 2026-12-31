@@ -66,6 +66,8 @@ export interface HostSessionContinuationResponse {
   replyText: string;
   newNativeSessionId?: string;
   model?: string;
+  queued?: boolean;
+  queuedMessageId?: string;
 }
 
 export interface HostSessionContinuationExecutor {
@@ -342,16 +344,21 @@ export class HostSessionContinueService {
       canTakeover: adapter?.supportsTakeover === true,
       canFork: true,
     };
+    const canContinueWhileActive = protocol.canContinueWhileActive === true || adapterCapabilities.canContinueWhileActive === true;
+    const hasCanContinueWhileActive = typeof protocol.canContinueWhileActive === 'boolean'
+      || typeof adapterCapabilities.canContinueWhileActive === 'boolean';
     const capabilities: HostSessionCapabilities = {
       resumable: typeof protocol.resumable === 'boolean' ? protocol.resumable : adapterCapabilities.resumable,
       canTakeover: typeof protocol.canTakeover === 'boolean'
         ? protocol.canTakeover
         : (typeof protocol.resumable === 'boolean' ? protocol.resumable && adapterCapabilities.canTakeover : adapterCapabilities.canTakeover),
       canFork: typeof protocol.canFork === 'boolean' ? protocol.canFork : adapterCapabilities.canFork,
+      ...(hasCanContinueWhileActive ? { canContinueWhileActive } : {}),
     };
     const actionCapabilities = {
       canTakeover: capabilities.canTakeover,
       canFork: capabilities.canFork,
+      ...(hasCanContinueWhileActive ? { canContinueWhileActive } : {}),
     };
     if (mode === 'takeover' && !capabilities.canTakeover) {
       return {
@@ -377,9 +384,11 @@ export class HostSessionContinueService {
     const recentlyActive = activeWithinSeconds > 0 && ageMs <= activeWithinSeconds * 1000;
 
     // When executing server-side (no pre-computed replyText from CLI), guard
-    // against resuming a session that is actively being written elsewhere.
+    // against resuming a session that is actively being written elsewhere unless
+    // the adapter/session supports non-competing active continuation (the host
+    // remains fail-closed if the daemon is unavailable).
     // `mode === 'takeover'` intentionally bypasses this guard to take ownership.
-    if (mode === 'resume' && input.replyText === undefined && (currentStatus === 'active' || recentlyActive)) {
+    if (mode === 'resume' && input.replyText === undefined && (currentStatus === 'active' || recentlyActive) && !canContinueWhileActive) {
       return {
         statusCode: 409,
         payload: {
@@ -471,9 +480,44 @@ export class HostSessionContinueService {
       };
     }
 
+    const buildQueuedPayload = (
+      outcome: { replyText: string; queuedMessageId?: string; newNativeSessionId?: string },
+      finalReplyText: string,
+    ): Record<string, unknown> => {
+      if ((mode === 'resume' || mode === 'takeover')
+        && requiresOriginalIdentity
+        && outcome.newNativeSessionId !== originalNativeSessionId) {
+        throw Object.assign(new Error('Native continuation did not confirm the original session identity; no reply was saved.'), {
+          statusCode: 502,
+        });
+      }
+      const queuedMessageId = typeof outcome.queuedMessageId === 'string' && outcome.queuedMessageId.trim()
+        ? outcome.queuedMessageId.trim()
+        : undefined;
+      return {
+        ok: true,
+        delivery: 'queued',
+        queued: true,
+        ...(queuedMessageId ? { queuedMessageId } : {}),
+        replyText: finalReplyText,
+        sessionKey: threadLocalId,
+        threadId: threadLocalId,
+        threadIri: matchedThreadIri,
+        nativeSessionId,
+        mode,
+        ...(outcome.newNativeSessionId ? { newNativeSessionId: outcome.newNativeSessionId } : {}),
+      };
+    };
+
     if (this.executor) {
       const execResult = await this.executor.continueSession(execRequest);
       const finalReplyText = sanitizeHostSessionText(execResult.replyText, HOST_SESSION_MAX_MESSAGE_CHARS).trim();
+      if (execResult.queued === true) {
+        return {
+          statusCode: 200,
+          payload: buildQueuedPayload(execResult, finalReplyText),
+        };
+      }
       return {
         statusCode: 200,
         payload: await this.persistContinuedTurn({
@@ -491,6 +535,12 @@ export class HostSessionContinueService {
         try {
           const execResult = await broker.executeLocal(execRequest, { activeWithinSeconds });
           const finalReplyText = sanitizeHostSessionText(execResult.replyText, HOST_SESSION_MAX_MESSAGE_CHARS).trim();
+          if (execResult.queued === true) {
+            return {
+              statusCode: 200,
+              payload: buildQueuedPayload(execResult, finalReplyText),
+            };
+          }
           return {
             statusCode: 200,
             payload: await this.persistContinuedTurn({
@@ -529,6 +579,9 @@ export class HostSessionContinueService {
         activeWithinSeconds,
         onCompleted: async (outcome) => {
           const finalReplyText = sanitizeHostSessionText(outcome.replyText, HOST_SESSION_MAX_MESSAGE_CHARS).trim();
+          if (outcome.queued === true) {
+            return buildQueuedPayload(outcome, finalReplyText);
+          }
           return this.persistContinuedTurn({
             ...persistParamsBase,
             finalReplyText,
