@@ -7,6 +7,7 @@ import {
   DEFAULT_MAX_FILE_BYTES,
   DEFAULT_MAX_MESSAGES,
   DEFAULT_MAX_MESSAGE_CHARS,
+  DEFAULT_PER_HARNESS_SCAN_LIMIT,
   DEFAULT_SCAN_LIMIT,
   type HostHarnessScanOptions,
   type HostHarnessSessionMessage,
@@ -35,6 +36,14 @@ export function resolveScanLimit(options: HostHarnessScanOptions): number {
     return Math.min(Math.floor(value), 200);
   }
   return DEFAULT_SCAN_LIMIT;
+}
+
+export function resolvePerHarnessScanLimit(options: HostHarnessScanOptions): number {
+  const value = options.perHarnessLimit;
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.min(Math.floor(value), 200);
+  }
+  return DEFAULT_PER_HARNESS_SCAN_LIMIT;
 }
 
 export function resolveMaxMessages(options: HostHarnessScanOptions): number {
