@@ -462,6 +462,66 @@ describe('CloudGatewayModelsClient', () => {
     expect(JSON.stringify(error)).not.toContain(secret);
   });
 
+  describe('a deployment model that is briefly unavailable', () => {
+    const unavailable = () => new Response(JSON.stringify({ error: { message: 'sk-SENTINEL busy' } }), { status: 503 });
+    const answer = () => Response.json({ choices: [ { message: { content: 'ok' }, finish_reason: 'stop' } ] });
+    const client = (replies: Array<() => Response>, options: Partial<CloudGatewayModelsClientOptions> = {}) => {
+      const fetchImpl = vi.fn(async() => (replies.length > 1 ? replies.shift()! : replies[0])());
+      return { fetchImpl, client: new CloudGatewayModelsClient({
+        cloudGatewayOrigin: 'http://ai-gateway', deploymentOwned: true, authorize: () => 'Bearer sk-SENTINEL',
+        unavailableRetryMs: [ 1, 1 ], fetch: fetchImpl as unknown as typeof fetch, ...options,
+      }) };
+    };
+    const request = { auth: AUTH, protocol: 'chatCompletions' as const, body: CHAT_BODY };
+
+    it('is asked again and answers', async() => {
+      const busy = client([ unavailable, unavailable, answer ]);
+      await expect(busy.client.completeJson(request)).resolves.toMatchObject({ choices: [ { finish_reason: 'stop' } ] });
+      expect(busy.fetchImpl).toHaveBeenCalledTimes(3);
+    });
+
+    it('is asked again before a stream started, and never after', async() => {
+      const stream = () => new Response([
+        'data: {"id":"c","choices":[{"index":0,"delta":{"role":"assistant","content":"ok"}}]}',
+        'data: {"id":"c","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}', 'data: [DONE]', '',
+      ].join('\n\n'), { headers: { 'content-type': 'text/event-stream' } });
+      const busy = client([ unavailable, stream ]);
+      const events: GatewayEvent[] = [];
+      for await (const event of busy.client.executeStream(request)) events.push(event);
+      expect(events.filter(({ type }) => type === 'response.started')).toHaveLength(1);
+      expect(events.at(-1)).toMatchObject({ type: 'response.completed' });
+      expect(busy.fetchImpl).toHaveBeenCalledTimes(2);
+    });
+
+    it('fails without its text once every retry was used', async() => {
+      const busy = client([ unavailable ]);
+      const failure = await busy.client.completeJson(request).catch((error: unknown) => error) as Error;
+      expect(failure).toMatchObject({ code: 'provider_error', status: 503, message: 'Deployment model inference failed' });
+      expect(busy.fetchImpl).toHaveBeenCalledTimes(3);
+    });
+
+    it('stops waiting when the caller leaves', async() => {
+      const caller = new AbortController();
+      const busy = client([ unavailable ], { unavailableRetryMs: [ 60_000 ] });
+      const asked = busy.client.completeJson({ ...request, signal: caller.signal });
+      await vi.waitFor(() => expect(busy.fetchImpl).toHaveBeenCalledOnce());
+      caller.abort(new Error('left'));
+      await expect(asked).rejects.toThrow();
+      expect(busy.fetchImpl).toHaveBeenCalledOnce();
+    });
+
+    it('is not asked again for any other failure, nor by a client that forwards the caller', async() => {
+      for (const status of [ 400, 429, 500, 502 ]) {
+        const failing = client([ () => new Response('{}', { status }) ]);
+        await expect(failing.client.completeJson(request)).rejects.toMatchObject({ status });
+        expect(failing.fetchImpl).toHaveBeenCalledOnce();
+      }
+      const forwarding = client([ unavailable ], { deploymentOwned: false });
+      await expect(forwarding.client.completeJson(request)).rejects.toMatchObject({ status: 503 });
+      expect(forwarding.fetchImpl).toHaveBeenCalledOnce();
+    });
+  });
+
   it('does not retain a deployment key in the inference failure cause', async() => {
     const secret = 'sk-network-SENTINEL';
     const fetchImpl = vi.fn(async() => {

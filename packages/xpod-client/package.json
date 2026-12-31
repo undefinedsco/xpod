@@ -27,19 +27,24 @@
     "test": "bun test ./tests"
   },
   "peerDependencies": {
-    "@inrupt/solid-client-authn-node": "^3.1.1"
+    "@inrupt/solid-client-authn-node": "^3.1.1",
+    "werift": "^0.29.5"
   },
   "devDependencies": {
     "@inrupt/solid-client-authn-node": "^3.1.1",
     "typescript": "5.5",
     "@types/node": "^24.10.1",
-    "@undefineds.co/xpod-cli": "workspace:*"
+    "@undefineds.co/xpod-cli": "workspace:*",
+    "werift": "^0.29.5"
   },
   "engines": {
     "node": ">=24 <25"
   },
   "peerDependenciesMeta": {
     "@inrupt/solid-client-authn-node": {
+      "optional": true
+    },
+    "werift": {
       "optional": true
     }
   },

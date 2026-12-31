@@ -196,6 +196,10 @@ function remainingDynamicLoads(repoRoot: string, buildRoot: string, product: Api
   return dynamicLoadTexts(loads.dynamic.filter(call => !qualified.includes(call)), loads.syntax);
 }
 
+// Optional peer/host-only specifiers referenced behind lazy dynamic imports in
+// shared workspace libraries; never bundled into or required by the API server.
+const optionalApiExternalSpecifiers: ReadonlyArray<string> = ['werift'];
+
 export async function buildApiBundleProducts(repoRoot: string, out: string, declaredRuntimePackages: string[]): Promise<ApiBundleReceipt> {
   mkdirSync(out, { recursive: true });
   const products: ApiBundleProduct[] = [];
@@ -204,7 +208,7 @@ export async function buildApiBundleProducts(repoRoot: string, out: string, decl
     const artifact = apiRuntimeArtifacts[role];
     const adapters: AdapterReceipt[] = [];
     const config = { sourcemap: role === 'main' ? 'external' as const : undefined, define: { __XPOD_PACKAGED_CAPABILITIES__: 'true' }, entrypoints: [path.join(repoRoot, artifact.source)], target: 'node' as const, format: 'esm' as const,
-      external: apiRuntimeImportDeclarations.filter(item => item.externalize).map(item => item.specifier),
+      external: [...apiRuntimeImportDeclarations.filter(item => item.externalize).map(item => item.specifier), ...optionalApiExternalSpecifiers],
       metafile: true, plugins: [observableStoreBundlePlugin(repoRoot, row => adapters.push(row)), packageRootBundlePlugin(repoRoot, row => adapters.push(row)), piWorkerBundlePlugin(repoRoot, row => adapters.push(row)),
         capabilityLibraryBundlePlugin(repoRoot, row => adapters.push(row)), xpodClientSqliteBundlePlugin(repoRoot, row => adapters.push(row))] };
     const buildCwd = process.cwd();
@@ -313,7 +317,8 @@ export function verifyApiBundleProducts(repoRoot: string, buildRoot: string, rec
     if (JSON.stringify(product.runtimeImports) !== JSON.stringify(runtimeImportBindings(repoRoot, metadata, externals))) throw new Error('API runtime external owner binding drift');
     for (const external of externals) {
       const packageName = external.startsWith('@') ? external.split('/').slice(0, 2).join('/') : external.split('/')[0];
-      if (!nodeBuiltins.get(external) && external !== 'bun:sqlite' && !declaredRuntimePackages.includes(packageName)
+      if (!nodeBuiltins.get(external) && external !== 'bun:sqlite' && !optionalApiExternalSpecifiers.includes(external)
+        && !declaredRuntimePackages.includes(packageName)
         && !product.runtimeImports.some(item => item.specifier === packageName)) throw new Error('Undeclared API bundle external: ' + external);
     }
     const localAdapters = new Set<string>();

@@ -7,7 +7,7 @@
 ## 1. 目标
 
 - 用户派任务时只说做什么、在哪个仓库。副本、依赖和回收由 Xpod 负责。
-- 权限只有一套规则，对所有 harness 相同，能在 LinX 查看和撤销，换设备仍有效。
+- 权限只有一套规则，对所有 harness 相同。副本里自动做，出了副本才问；助理代做的每个决定都能在 LinX 查看，并按类收回。
 - 设备主人始终能给自己的电脑设上限，拿到 Pod 写权限的人不能越过它。
 
 ## 2. 现状
@@ -16,7 +16,7 @@
 |---|---|---|
 | 权限判断 | AGY、Claude、Codex、DSH 共用一个权限桥，规则按操作判断，不看 harness | `createReviewedAcpInstallation.ts`、`RoutineWorkspaceApprovals.ts` |
 | 免问范围 | 写在本机 `native-acp-review.json` 的 `routine` | `ApprovedNativeAcpReview.ts` |
-| Pod 授权 | 模型和 LinX 页面已有，Xpod 执行时不读取 | `grantResource` |
+| 停下来问 | **`xpod worker` 已实现**：用户同意、不同意，或由助理定（第 3.2 节） | `ApprovalJudge.ts`、`DelegatedApproval.ts` |
 | 自动建副本 | **`xpod worker` 已实现**：任务带 `--repository` 和 `--base` 时，worker 按本机登记建独立副本、以副本为目录运行任意已审核 harness、把改动存成来源仓库的新分支 `xpod/<任务名>`、再回收。经审核的启动路径仍拒绝 `worktree`；`GitWorktreeService` 不用于此 | `ManagedWorkCopies.ts`、`RepositoryWork.ts`、`AgentWorker.ts`、`WorkCopyBranchWriter.ts` |
 | 仓库登记 | **已实现**：`xpod worker repo add/remove/list` 在本机登记来源目录、允许的 harness、设备上限（`--routine`）、可选准备命令、副本数和磁盘上限，并在 Pod 建立或复用 `repositoryResource` | `AgentWorkerRepositoryCommand.ts`、`WorkCopyRepositoryRegistry.ts`、`WorkCopyPodStore.ts` |
 | 派任务 | **已实现**：`xpod task dispatch --repository <IRI> --base <分支或提交>` 写入 Task 的 `repository`、`baseRef`；`Task.workspace` 必填，仓库任务把它设为仓库 IRI，设备不从任务里读任何本机路径 | `packages/xpod-cli/src/commands/task.ts` |
@@ -30,39 +30,49 @@
 
 ## 3. 权限
 
-### 3.1 取交集
+> 2026-12-30 用户决定：仓库任务不再使用 Pod 逐项授权（原 3.1–3.4）。用户平时让 AI 自动干活，逐项批准只增加负担，不增加保护。
 
-一个操作要免问执行，必须同时满足：
+### 3.1 副本里自动做
 
-1. **程序硬边界**：联网、安装依赖、git 写操作、副本以外的读写永远不免问。沿用现有规则。
-2. **设备上限**：本机文件声明这台设备最多放到什么程度。
-3. **Pod 授权**：存在未撤销、覆盖该仓库和该操作的 `grantResource`。
-4. **任务限制**：`ownedPaths`、只读角色等只能收窄。
-5. **系统沙箱**：本次启动已由运行时探测证实。
+Xpod 为任务建的副本里，读写、运行命令、测试和本地提交都不问。两件事就是用户的同意：在这台电脑登记仓库，以及 harness 运行在已探测证实的系统沙箱里。沙箱没有证实时，每一步仍然询问。
 
-任一项不满足，就走现有审批。拒绝、读不到或无法判断，都不能当成允许。
+规则在共用权限桥里（`withWorkCopyAutonomy`），不看 harness。harness 要做副本以外的事（联网、安装依赖、推送、读写副本以外的路径、程序不认识的工具）时，它的请求照常发出，也就是 worker 停下来问。
 
-### 3.2 Pod 授权的写法
+用 `xpod worker allow` 直接登记的目录不是副本，仍按“设备上限 + Pod 授权”判断（`withRoutineWorkspaceApprovals`）。
 
-复用 `grantResource`，不建新表：
+### 3.2 停下来问的时候谁来定
 
-- `target`：仓库的资源 IRI；
-- `action`：`read`、`edit`、`test` 三个操作类，IRI 词表先在 `@undefineds.co/models` 定义；
-- `effect`、`riskCeiling`、`revokedAt`：沿用现有含义。
+同一条 Approval 上有三种结果：用户同意、用户不同意、交给助理（LinX，名字由用户取）定。
 
-只有所有者能写入和撤销。Worker 和 SuperAgent 都没有 `settings/` 的写权限，这一点保持不变。
+| 助理的把握 | 做法 |
+|---|---|
+| 高 | 10 秒后按它的意见办 |
+| 中 | 10 分钟后按它的意见办；用户正在看这条时，客户端把时间提前到 1 分钟后 |
+| 低 | 一直等用户 |
 
-这三类操作由程序确定判断，不经过决策模型，也不进入反悔窗口。其他操作仍按 Grant 加自动审批的流程处理。
+- **用户永远优先。** 每次先读用户自己的决定。助理写决定时带条件，别人已经定了就不写。
+- **判断在执行设备上做**（`ApprovalJudge.ts`、`DelegatedApproval.ts`），所以手机和网页都关着也能继续。设备只认自己作出的助理决定；Pod 里写着助理名字但不是本设备作出的决定不算数。
+- **worker 写的内容只当材料，不当指令。** 判断用单独的模型调用，不在干活的会话里进行。
+- 删除、发布、花钱、动账号这几类难以撤回，同意时把握自动降一档；不同意不降。没有固定的禁止清单。
+- 判断用助理自己的模型（Pod 里 `agents/__secretary__/` 的 `model`），经 Pod 的 Gateway 调用，设备上不用配置。连不上时换用户的其他模型；全都不行就停下来写明原因，并自己重试。每条新请求都先试助理自己的模型。
+- 登录账号的请求不经过助理，只能本人办。
 
-### 3.3 撤销与断网
+### 3.3 与客户端的约定
 
-- 任务开始时读取授权，运行中最多缓存 60 秒。撤销后，新操作最迟 60 秒内恢复询问。
-- 读不到 Pod 时不沿用过期缓存，恢复询问。已经在执行的单个操作不强行中断。
-- 每次自动放行都记录规则、授权 IRI 和工具调用 id。
+不新增模型字段：
 
-### 3.4 `routine` 的去向
+| Approval 字段 | 含义 |
+|---|---|
+| `assignedTo` | 用户的 WebID；改成助理的 IRI 表示“让它定” |
+| `leaseOwner` = `linx:auto-judge`、`leaseExpiresAt` | 助理作决定的时刻。客户端只能提前，推后不生效 |
+| `context` | JSON。`assistantDecision` 是 `AssistantDecisionState`（问题、原因、意见、把握、阶段），原有文字在 `text` |
+| `decisionBy`、`decisionRole` = `secretary`、`onBehalfOf`、`reason` | 助理作的决定 |
 
-`routine` 改为设备上限，不再单独放行。已有声明按同样范围迁移为上限，并提示用户在 LinX 确认一次对应的 Pod 授权；确认前全部询问。不保留“没有 Pod 授权就用本机声明”的回退。
+每次决定另写一条 `auditResource`（`inbox.approval.auto_approved` 或 `auto_rejected`）。
+
+**收回一类**：写一条 `grantResource`，`effect` 为 `deny`，`action` 为 `urn:xpod:decision-kind:<类别>`，`target` 为助理 IRI。类别清单是 `DECISION_KINDS`。倒数开始时和作决定前各读一次；读不到就不替用户决定。
+
+写进 Pod 的问题和原因由判断模型用平常话概括，不含命令原文和本机路径。命令、改动等细节会发给用户自己选的模型。
 
 ## 4. 工作区
 
@@ -123,7 +133,7 @@
 |---|---|---|
 | 1 | models：仓库、基线、副本、账号名字段和三个操作词 | 发布并通过往返读写测试 |
 | 2 | 工作区准备与回收 | 同一仓库两个任务并行，互不影响；未保存的改动不会被删 |
-| 3 | 权限取交集，`routine` 改为上限 | 五项条件逐一缺失时都会询问；撤销 60 秒内生效 |
+| 3 | 副本内自动做；停下来问时由用户或助理定 | 四种 harness 结果相同；用户优先；收回一类后立即改为询问 |
 | 4 | `worker allow` 覆盖四种 ACP harness，Pi 接入同一判断 | 同一组用例在每个 harness 上结果相同 |
 | 5 | 账号与目录脱钩 | 同一仓库用两个账号并行；续接不换账号 |
 | 6 | LinX：仓库、授权、账号的查看与撤销 | 真机走通登记、派活、撤销 |

@@ -106,6 +106,7 @@ export class InstalledAcpDevices {
     authorizeScheduledTask(task: Pick<TaskRecordData, 'authBinding'>, context: StoreContext): Promise<boolean>;
     resolveSuperAgentControl?: LocalAcpRunDeviceOptions['resolveSuperAgentControl'];
     openModelAccess?: LocalAcpRunDeviceOptions['openModelAccess'];
+    approvalJudge?: LocalAcpRunDeviceOptions['approvalJudge'];
     resolveTaskPolicy?: LocalAcpRunDeviceOptions['resolveTaskPolicy'];
   }) {
     this.customMaxConcurrentRuns = this.readPersistedMaxConcurrentRuns();
@@ -620,6 +621,7 @@ export class InstalledAcpDevices {
       },
       ...(this.options.resolveSuperAgentControl ? { resolveSuperAgentControl: this.options.resolveSuperAgentControl } : {}),
       ...(this.options.openModelAccess ? { openModelAccess: this.options.openModelAccess } : {}),
+      ...(this.options.approvalJudge ? { approvalJudge: this.options.approvalJudge } : {}),
       ...(this.options.resolveTaskPolicy ? { resolveTaskPolicy: this.options.resolveTaskPolicy } : {}),
       resolveMaxConcurrentRuns: () => this.resolveEffectiveLimit(),
     }).then(opened => {

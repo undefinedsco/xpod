@@ -367,6 +367,13 @@ function extractClaudeTextContent(content: unknown): string {
   return parts.join('\n\n').trim();
 }
 
+const CLAUDE_REMOTE_CONTROL_BRIDGE_RE = /(?:^|[/\\_-])bridge-cse[_-]/u;
+
+export function isClaudeRemoteControlBridgeSource(sourcePath?: string): boolean {
+  if (!sourcePath?.trim()) return false;
+  return CLAUDE_REMOTE_CONTROL_BRIDGE_RE.test(sourcePath.trim());
+}
+
 export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'claude-code';
   readonly supportsResume = true;
@@ -374,7 +381,10 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
   readonly supportsFork = true;
   readonly executorId = 'claude-acp';
 
-  resolveCapabilities(): HostSessionCapabilities {
+  resolveCapabilities(input?: { sourcePath?: string }): HostSessionCapabilities {
+    if (isClaudeRemoteControlBridgeSource(input?.sourcePath)) {
+      return { resumable: true, canTakeover: false, canFork: true };
+    }
     return { resumable: true, canTakeover: true, canFork: true };
   }
 
@@ -386,7 +396,7 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
         harnessId: this.harnessId,
         strategy: 'native-fork',
         executable: 'claude',
-        args: ['--resume', sessionId, '--fork-session', '-p', prompt, '--output-format', 'stream-json'],
+        args: ['--resume', sessionId, '--fork-session', '-p', prompt, '--output-format', 'stream-json', '--verbose'],
         prompt,
         usedHandoff: false,
       };
@@ -395,7 +405,7 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
       harnessId: this.harnessId,
       strategy: 'native-resume',
       executable: 'claude',
-      args: ['--resume', sessionId, '-p', prompt, '--output-format', 'stream-json'],
+      args: ['--resume', sessionId, '-p', prompt, '--output-format', 'stream-json', '--verbose'],
       prompt,
       usedHandoff: false,
     };
@@ -1100,11 +1110,14 @@ export async function executeContinuation(
     canFork: true,
   };
   if (mode === 'takeover' && !capabilities.canTakeover) {
+    const message = harnessId === 'claude-code' && isClaudeRemoteControlBridgeSource(options.sourcePath)
+      ? '该会话由 Claude Remote Control 远程托管，无法直接结束接管，请使用 FORK 模式基于当前上下文新开分支继续。'
+      : `Session takeover is not supported for harness "${harnessId}" with this session source.`;
     return {
       ok: false,
       code: 'takeover_unsupported',
       status: 400,
-      message: `Session takeover is not supported for harness "${harnessId}" with this session source.`,
+      message,
       harnessId,
       mode,
       nativeSessionId: options.nativeSessionId,

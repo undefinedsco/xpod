@@ -132,6 +132,14 @@ export const ROUTINE_WORKSPACE_OPERATIONS = {
   controlCommands: [ [ 'superagent' ], [ 'task', 'dispatch' ], [ 'report', 'submit' ] ],
   /** Options that would point the `xpod` command somewhere other than this Run's own scope. */
   controlRedirectOptions: [ '--url', '--pod-url', '--workspace', '--repository' ],
+  /** What a command inside a work copy is still asked about, besides the network and install limits below. */
+  leavingCopy: {
+    /** Words that only start another program. */
+    runners: [ 'env', 'command', 'exec', 'nohup', 'time', 'xargs', 'if', 'then', 'else', 'do', 'while', 'until', '!' ],
+    /** Programs that act on other systems or on the computer itself. */
+    commands: [ 'gh', 'docker', 'kubectl', 'sudo', 'osascript', 'open', 'launchctl', 'security', 'defaults' ],
+    subcommands: { npm: [ 'publish' ], yarn: [ 'publish' ], pnpm: [ 'publish' ], bun: [ 'publish' ], cargo: [ 'publish' ] },
+  },
   /**
    * Hard limits named for the owner when a request is not routine. They only
    * label why it needs a decision; they never make anything routine.
@@ -371,6 +379,72 @@ export function withRoutineWorkspaceApprovals(bridge: AcpPermissionBridge, roots
     },
     ...(bridge.responseWritten && { responseWritten: bridge.responseWritten.bind(bridge) }),
   };
+}
+
+/**
+ * Limits a copy lifts, per operation: its files are the task's own, and anything
+ * saved from it is a new branch. Only a command may be one this program does not
+ * recognize; a file tool that does not say where it acts is still asked about.
+ */
+const COPY_LIFTED_LIMITS: Readonly<Record<RoutineOperation, readonly ToolCallLimit[]>> = {
+  read: [], write: [ 'protected-path' ], command: [ 'unrecognized', 'protected-path', 'git-write' ],
+};
+
+/**
+ * The work inside a copy that Xpod made for one task. Registering the
+ * repository on the device and the OS sandbox around the executor are the
+ * owner's consent, so reading, editing, testing and running commands there are
+ * not asked one by one. What reaches past the copy (network, installation, paths
+ * outside, or a tool this program does not know) is the Worker asking, and goes on.
+ */
+export function withWorkCopyAutonomy(bridge: AcpPermissionBridge, roots: RoutineWorkspaceRoots,
+  audit: (entry: RoutineApprovalAudit) => void = logRoutineApproval): AcpPermissionBridge {
+  return {
+    async requestPermission(request: AcpPermissionRequest, signal: AbortSignal) {
+      const allow = request.options.filter(option => option.kind === 'allow_once');
+      const tool = isRecord(request.toolCall) ? toolOperation(request.toolCall) : undefined;
+      if (request.outerSandbox === true && tool && allow.length === 1 && !signal.aborted &&
+          (tool.operation !== 'command' || staysInCopy(request.toolCall)) &&
+          analyzeToolCallScope(request.toolCall, roots).limits.every(limit => COPY_LIFTED_LIMITS[tool.operation].includes(limit))) {
+        const { toolCallId } = request.toolCall as { toolCallId?: unknown };
+        audit({ rule: 'work-copy', operation: tool.operation, ...(typeof toolCallId === 'string' && { toolCallId }), grants: [] });
+        return { outcome: 'selected' as const, optionId: allow[0].optionId };
+      }
+      return bridge.requestPermission(request, signal);
+    },
+    ...(bridge.responseWritten && { responseWritten: bridge.responseWritten.bind(bridge) }),
+  };
+}
+
+/** Whether a call says which command it runs and that command stays in the copy. */
+function staysInCopy(toolCall: unknown): boolean {
+  const input = isRecord(toolCall) && isRecord(toolCall.rawInput) ? toolCall.rawInput : {};
+  const command = firstString(input, P.commandFields);
+  return command !== undefined && !hasNonString(input, P.cwdFields) && !commandLeavesCopy(command);
+}
+
+/**
+ * Looks at every place of a command line where a program starts, also inside
+ * `sh -c "..."`, `$(...)`, a pipeline or behind `env` and `xargs`. A script that
+ * hides what it does is not seen here: the OS sandbox is the boundary, this only
+ * finds what a Worker plainly asks for.
+ */
+function commandLeavesCopy(text: string): boolean {
+  const { runners, commands, subcommands } = P.leavingCopy;
+  const starts = text.replace(/\s-[A-Za-z]*c\s+["']/gu, ' ; ').split(/[|&;\n(){}`]/u);
+  return starts.some(part => {
+    const words = part.trim().split(/\s+/u).map(word => word.replace(/^["'\\]+|["']+$/gu, '')).filter(Boolean);
+    while (words.length > 0 && (/^\w+=/u.test(words[0]) || words[0].startsWith('-') || (runners as readonly string[]).includes(path.basename(words[0])))) words.shift();
+    if (words.length === 0) return false;
+    const [ name, ...args ] = [ path.basename(words[0]), ...words.slice(1) ];
+    const module = /^python[\d.]*$/u.test(name) && args[0] === '-m' ? args.slice(1) : undefined;
+    const [ program, ...rest ] = module?.length ? module : [ name, ...args ];
+    const found = new Set<ToolCallLimit>();
+    hardCommandLimits([ program, ...rest ], found);
+    const leaving: Record<string, readonly string[]> = subcommands;
+    return found.has('network') || found.has('install') || (commands as readonly string[]).includes(program) ||
+      (Object.hasOwn(leaving, program) && rest.some(arg => leaving[program].includes(arg)));
+  });
 }
 
 function sameDecision(before: RoutineDecision, now: RoutineDecision): boolean {
