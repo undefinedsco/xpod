@@ -30,7 +30,21 @@ export type HostSessionContinueJobStatus =
   | 'failed'
   | 'expired';
 
-export type HostSessionBrokerOp = 'continue' | 'read_messages' | 'webrtc_offer';
+export type HostSessionBrokerOp = 'continue' | 'read_messages' | 'start' | 'webrtc_offer';
+
+export interface HostSessionStartJobRequest {
+  threadId: string;
+  threadIri: string;
+  chatIri: string;
+  harnessId: string;
+  harnessName: string;
+  nativeSessionId: string;
+  deviceId: string;
+  hostId: string;
+  cwd: string;
+  prompt: string;
+  model?: string;
+}
 
 export interface HostSessionWebRtcOfferJobRequest {
   signalId: string;
@@ -95,7 +109,7 @@ export type HostSessionContinueJobOutcome =
   }
   | {
     ok: false;
-    code: 'execution_failed';
+    code: 'execution_failed' | 'invalid_request' | 'create_unsupported';
     message?: string;
   };
 
@@ -106,7 +120,7 @@ export interface HostSessionContinueJobRecord {
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionWebRtcOfferJobRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionStartJobRequest | HostSessionWebRtcOfferJobRequest;
   activeWithinSeconds: number;
   status: HostSessionContinueJobStatus;
   result?: Record<string, unknown>;
@@ -123,7 +137,7 @@ export interface HostSessionContinueJobClaim {
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionWebRtcOfferJobRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionStartJobRequest | HostSessionWebRtcOfferJobRequest;
   activeWithinSeconds: number;
   createdAt: string;
   expiresAt: string;
@@ -171,7 +185,7 @@ export interface EnqueueHostSessionOpJobInput {
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionWebRtcOfferJobRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionStartJobRequest | HostSessionWebRtcOfferJobRequest;
   activeWithinSeconds: number;
   onCompleted?: HostSessionContinueJobCompletionCallback;
 }
@@ -408,9 +422,11 @@ export class HostSessionContinueBroker {
     const jobId = `hscj_${randomBytes(12).toString('hex')}`;
     const op: HostSessionBrokerOp = input.op === 'read_messages'
       ? 'read_messages'
-      : input.op === 'webrtc_offer'
-        ? 'webrtc_offer'
-        : 'continue';
+      : input.op === 'start'
+        ? 'start'
+        : input.op === 'webrtc_offer'
+          ? 'webrtc_offer'
+          : 'continue';
 
     const record: HostSessionContinueJobRecord = {
       jobId,
@@ -691,6 +707,9 @@ export class HostSessionContinueBroker {
         );
         record.status = 'failed';
         record.error = message;
+        if (input.outcome.code === 'invalid_request' || input.outcome.code === 'create_unsupported') {
+          record.result = { error: input.outcome.code, message };
+        }
       }
 
       record.updatedAt = this.now().toISOString();

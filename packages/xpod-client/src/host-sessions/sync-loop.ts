@@ -60,6 +60,8 @@ export interface HostSessionSyncLoopOptions {
   watchRoots?: readonly string[];
   watchDebounceMs?: number;
   watchImpl?: (dir: string, options: { recursive?: boolean }, listener: () => void) => Pick<FSWatcher, 'close'>;
+  /** Optional external wake callback registration for immediate best-effort rescans (e.g. after creating a session). */
+  registerWakeTrigger?: (wake: () => void) => void;
   timeoutMs?: number;
   backoffBaseMs?: number;
   backoffMaxMs?: number;
@@ -298,6 +300,15 @@ export async function runHostSessionSyncLoop(
       watchImpl: options.watchImpl,
     })
     : undefined;
+  let externalDirty = false;
+  let externalWake: (() => void) | undefined;
+  const triggerExternalWake = (): void => {
+    externalDirty = true;
+    const wake = externalWake;
+    externalWake = undefined;
+    wake?.();
+  };
+  options.registerWakeTrigger?.(triggerExternalWake);
 
   const syncUrl = `${origin}${HOST_SESSIONS_SYNC_PATH}`;
   const stats: HostSessionSyncLoopStats = {
@@ -464,8 +475,41 @@ export async function runHostSessionSyncLoop(
     if (options.once) break;
     if (options.maxCycles !== undefined && stats.cycles >= options.maxCycles) break;
     if (options.signal?.aborted) break;
+    if (externalDirty) {
+      externalDirty = false;
+      continue;
+    }
     if (watchTrigger) {
-      await watchTrigger.waitForNext(nextWaitMs, options.signal);
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          externalDirty = false;
+          if (externalWake === finish) externalWake = undefined;
+          resolve();
+        };
+        externalWake = finish;
+        void watchTrigger.waitForNext(nextWaitMs, options.signal).then(finish, finish);
+      });
+    } else if (options.registerWakeTrigger && !options.sleepImpl) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          externalDirty = false;
+          clearTimeout(timer);
+          if (onAbort && options.signal) options.signal.removeEventListener('abort', onAbort);
+          if (externalWake === finish) externalWake = undefined;
+          resolve();
+        };
+        const timer = setTimeout(finish, Math.max(0, nextWaitMs));
+        timer.unref?.();
+        const onAbort = options.signal ? () => finish() : undefined;
+        if (onAbort && options.signal) options.signal.addEventListener('abort', onAbort, { once: true });
+        externalWake = finish;
+      });
     } else {
       await sleepImpl(nextWaitMs, options.signal);
     }

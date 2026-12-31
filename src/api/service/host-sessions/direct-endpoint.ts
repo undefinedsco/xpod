@@ -114,6 +114,13 @@ export class InMemoryDirectEndpointStore {
     return record.directBaseUrl;
   }
 
+  /** Returns true only when an active endpoint is explicitly bound to `ownerWebId`. */
+  public isOwnedBy(deviceId: string, ownerWebId: string): boolean {
+    this.pruneExpired();
+    const record = this.endpoints.get(deviceId.trim());
+    return Boolean(record && record.ownerWebId === ownerWebId);
+  }
+
   /** Mints a short-lived HMAC-SHA256 bearer token for the authorized owner. */
   public mintToken(input: { ownerWebId: string; deviceId: string }): {
     directBaseUrl: string;
