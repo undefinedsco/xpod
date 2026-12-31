@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { isClaudeRemoteControlBridgeSource } from '../continue.js';
 import {
   asNonEmptyString,
   extractTextFromContent,
@@ -175,7 +176,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       model,
       sourcePath: filePath,
       resumable: this.resumable,
-      canTakeover: true,
+      canTakeover: !isClaudeRemoteControlBridgeSource(filePath),
       canFork: true,
       executorId: this.executorId,
       createdAt,
