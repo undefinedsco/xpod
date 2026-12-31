@@ -347,6 +347,7 @@ export class HostSessionContinueService {
     const canContinueWhileActive = protocol.canContinueWhileActive === true || adapterCapabilities.canContinueWhileActive === true;
     const hasCanContinueWhileActive = typeof protocol.canContinueWhileActive === 'boolean'
       || typeof adapterCapabilities.canContinueWhileActive === 'boolean';
+    const canQueueUntilIdle = protocol.canQueueUntilIdle === true || adapterCapabilities.canQueueUntilIdle === true;
     const capabilities: HostSessionCapabilities = {
       resumable: typeof protocol.resumable === 'boolean' ? protocol.resumable : adapterCapabilities.resumable,
       canTakeover: typeof protocol.canTakeover === 'boolean'
@@ -354,11 +355,13 @@ export class HostSessionContinueService {
         : (typeof protocol.resumable === 'boolean' ? protocol.resumable && adapterCapabilities.canTakeover : adapterCapabilities.canTakeover),
       canFork: typeof protocol.canFork === 'boolean' ? protocol.canFork : adapterCapabilities.canFork,
       ...(hasCanContinueWhileActive ? { canContinueWhileActive } : {}),
+      ...(canQueueUntilIdle ? { canQueueUntilIdle } : {}),
     };
     const actionCapabilities = {
       canTakeover: capabilities.canTakeover,
       canFork: capabilities.canFork,
       ...(hasCanContinueWhileActive ? { canContinueWhileActive } : {}),
+      ...(canQueueUntilIdle ? { canQueueUntilIdle } : {}),
     };
     if (mode === 'takeover' && !capabilities.canTakeover) {
       return {
@@ -388,7 +391,7 @@ export class HostSessionContinueService {
     // the adapter/session supports non-competing active continuation (the host
     // remains fail-closed if the daemon is unavailable).
     // `mode === 'takeover'` intentionally bypasses this guard to take ownership.
-    if (mode === 'resume' && input.replyText === undefined && (currentStatus === 'active' || recentlyActive) && !canContinueWhileActive) {
+    if (mode === 'resume' && input.replyText === undefined && (currentStatus === 'active' || recentlyActive) && !canContinueWhileActive && !canQueueUntilIdle) {
       return {
         statusCode: 409,
         payload: {

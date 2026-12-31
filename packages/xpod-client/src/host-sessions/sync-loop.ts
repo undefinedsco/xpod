@@ -111,12 +111,16 @@ export function sessionSyncFingerprint(
   session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'> & {
     title?: string;
     canContinueWhileActive?: boolean;
+    canQueueUntilIdle?: boolean;
   },
 ): string {
   const base = `${session.nativeSessionId}\0${session.updatedAt}\0${session.messageCount}\0${session.title ?? ''}`;
-  return typeof session.canContinueWhileActive === 'boolean'
+  const withActive = typeof session.canContinueWhileActive === 'boolean'
     ? `${base}\0${session.canContinueWhileActive ? '1' : '0'}`
     : base;
+  return typeof session.canQueueUntilIdle === 'boolean'
+    ? `${withActive}\0q${session.canQueueUntilIdle ? '1' : '0'}`
+    : withActive;
 }
 
 export function sessionSyncFingerprintKey(
@@ -377,10 +381,14 @@ export async function runHostSessionSyncLoop(
       const enriched: HostHarnessSessionSummary[] = await Promise.all(
         scanned.map(async (session) => {
           const caps = await resolveSessionCapabilities(session);
+          const extra: Partial<HostHarnessSessionSummary> = {};
           if (typeof caps?.canContinueWhileActive === 'boolean') {
-            return { ...session, canContinueWhileActive: caps.canContinueWhileActive };
+            extra.canContinueWhileActive = caps.canContinueWhileActive;
           }
-          return session;
+          if (typeof caps?.canQueueUntilIdle === 'boolean') {
+            extra.canQueueUntilIdle = caps.canQueueUntilIdle;
+          }
+          return Object.keys(extra).length > 0 ? { ...session, ...extra } : session;
         }),
       );
 

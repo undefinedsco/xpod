@@ -195,6 +195,7 @@ export class HostSessionDataPlane {
         canTakeover: session.canTakeover,
         canFork: session.canFork,
         ...(typeof session.canContinueWhileActive === 'boolean' ? { canContinueWhileActive: session.canContinueWhileActive } : {}),
+        ...(typeof session.canQueueUntilIdle === 'boolean' ? { canQueueUntilIdle: session.canQueueUntilIdle } : {}),
         ...(session.executorId ? { executorId: session.executorId } : {}),
         messageCount: session.messageCount,
         ...(preview ? { lastMessagePreview: preview } : {}),
@@ -367,12 +368,14 @@ export class HostSessionDataPlane {
       canFork: true,
     };
     const canContinueWhileActive = entry.canContinueWhileActive === true || adapterCaps.canContinueWhileActive === true;
+    const canQueueUntilIdle = entry.canQueueUntilIdle === true || adapterCaps.canQueueUntilIdle === true;
     const actionCapabilities = {
       canTakeover: entry.canTakeover && adapterCaps.canTakeover,
       canFork: entry.canFork && adapterCaps.canFork,
       ...(typeof entry.canContinueWhileActive === 'boolean' || typeof adapterCaps.canContinueWhileActive === 'boolean'
         ? { canContinueWhileActive }
         : {}),
+      ...(canQueueUntilIdle ? { canQueueUntilIdle } : {}),
     };
 
     if (mode === 'takeover' && !actionCapabilities.canTakeover) {
@@ -391,7 +394,7 @@ export class HostSessionDataPlane {
     const updatedMs = Date.parse(entry.updatedAt);
     const recentlyActive = Number.isFinite(updatedMs)
       && this.now().getTime() - updatedMs < this.activeWithinSeconds * 1_000;
-    if (mode === 'resume' && (entry.sessionStatus === 'active' || recentlyActive) && !canContinueWhileActive) {
+    if (mode === 'resume' && (entry.sessionStatus === 'active' || recentlyActive) && !canContinueWhileActive && !canQueueUntilIdle) {
       return {
         statusCode: 409,
         payload: {

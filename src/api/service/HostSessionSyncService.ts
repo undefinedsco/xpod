@@ -76,6 +76,7 @@ export type HostSessionInput = {
   canTakeover?: boolean;
   canFork?: boolean;
   canContinueWhileActive?: boolean;
+  canQueueUntilIdle?: boolean;
   executorId?: string;
   createdAt?: string;
   updatedAt?: string;
@@ -147,6 +148,7 @@ export interface ProjectedHostSession {
   canTakeover: boolean;
   canFork: boolean;
   canContinueWhileActive?: boolean;
+  canQueueUntilIdle?: boolean;
   executorId?: string;
   messageCount: number;
   createdAt: string;
@@ -425,6 +427,7 @@ export function validateAndSanitizeBatch(raw: unknown): {
     canTakeover: boolean;
     canFork: boolean;
     canContinueWhileActive?: boolean;
+    canQueueUntilIdle?: boolean;
     executorId?: string;
     createdAt: Date;
     updatedAt: Date;
@@ -471,6 +474,7 @@ export function validateAndSanitizeBatch(raw: unknown): {
     const canTakeover = typeof item.canTakeover === 'boolean' ? item.canTakeover : resumable;
     const canFork = typeof item.canFork === 'boolean' ? item.canFork : true;
     const canContinueWhileActive = typeof item.canContinueWhileActive === 'boolean' ? item.canContinueWhileActive : undefined;
+    const canQueueUntilIdle = typeof item.canQueueUntilIdle === 'boolean' ? item.canQueueUntilIdle : undefined;
     const executorId = optionalString(item.executorId, 80);
     const cwd = optionalString(item.cwd, 1024);
     const gitBranch = optionalString(item.gitBranch, 256);
@@ -536,6 +540,7 @@ export function validateAndSanitizeBatch(raw: unknown): {
       canTakeover,
       canFork,
       ...(canContinueWhileActive !== undefined ? { canContinueWhileActive } : {}),
+      ...(canQueueUntilIdle !== undefined ? { canQueueUntilIdle } : {}),
       executorId,
       createdAt,
       updatedAt,
@@ -733,6 +738,7 @@ export class HostSessionSyncService {
         canTakeover: session.canTakeover,
         canFork: session.canFork,
         ...(typeof session.canContinueWhileActive === 'boolean' ? { canContinueWhileActive: session.canContinueWhileActive } : {}),
+        ...(typeof session.canQueueUntilIdle === 'boolean' ? { canQueueUntilIdle: session.canQueueUntilIdle } : {}),
         ...(session.executorId ? { executorId: session.executorId } : {}),
         createdAt: threadCreatedAt.toISOString(),
         updatedAt: session.updatedAt.toISOString(),
@@ -870,6 +876,7 @@ export class HostSessionSyncService {
         canTakeover: session.canTakeover,
         canFork: session.canFork,
         ...(typeof session.canContinueWhileActive === 'boolean' ? { canContinueWhileActive: session.canContinueWhileActive } : {}),
+        ...(typeof session.canQueueUntilIdle === 'boolean' ? { canQueueUntilIdle: session.canQueueUntilIdle } : {}),
         ...(session.executorId ? { executorId: session.executorId } : {}),
         createdAt: threadCreatedAt.toISOString(),
         updatedAt: session.updatedAt.toISOString(),
@@ -1053,6 +1060,7 @@ export class HostSessionSyncService {
         canTakeover: typeof protocol.canTakeover === 'boolean' ? protocol.canTakeover : protocol.resumable === true,
         canFork: typeof protocol.canFork === 'boolean' ? protocol.canFork : true,
         ...(typeof protocol.canContinueWhileActive === 'boolean' ? { canContinueWhileActive: protocol.canContinueWhileActive } : {}),
+        ...(typeof protocol.canQueueUntilIdle === 'boolean' ? { canQueueUntilIdle: protocol.canQueueUntilIdle } : {}),
         ...(typeof protocol.executorId === 'string' ? { executorId: protocol.executorId } : {}),
         messageCount: typeof protocol.messageCount === 'number' ? protocol.messageCount : 0,
         createdAt,

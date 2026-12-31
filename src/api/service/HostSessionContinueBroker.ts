@@ -16,6 +16,8 @@ import { sanitizeHostSessionText } from './HostSessionSyncService';
 export const DEFAULT_BROKER_MAX_TOTAL_JOBS = 512;
 export const DEFAULT_BROKER_MAX_PENDING_PER_OWNER = 32;
 export const DEFAULT_BROKER_JOB_TTL_MS = 5 * 60_000;
+/** Lease applied once a host claims a job: must outlive queue-until-idle waiting (<= 30 min) plus execution. */
+export const DEFAULT_BROKER_RUNNING_JOB_TTL_MS = 45 * 60_000;
 export const DEFAULT_BROKER_DEFAULT_WAIT_MS = 25_000;
 export const DEFAULT_BROKER_MAX_WAIT_MS = 55_000;
 export const DEFAULT_DEVICE_ONLINE_WINDOW_MS = 60_000;
@@ -219,6 +221,7 @@ export interface HostSessionContinueBrokerOptions {
   maxTotalJobs?: number;
   maxPendingPerOwner?: number;
   jobTtlMs?: number;
+  runningJobTtlMs?: number;
   defaultWaitMs?: number;
   maxWaitMs?: number;
   deviceOnlineWindowMs?: number;
@@ -292,6 +295,7 @@ export class HostSessionContinueBroker {
   public readonly maxTotalJobs: number;
   public readonly maxPendingPerOwner: number;
   public readonly jobTtlMs: number;
+  public readonly runningJobTtlMs: number;
   public readonly defaultWaitMs: number;
   public readonly maxWaitMs: number;
   public readonly deviceOnlineWindowMs: number;
@@ -318,6 +322,7 @@ export class HostSessionContinueBroker {
     this.maxTotalJobs = options.maxTotalJobs ?? DEFAULT_BROKER_MAX_TOTAL_JOBS;
     this.maxPendingPerOwner = options.maxPendingPerOwner ?? DEFAULT_BROKER_MAX_PENDING_PER_OWNER;
     this.jobTtlMs = options.jobTtlMs ?? DEFAULT_BROKER_JOB_TTL_MS;
+    this.runningJobTtlMs = options.runningJobTtlMs ?? DEFAULT_BROKER_RUNNING_JOB_TTL_MS;
     this.defaultWaitMs = options.defaultWaitMs ?? DEFAULT_BROKER_DEFAULT_WAIT_MS;
     this.maxWaitMs = options.maxWaitMs ?? DEFAULT_BROKER_MAX_WAIT_MS;
     this.deviceOnlineWindowMs = options.deviceOnlineWindowMs ?? DEFAULT_DEVICE_ONLINE_WINDOW_MS;
@@ -824,6 +829,7 @@ export class HostSessionContinueBroker {
       job.status = 'running';
       job.claimToken = claimToken;
       job.updatedAt = this.now().toISOString();
+      this.extendRunningLease(job);
 
       return {
         jobId: job.jobId,
@@ -865,6 +871,21 @@ export class HostSessionContinueBroker {
       waiter.resolve(view);
     }
     this.completionWaiters.delete(jobId);
+  }
+
+  /** A claimed job may legitimately wait (queue-until-idle) before running; extend its lease past the queued TTL. */
+  private extendRunningLease(job: HostSessionContinueJobRecord): void {
+    const leaseMs = Math.max(this.runningJobTtlMs, 1);
+    const nowMs = this.now().getTime();
+    const newExpiry = nowMs + leaseMs;
+    if (newExpiry <= Date.parse(job.expiresAt)) return;
+    job.expiresAt = new Date(newExpiry).toISOString();
+    this.clearExpiryTimer(job.jobId);
+    const timer = setTimeout(() => {
+      this.expireJob(job.jobId);
+    }, leaseMs);
+    timer.unref?.();
+    this.expiryTimers.set(job.jobId, timer);
   }
 
   private clearExpiryTimer(jobId: string): void {

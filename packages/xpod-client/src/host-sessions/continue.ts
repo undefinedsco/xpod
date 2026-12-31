@@ -25,12 +25,16 @@ export interface HostSessionCapabilities {
   canTakeover: boolean;
   canFork: boolean;
   canContinueWhileActive?: boolean;
+  /** When true, a resume against an active session is held in the per-session queue until the session goes idle. */
+  canQueueUntilIdle?: boolean;
 }
 
 export interface HostSessionActionCapabilities {
   canTakeover: boolean;
   canFork: boolean;
   canContinueWhileActive?: boolean;
+  /** When true, a resume against an active session is held in the per-session queue until the session goes idle. */
+  canQueueUntilIdle?: boolean;
 }
 
 export type ContinueStrategy =
@@ -41,6 +45,9 @@ export type ContinueStrategy =
   | 'serialized-resume';
 
 export const DEFAULT_ACTIVE_WITHIN_SECONDS = 30;
+export const DEFAULT_QUEUE_UNTIL_IDLE_MAX_WAIT_MS = 10 * 60_000;
+export const MAX_QUEUE_UNTIL_IDLE_WAIT_MS = 30 * 60_000;
+export const DEFAULT_QUEUE_UNTIL_IDLE_POLL_MS = 1_000;
 export const DEFAULT_TAKEOVER_SIGTERM_WAIT_MS = 3_000;
 export const DEFAULT_TAKEOVER_FLUSH_WAIT_MS = 300;
 export const DEFAULT_CONTINUE_TIMEOUT_MS = 120_000;
@@ -100,6 +107,10 @@ export interface HostHarnessSessionContinuationAdapter {
   readonly supportsCreate?: boolean;
   /** Declarative flag indicating concurrent continuations may be dispatched while a session is active. */
   readonly supportsConcurrentContinue?: boolean;
+  /** Declarative flag: resume against an active session may wait (queued per session) until it goes idle instead of failing with 409. */
+  readonly supportsQueueUntilIdle?: boolean;
+  /** Adapter-preferred max wait for queue-until-idle (bounded by MAX_QUEUE_UNTIL_IDLE_WAIT_MS). */
+  readonly queueUntilIdleMaxWaitMs?: number;
   /** When true and continuing an active session, check for external owning CLI processes first and fail closed with 409 session_busy. */
   readonly requiresExternalOwnerCheckWhenActive?: boolean;
   /** Alternate executable basenames matched during process ownership checks (e.g. wrapper target binaries). */
@@ -240,6 +251,13 @@ export interface ExecuteContinuationOptions {
   queue?: PerSessionContinuationQueue;
   runner?: ContinueCommandRunner;
   takeover?: TakeoverProcessControl;
+  /** Queue-until-idle tuning (only used when the adapter declares canQueueUntilIdle). Injectable for tests. */
+  queueUntilIdle?: {
+    maxWaitMs?: number;
+    pollIntervalMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  };
 }
 
 export interface CreateSessionExecutionSuccess {
@@ -496,13 +514,14 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
   readonly supportsTakeover = true;
   readonly supportsFork = true;
   readonly supportsCreate = true;
+  readonly supportsQueueUntilIdle = true;
   readonly executorId = 'claude-acp';
 
   resolveCapabilities(input?: { sourcePath?: string }): HostSessionCapabilities {
     if (isClaudeRemoteControlBridgeSource(input?.sourcePath)) {
-      return { resumable: true, canTakeover: false, canFork: true };
+      return { resumable: true, canTakeover: false, canFork: true, canQueueUntilIdle: true };
     }
-    return { resumable: true, canTakeover: true, canFork: true };
+    return { resumable: true, canTakeover: true, canFork: true, canQueueUntilIdle: true };
   }
 
   buildCreateCommand(input: CreateSessionCommandInput): ContinueCommandSpec {
@@ -531,7 +550,7 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
         harnessId: this.harnessId,
         strategy: 'native-fork',
         executable: 'claude',
-        args: ['--resume', sessionId, '--fork-session', '-p', prompt, '--output-format', 'stream-json', '--verbose'],
+        args: ['--resume', sessionId, '--fork-session', '-p', '--output-format', 'stream-json', '--verbose', '--', prompt],
         prompt,
         usedHandoff: false,
       };
@@ -540,7 +559,7 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
       harnessId: this.harnessId,
       strategy: 'native-resume',
       executable: 'claude',
-      args: ['--resume', sessionId, '-p', prompt, '--output-format', 'stream-json', '--verbose'],
+      args: ['--resume', sessionId, '-p', '--output-format', 'stream-json', '--verbose', '--', prompt],
       prompt,
       usedHandoff: false,
     };
@@ -1332,6 +1351,9 @@ export async function resolveEffectiveHostSessionCapabilities(
     canTakeover: adapter.supportsTakeover,
     canFork: true,
   };
+  if (adapter.supportsQueueUntilIdle === true && base.canQueueUntilIdle === undefined) {
+    base.canQueueUntilIdle = true;
+  }
   if (!adapter.probeRuntimeCapabilities) {
     return base;
   }
@@ -1418,11 +1440,55 @@ export async function executeContinuation(
       };
     }
 
-    const activeCheck = await checkSessionActiveWrite(
+    const activeWithinSeconds = options.activeWithinSeconds ?? DEFAULT_ACTIVE_WITHIN_SECONDS;
+    let activeCheck = await checkSessionActiveWrite(
       options.sourcePath,
-      options.activeWithinSeconds ?? DEFAULT_ACTIVE_WITHIN_SECONDS,
+      activeWithinSeconds,
       options.nowMs ?? Date.now(),
     );
+
+    // Queue-until-idle: hold inside the per-session queue (never killing anything) until the
+    // session has been quiet for the active window. The loop only exits on a fresh idle check,
+    // so the spawn below always follows an up-to-date check.
+    if (
+      mode === 'resume'
+      && activeCheck.busy
+      && capabilities.canContinueWhileActive !== true
+      && capabilities.canQueueUntilIdle === true
+    ) {
+      const tuning = options.queueUntilIdle ?? {};
+      const now = tuning.now ?? Date.now;
+      const sleep = tuning.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
+      const requestedMax = tuning.maxWaitMs ?? adapter.queueUntilIdleMaxWaitMs ?? DEFAULT_QUEUE_UNTIL_IDLE_MAX_WAIT_MS;
+      const maxWaitMs = Math.min(MAX_QUEUE_UNTIL_IDLE_WAIT_MS, Math.max(0, Number.isFinite(requestedMax) ? requestedMax : DEFAULT_QUEUE_UNTIL_IDLE_MAX_WAIT_MS));
+      const pollMs = Math.max(1, tuning.pollIntervalMs ?? DEFAULT_QUEUE_UNTIL_IDLE_POLL_MS);
+      const startedAt = now();
+      while (activeCheck.busy) {
+        const elapsed = now() - startedAt;
+        if (elapsed >= maxWaitMs) {
+          return {
+            ok: false,
+            code: 'session_busy',
+            status: 409,
+            sessionStatus: 'active',
+            suggestion: 'fork_or_wait',
+            capabilities: {
+              canTakeover: capabilities.canTakeover,
+              canFork: capabilities.canFork,
+              canContinueWhileActive: false,
+              canQueueUntilIdle: true,
+            },
+            message: `Session "${nativeSessionId}" stayed active for ${Math.round(elapsed / 1000)}s while queued for idle (max wait ${Math.round(maxWaitMs / 1000)}s). The message was not sent; retry later or use --mode fork.`,
+            harnessId,
+            mode,
+            nativeSessionId,
+            activeCheck,
+          };
+        }
+        await sleep(Math.min(pollMs, maxWaitMs - elapsed));
+        activeCheck = await checkSessionActiveWrite(options.sourcePath, activeWithinSeconds, now());
+      }
+    }
 
     const sessionActive = mode === 'resume' && activeCheck.busy;
     if (sessionActive && capabilities.canContinueWhileActive !== true) {
