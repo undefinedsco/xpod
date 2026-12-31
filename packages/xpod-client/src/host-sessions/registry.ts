@@ -1,4 +1,4 @@
-import { resolveScanLimit } from './fs-utils.js';
+import { resolvePerHarnessScanLimit, resolveScanLimit } from './fs-utils.js';
 import { sanitizeSessionSummary } from './redaction.js';
 import { AntigravitySessionScanner } from './scanners/antigravity.js';
 import { ClaudeCodeSessionScanner } from './scanners/claude-code.js';
@@ -60,10 +60,16 @@ export class HostHarnessScannerRegistry {
     );
 
     const limit = resolveScanLimit(options);
+    const hasExplicitPerHarnessLimit = typeof options.perHarnessLimit === 'number'
+      && Number.isFinite(options.perHarnessLimit)
+      && options.perHarnessLimit > 0;
+    const perHarnessCap = hasExplicitPerHarnessLimit
+      ? resolvePerHarnessScanLimit(options)
+      : (activeScanners.length > 1 ? Math.min(limit, resolvePerHarnessScanLimit(options)) : limit);
     const maxChars = options.maxMessageChars;
     const nonEmptyBatches = batches
       .filter((batch) => batch.length > 0)
-      .map((batch) => [...batch].sort(compareUpdatedAtDesc))
+      .map((batch) => [...batch].sort(compareUpdatedAtDesc).slice(0, perHarnessCap))
       .sort((a, b) => compareUpdatedAtDesc(a[0]!, b[0]!));
 
     const selected: HostHarnessSessionSummary[] = [];

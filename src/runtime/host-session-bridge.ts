@@ -55,6 +55,8 @@ export interface StartHostSessionBridgeOptions {
   getAuthHeaders?: () => Promise<Record<string, string>>;
   /** Scan and sync local host harness sessions (default: true). */
   syncHostSessions?: boolean;
+  /** Watch local host harness session roots with 750ms debounce (default: true). */
+  watchHostSessions?: boolean;
   /** Host session sync scan interval in ms (default: 30_000). */
   hostSessionSyncIntervalMs?: number;
   /** Sessions per POST /api/host-sessions/sync chunk (clamped 1..20). */
@@ -311,6 +313,7 @@ export function startHostSessionBridge(options: StartHostSessionBridgeOptions): 
         ...(options.hostSessionHomeDir ? { homeDir: options.hostSessionHomeDir } : {}),
         ...(options.hostSessionSyncBatchSize !== undefined ? { batchSize: options.hostSessionSyncBatchSize } : {}),
         intervalMs: options.hostSessionSyncIntervalMs ?? DEFAULT_HOST_SESSION_SYNC_INTERVAL_MS,
+        watch: options.watchHostSessions ?? true,
         signal: controller.signal,
         fetchImpl,
         onLog: (msg) => hostSessionWarn.warn('sync', msg),

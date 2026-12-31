@@ -30,7 +30,21 @@ export type HostSessionContinueJobStatus =
   | 'failed'
   | 'expired';
 
-export type HostSessionBrokerOp = 'continue' | 'read_messages';
+export type HostSessionBrokerOp = 'continue' | 'read_messages' | 'webrtc_offer';
+
+export interface HostSessionWebRtcOfferJobRequest {
+  signalId: string;
+  deviceId: string;
+  offer: { type: 'offer'; sdp: string };
+  iceServers?: Array<{ urls: string | string[]; username?: string; credential?: string }>;
+  threadId: string;
+  threadIri: string;
+  chatIri: string;
+  harnessId: string;
+  harnessName: string;
+  nativeSessionId: string;
+  hostId: string;
+}
 
 export interface HostSessionReadMessagesJobRequest {
   threadId: string;
@@ -68,6 +82,10 @@ export type HostSessionContinueJobOutcome =
     hasMore?: boolean;
   }
   | {
+    ok: true;
+    answer: { type: 'answer'; sdp: string };
+  }
+  | {
     ok: false;
     code: 'session_busy';
     message?: string;
@@ -88,7 +106,7 @@ export interface HostSessionContinueJobRecord {
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionWebRtcOfferJobRequest;
   activeWithinSeconds: number;
   status: HostSessionContinueJobStatus;
   result?: Record<string, unknown>;
@@ -105,7 +123,7 @@ export interface HostSessionContinueJobClaim {
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionWebRtcOfferJobRequest;
   activeWithinSeconds: number;
   createdAt: string;
   expiresAt: string;
@@ -153,7 +171,7 @@ export interface EnqueueHostSessionOpJobInput {
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionWebRtcOfferJobRequest;
   activeWithinSeconds: number;
   onCompleted?: HostSessionContinueJobCompletionCallback;
 }
@@ -165,6 +183,7 @@ export interface WaitForNextJobOptions {
   authorizeOwner?: (ownerWebId: string) => boolean | Promise<boolean>;
   waitMs?: number;
   signal?: AbortSignal;
+  webrtcSupported?: boolean;
 }
 
 export interface CompleteHostSessionContinueJobInput {
@@ -272,6 +291,7 @@ export class HostSessionContinueBroker {
   private readonly claimWaiters = new Set<ClaimWaiter>();
   private readonly completionWaiters = new Map<string, Set<CompletionWaiter>>();
   private readonly deviceLastSeen = new Map<string, number>();
+  private readonly deviceWebRtcSupported = new Map<string, boolean>();
   private closed = false;
 
   constructor(options: HostSessionContinueBrokerOptions = {}) {
@@ -321,6 +341,12 @@ export class HostSessionContinueBroker {
     const lastSeen = this.deviceLastSeen.get(normalized);
     if (lastSeen === undefined) return false;
     return this.now().getTime() - lastSeen <= this.deviceOnlineWindowMs;
+  }
+
+  public isDeviceWebRtcSupported(deviceId: string): boolean {
+    const normalized = deviceId.trim();
+    if (!normalized) return false;
+    return this.isDeviceOnline(normalized) && this.deviceWebRtcSupported.get(normalized) === true;
   }
 
   public clampWaitMs(waitMs?: number): number {
@@ -380,7 +406,11 @@ export class HostSessionContinueBroker {
     const createdAt = nowDate.toISOString();
     const expiresAt = new Date(nowDate.getTime() + this.jobTtlMs).toISOString();
     const jobId = `hscj_${randomBytes(12).toString('hex')}`;
-    const op: HostSessionBrokerOp = input.op === 'read_messages' ? 'read_messages' : 'continue';
+    const op: HostSessionBrokerOp = input.op === 'read_messages'
+      ? 'read_messages'
+      : input.op === 'webrtc_offer'
+        ? 'webrtc_offer'
+        : 'continue';
 
     const record: HostSessionContinueJobRecord = {
       jobId,
@@ -417,6 +447,9 @@ export class HostSessionContinueBroker {
       throw httpError(400, 'deviceId is required');
     }
     this.recordDeviceSeen(deviceId);
+    if (options.webrtcSupported !== undefined) {
+      this.deviceWebRtcSupported.set(deviceId, options.webrtcSupported);
+    }
     this.pruneExpiredJobs();
 
     if (this.closed || options.signal?.aborted) {
@@ -593,6 +626,14 @@ export class HostSessionContinueBroker {
           messages: sanitizedMessages,
           nextCursor: typeof input.outcome.nextCursor === 'string' ? input.outcome.nextCursor : null,
           hasMore: Boolean(input.outcome.hasMore),
+        };
+        record.status = 'completed';
+      } else if (input.outcome.ok && 'answer' in input.outcome) {
+        record.result = {
+          answer: {
+            type: 'answer',
+            sdp: input.outcome.answer.sdp,
+          },
         };
         record.status = 'completed';
       } else if (input.outcome.ok) {

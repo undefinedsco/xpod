@@ -73,7 +73,20 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
 
     const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);
+    const targetSessionId = options.nativeSessionId?.trim() || undefined;
     const results: HostHarnessSessionSummary[] = [];
+
+    if (targetSessionId) {
+      const prioritized = files.filter((file) => path.basename(file.path).includes(targetSessionId));
+      const fallback = files.filter((file) => !path.basename(file.path).includes(targetSessionId));
+      for (const file of [...prioritized, ...fallback]) {
+        const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options, titleById);
+        if (!summary || summary.nativeSessionId !== targetSessionId) continue;
+        if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
+        return [summary];
+      }
+      return [];
+    }
 
     for (const file of files) {
       if (results.length >= limit) break;
