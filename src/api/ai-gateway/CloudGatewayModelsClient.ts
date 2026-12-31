@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { gatewayInvocationHeaders, type GatewayInvocationMetadata } from './InvocationMetadata';
 import { getLoggerFor } from 'global-logger-factory';
 import type { AuthContext } from '../auth/AuthContext';
@@ -21,6 +22,8 @@ import {
 
 const DEFAULT_TIMEOUT_MS = 3_000;
 const INFERENCE_TIMEOUT_MS = DEFAULT_INFERENCE_IDLE_MS;
+/** A supplier that is briefly unavailable must not fail the owner's chat or task. */
+const UNAVAILABLE_RETRY_MS = [ 500, 2_000, 5_000 ] as const;
 
 const PROTOCOL_PATH: Record<GatewayProtocol, string> = {
   chatCompletions: '/v1/chat/completions',
@@ -71,6 +74,8 @@ export interface CloudGatewayModelsClientOptions {
   fetch?: typeof fetch;
   timeoutMs?: number;
   inferenceTimeoutMs?: number;
+  /** Pauses before a deployment-owned request is sent again after HTTP 503. */
+  unavailableRetryMs?: readonly number[];
 }
 
 /**
@@ -91,6 +96,7 @@ export class CloudGatewayModelsClient {
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly inferenceTimeoutMs: number;
+  private readonly unavailableRetryMs: readonly number[];
 
   public constructor(options: CloudGatewayModelsClientOptions) {
     this.origin = `${options.cloudGatewayOrigin.replace(/\/+$/u, '')}/`;
@@ -102,6 +108,8 @@ export class CloudGatewayModelsClient {
     this.fetchImpl = options.fetch ?? fetch;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.inferenceTimeoutMs = options.inferenceTimeoutMs ?? INFERENCE_TIMEOUT_MS;
+    // The forwarded-identity client reaches a Gateway that already does this for its own upstream.
+    this.unavailableRetryMs = this.deploymentOwned ? options.unavailableRetryMs ?? UNAVAILABLE_RETRY_MS : [];
   }
 
   private upstreamUrl(path: string): string {
@@ -325,18 +333,27 @@ export class CloudGatewayModelsClient {
     const rewritten = this.rewriteBody ? this.rewriteBody(input.body, input.auth) : input.body;
     const body = withStreamFlag(rewritten, input.stream);
     try {
-      return await this.fetchImpl(url, {
-        method: 'POST',
-        headers: {
-          ...gatewayInvocationHeaders(input.invocationMetadata),
-          accept: input.accept,
-          authorization,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify(body),
-        signal: linked,
-        ...(this.deploymentOwned ? { redirect: 'error' as const } : {}),
-      });
+      for (let attempt = 0; ; attempt += 1) {
+        const response = await this.fetchImpl(url, {
+          method: 'POST',
+          headers: {
+            ...gatewayInvocationHeaders(input.invocationMetadata),
+            accept: input.accept,
+            authorization,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(body),
+          signal: linked,
+          ...(this.deploymentOwned ? { redirect: 'error' as const } : {}),
+        });
+        // 503 says the request was not taken on, so nothing was generated and sending it again is safe.
+        if (response.status !== 503 || attempt >= this.unavailableRetryMs.length) {
+          return response;
+        }
+        await cancelResponseBody(response);
+        this.logger.info(`Deployment model is unavailable; asking again (${attempt + 1}/${this.unavailableRetryMs.length})`);
+        await delay(this.unavailableRetryMs[attempt], undefined, { signal: linked });
+      }
     } catch (error) {
       if (input.signal?.aborted) {
         throw callerAbortReason(input.signal);

@@ -105,6 +105,14 @@ export interface MatrixAccountInfo {
   avatarUrl?: string;
 }
 
+export interface MatrixRoomInviteSnapshot {
+  creatorUserId?: string;
+  isOwner?: boolean;
+  roomName?: string;
+  memberCount: number;
+  superAgentCount: number;
+}
+
 export interface MatrixStore {
   getAccount(context: MatrixStoreContext): Promise<MatrixAccountInfo>;
   createRoom(input: MatrixCreateRoomRequest, context: MatrixStoreContext): Promise<MatrixRoomRecord>;
@@ -145,4 +153,6 @@ export interface MatrixStore {
     stateKey: string,
     context: MatrixStoreContext,
   ): Promise<Record<string, unknown>>;
+  /** Optional single-pass room metadata snapshot used when minting invite links. */
+  getRoomInviteSnapshot?(roomId: string, context: MatrixStoreContext): Promise<MatrixRoomInviteSnapshot>;
 }

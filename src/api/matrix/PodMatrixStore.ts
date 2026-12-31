@@ -50,6 +50,7 @@ import type {
   MatrixClientEvent,
   MatrixCreateRoomRequest,
   MatrixEventRecord,
+  MatrixRoomInviteSnapshot,
   MatrixRoomRecord,
   MatrixSendEventRequest,
   MatrixStoreContext,
@@ -148,7 +149,7 @@ function sqlEndpointForRoom(roomContainer: string): string {
 /** Public store entry points, each of which opens exactly one operation trace. */
 const TRACED_PUBLIC_OPERATIONS = [
   'getAccount', 'createRoom', 'joinRoom', 'inviteUser', 'leaveRoom', 'sendEvent', 'setState',
-  'sync', 'listJoinedRooms', 'getMembers', 'listMessages', 'getEvent', 'getState',
+  'sync', 'listJoinedRooms', 'getMembers', 'listMessages', 'getEvent', 'getState', 'getRoomInviteSnapshot',
   'authorize', 'recover', 'loadInput', 'commitResult', 'recordFailure', 'registerRoomReference',
 ] as const;
 
@@ -1102,6 +1103,58 @@ export class PodMatrixStore {
       throw new MatrixError(404, 'M_NOT_FOUND', 'State not found');
     }
     return event.content;
+  }
+
+  public async getRoomInviteSnapshot(roomId: string, context: MatrixStoreContext): Promise<MatrixRoomInviteSnapshot> {
+    context = await this.withRoomStorage(context, roomId);
+    const db = await this.getDb(context);
+    const room = await this.roomSource(db, roomId);
+    const events = await this.listEvents(db, roomId, context);
+    await this.requireJoined(db, roomId, context, events, room);
+
+    let creatorUserId: string | undefined;
+    let roomName: string | undefined;
+    let superAgentCount = 0;
+    let seenCreate = false;
+    let seenName = false;
+    let seenAgents = false;
+    const latestMembershipByUser = new Map<string, unknown>();
+
+    // `events` is chronological, so scanning backwards visits the latest (type, stateKey) first.
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (event.type === 'm.room.create' && (event.stateKey ?? '') === '' && !seenCreate) {
+        seenCreate = true;
+        if (typeof event.content.creator === 'string') {
+          creatorUserId = event.content.creator;
+        }
+      } else if (event.type === 'm.room.name' && (event.stateKey ?? '') === '' && !seenName) {
+        seenName = true;
+        if (typeof event.content.name === 'string' && event.content.name.trim()) {
+          roomName = event.content.name.trim();
+        }
+      } else if (event.type === 'co.undefineds.agents' && (event.stateKey ?? '') === '' && !seenAgents) {
+        seenAgents = true;
+        if (Array.isArray(event.content.agents)) {
+          superAgentCount = event.content.agents.length;
+        }
+      } else if (event.type === 'm.room.member' && event.stateKey !== undefined && !latestMembershipByUser.has(event.stateKey)) {
+        latestMembershipByUser.set(event.stateKey, event.content?.membership);
+      }
+    }
+
+    let joinedCount = 0;
+    for (const membership of latestMembershipByUser.values()) {
+      if (membership === 'join') joinedCount += 1;
+    }
+
+    return {
+      ...(creatorUserId ? { creatorUserId } : {}),
+      isOwner: room.author === context.webId,
+      ...(roomName ?? this.roomTitle(room) ? { roomName: roomName ?? this.roomTitle(room) } : {}),
+      memberCount: Math.max(1, joinedCount),
+      superAgentCount,
+    };
   }
 
   private async getDb(context: MatrixStoreContext, parent?: MatrixPhaseTrace): Promise<Db> {
