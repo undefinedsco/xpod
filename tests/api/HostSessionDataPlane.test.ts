@@ -901,4 +901,174 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       broker.close();
     }
   });
+
+  it('sanitizes and forwards optional message activities on GET /api/host-sessions/:sessionKey/messages without bloating syncCatalog', async () => {
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 5_000 });
+    try {
+      const router = new HostTransportRouter([
+        new CloudBrokerRelayTransport({ broker, defaultWaitMs: 5_000 }),
+      ]);
+      const dataPlane = new HostSessionDataPlane({ catalog, router });
+      const { server, routes } = makeMockServer();
+      registerHostSessionRoutes(server, { dataPlane, broker });
+      const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+
+      const syncRes = await invokeRoute(routes.get('POST /api/host-sessions/sync')!, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          hostId: 'host_act',
+          hostName: 'MacBook',
+          deviceId: 'dev_act_1',
+          sessions: [{
+            harnessId: 'claude-code',
+            harnessName: 'Claude Code',
+            nativeSessionId: 'cc-act-1',
+            title: 'Activities Session',
+            status: 'completed',
+            resumable: true,
+            messageCount: 2,
+            messages: [{
+              key: 'm1',
+              role: 'user',
+              content: 'Run tests',
+              createdAt: '2026-04-01T00:00:00.000Z',
+              activities: [{ id: 'ignored', kind: 'command', toolName: 'Bash', label: 'should not persist in catalog' }],
+            }],
+          }],
+        },
+      });
+      expect(syncRes.status).toBe(200);
+      const sessionKey = syncRes.json.items[0].sessionKey;
+
+      const listRes = await invokeRoute(routes.get('GET /api/host-sessions')!, {
+        method: 'GET',
+        url: '/api/host-sessions',
+        auth: aliceAuth,
+      });
+      expect(listRes.status).toBe(200);
+      const listed = listRes.json.sessions.find((s: any) => s.sessionKey === sessionKey);
+      expect(listed).toBeDefined();
+      expect(listed.messages).toBeUndefined();
+      expect(listed.activities).toBeUndefined();
+
+      const waiter = broker.waitForNextJob({ deviceId: 'dev_act_1', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const readPromise = invokeRoute(routes.get('GET /api/host-sessions/:sessionKey/messages')!, {
+        method: 'GET',
+        url: `/api/host-sessions/${sessionKey}/messages`,
+        params: { sessionKey },
+        auth: aliceAuth,
+      });
+      const job = (await waiter)!;
+      expect(job.op).toBe('read_messages');
+
+      await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${job.jobId}/complete`,
+        params: { jobId: job.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_act_1',
+          claimToken: job.claimToken,
+          outcome: {
+            ok: true,
+            messages: [
+              { key: 'm1', role: 'user', content: 'Run tests', createdAt: '2026-04-01T00:00:00.000Z' },
+              {
+                key: 'm2',
+                role: 'assistant',
+                content: '',
+                createdAt: '2026-04-01T00:00:01.000Z',
+                activities: [{
+                  id: 'tu-1\u0000',
+                  kind: 'command',
+                  toolName: 'Bash',
+                  label: 'bun test Bearer secret_token_12345678',
+                  detail: 'Exit code 0 with sk-proj-1234567890abcdef1234',
+                  status: 'completed',
+                }],
+              },
+            ],
+            nextCursor: null,
+            hasMore: false,
+          },
+        },
+      });
+
+      const readRes = await readPromise;
+      expect(readRes.status).toBe(200);
+      expect(readRes.json.messages[0].activities).toBeUndefined();
+      expect(readRes.json.messages[1].activities).toEqual([{
+        id: 'tu-1',
+        kind: 'command',
+        toolName: 'Bash',
+        label: 'bun test Bearer [REDACTED]',
+        detail: 'Exit code 0 with [REDACTED]',
+        status: 'completed',
+      }]);
+    } finally {
+      broker.close();
+    }
+  });
+
+  it('preserves and sanitizes outcome.cwd through parseJobOutcome -> completeJob -> startSession', async () => {
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 5_000 });
+    try {
+      const router = new HostTransportRouter([
+        new CloudBrokerRelayTransport({ broker, defaultWaitMs: 5_000 }),
+      ]);
+      const dataPlane = new HostSessionDataPlane({
+        catalog,
+        router,
+        ownedDeviceIds: async () => ['dev_start_cwd'],
+      });
+      const { server, routes } = makeMockServer();
+      registerHostSessionRoutes(server, { dataPlane, broker });
+      const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+
+      const waiter = broker.waitForNextJob({ deviceId: 'dev_start_cwd', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const startPromise = invokeRoute(routes.get('POST /api/host-sessions/start')!, {
+        method: 'POST',
+        url: '/api/host-sessions/start',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          deviceId: 'dev_start_cwd',
+          harnessId: 'codex',
+          prompt: 'init workspace',
+        },
+      });
+      const job = (await waiter)!;
+      expect(job.op).toBe('start');
+
+      await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${job.jobId}/complete`,
+        params: { jobId: job.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_start_cwd',
+          claimToken: job.claimToken,
+          outcome: {
+            ok: true,
+            replyText: 'started',
+            newNativeSessionId: 'cx-started-1',
+            cwd: '/Users/alice/project\u0000\n',
+          },
+        },
+      });
+
+      const startRes = await startPromise;
+      expect(startRes.status).toBe(200);
+      expect(startRes.json.cwd).toBe('/Users/alice/project');
+      const stored = await catalog.get(ALICE_WEB_ID, startRes.json.sessionKey);
+      expect(stored?.cwd).toBe('/Users/alice/project');
+    } finally {
+      broker.close();
+    }
+  });
 });
