@@ -166,7 +166,20 @@ describe('HostSessionSuperAgentService', () => {
     expect(withControlRecord.roadmapUrl).toBe('https://id.undefineds.cn/gbb-cloud/projects/custom/STATUS.md');
     expect(withControlRecord.metaRulesUrl).toBeUndefined();
 
-    for (const unsafe of ['../secret.md', '/etc/passwd', 'https://evil.example/ROADMAP.md', 'projects/a/../b.md', 'projects/a\\b.md', 'projects/a.md?x=1']) {
+    for (const unsafe of [
+      '../secret.md',
+      '/etc/passwd',
+      'https://evil.example/ROADMAP.md',
+      'projects/a/../b.md',
+      'projects/a\\b.md',
+      'projects/a.md?x=1',
+      '%2e%2e/secret.md',
+      'projects/%2f..',
+      'projects/a%5cb.md',
+      'projects/a%00b.md',
+      'projects/bad%ZZ.md',
+      '\tprojects/a.md',
+    ]) {
       expect(() => buildPodAuthorityAlignmentEnvelope({
         podUrl: 'https://id.undefineds.cn/gbb-cloud',
         webId: 'https://id.undefineds.cn/gbb-cloud/profile/card#me',
@@ -244,12 +257,13 @@ describe('HostSessionSuperAgentService', () => {
     expect(fakePod.store.has(superAgentBindingResourceId(original.sessionKey))).toBe(false);
     expect(fakePod.store.has(superAgentBindingResourceId('hs_fork_001'))).toBe(true);
 
-    // Non-fork continuation returning a different newNativeSessionId binds the derived sessionKey.
+    // Non-fork continuation returning a different newNativeSessionId binds the derived sessionKey without [分支] prefix.
     const rotated = await service.promoteSession(CONTEXT, original.sessionKey, { mode: 'resume' });
     const derivedKey = deriveHostSessionCatalogKey(original.deviceId, original.harnessId, 'native-rotated-2');
     expect(rotated.statusCode).toBe(200);
     expect((rotated.payload.binding as any).sessionKey).toBe(derivedKey);
     expect((rotated.payload.binding as any).nativeSessionId).toBe('native-rotated-2');
+    expect((rotated.payload.binding as any).title).toBe(original.title);
     expect(fakePod.store.has(superAgentBindingResourceId(original.sessionKey))).toBe(false);
     expect(fakePod.store.has(superAgentBindingResourceId(derivedKey))).toBe(true);
 
@@ -258,6 +272,73 @@ describe('HostSessionSuperAgentService', () => {
     expect(failedFork.statusCode).toBe(503);
     expect(failedFork.payload.ok).toBe(false);
     expect(fakePod.store.has(superAgentBindingResourceId(original.sessionKey))).toBe(false);
+
+    // align: false with mode: 'fork' is rejected with 400 without touching Pod.
+    const alignFalseFork = await service.promoteSession(CONTEXT, original.sessionKey, { mode: 'fork', align: false });
+    expect(alignFalseFork.statusCode).toBe(400);
+    expect(alignFalseFork.payload.error).toBe('invalid_promote_options');
+    expect(fakePod.store.has(superAgentBindingResourceId(original.sessionKey))).toBe(false);
+  });
+
+  it('handles queued forks and 200 forks missing a distinct session id without mutating original', async () => {
+    const fakePod = createFakePodDb();
+    const original = makeCatalogEntry({
+      sessionKey: 'hs_codex_fork_edge',
+      nativeSessionId: 'native-edge-1',
+      canFork: true,
+    });
+    const continueSession = vi.fn()
+      .mockResolvedValueOnce({
+        statusCode: 202,
+        payload: { ok: true, queued: true, jobId: 'job_fork_1', transportId: 'relay' },
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        payload: { ok: true, sessionKey: original.sessionKey, forkedThreadId: original.sessionKey, threadId: original.sessionKey },
+      })
+      .mockResolvedValueOnce({
+        statusCode: 200,
+        payload: { ok: true, sessionKey: original.sessionKey, forkedThreadId: original.sessionKey, threadId: 'hs_fork_via_threadid' },
+      });
+
+    const service = new HostSessionSuperAgentService({
+      syncService: {
+        openPodDb: async () => ({
+          db: fakePod.db,
+          podUrl: 'https://id.undefineds.cn/gbb-cloud/',
+          webId: 'https://id.undefineds.cn/gbb-cloud/profile/card#me',
+          podFetch: fetch,
+        }),
+        ensureInitialized: async () => {},
+      },
+      dataPlane: {
+        listSessions: async () => ({
+          podUrl: 'https://id.undefineds.cn/gbb-cloud/',
+          storage: 'catalog',
+          harnesses: [],
+          sessions: [{ ...original, deviceOnline: true }],
+        }),
+        continueSession,
+      },
+    });
+
+    const queued = await service.promoteSession(CONTEXT, original.sessionKey, { mode: 'fork' });
+    expect(queued.statusCode).toBe(202);
+    expect(queued.payload.forkPending).toBe(true);
+    expect(fakePod.store.size).toBe(0);
+
+    const missingId = await service.promoteSession(CONTEXT, original.sessionKey, { mode: 'fork' });
+    expect(missingId.statusCode).toBe(502);
+    expect(missingId.payload.error).toBe('fork_session_missing');
+    expect(fakePod.store.size).toBe(0);
+
+    // When forkedThreadId equals original sessionKey, threadId is still inspected for the distinct forked key.
+    const viaThreadId = await service.promoteSession(CONTEXT, original.sessionKey, { mode: 'fork' });
+    expect(viaThreadId.statusCode).toBe(200);
+    expect((viaThreadId.payload.binding as any).sessionKey).toBe('hs_fork_via_threadid');
+    expect((viaThreadId.payload.binding as any).title).toBe(`[分支] ${original.title}`);
+    expect(fakePod.store.has(superAgentBindingResourceId(original.sessionKey))).toBe(false);
+    expect(fakePod.store.has(superAgentBindingResourceId('hs_fork_via_threadid'))).toBe(true);
   });
 
   it('caches binding overlay reads within TTL and invalidates immediately on promote/demote', async () => {
@@ -410,6 +491,108 @@ describe('HostSessionSuperAgentService', () => {
     expect(result.payload.error).toBe('invalid_control_path');
     expect(fakePod.store.size).toBe(0);
     expect(continueSession).not.toHaveBeenCalled();
+  });
+
+  it('recovers inFlightReads after a hanging Pod read times out (for both failOpen and strict callers)', async () => {
+    const fakePod = createFakePodDb();
+    let callCount = 0;
+    const entry = makeCatalogEntry({ sessionKey: 'hs_codex_recover_1' });
+    const continueSession = vi.fn().mockResolvedValue({
+      statusCode: 200,
+      payload: { ok: true, replyText: 'Aligned', transportId: 'relay' },
+    });
+
+    const service = new HostSessionSuperAgentService({
+      syncService: {
+        openPodDb: async () => {
+          callCount += 1;
+          if (callCount <= 2) {
+            return new Promise(() => {});
+          }
+          return {
+            db: fakePod.db,
+            podUrl: 'https://id.undefineds.cn/gbb-cloud/',
+            webId: 'https://id.undefineds.cn/gbb-cloud/profile/card#me',
+            podFetch: fetch,
+          };
+        },
+        ensureInitialized: async () => {},
+      },
+      dataPlane: {
+        listSessions: async () => ({
+          podUrl: 'https://id.undefineds.cn/gbb-cloud/',
+          storage: 'catalog',
+          harnesses: [],
+          sessions: [{ ...entry, deviceOnline: true }],
+        }),
+        continueSession,
+      },
+      bindingsReadTimeoutMs: 25,
+      bindingsCacheTtlMs: 60_000,
+    });
+
+    // 1. First hanging read times out under failOpen and MUST evict inFlightReads.
+    const first = await service.enrichSessions(CONTEXT, [entry]);
+    expect(first).toEqual([entry]);
+    expect(callCount).toBe(1);
+
+    // 2. Strict caller (no failOpen) must NOT reuse the hung promise forever; it runs a fresh read and rejects on timeout.
+    await expect(service.listBindings(CONTEXT)).rejects.toThrow(/timed out/i);
+    expect(callCount).toBe(2);
+
+    // 3. Once Pod recovers, the next call triggers a fresh read and succeeds.
+    const promoted = await service.promoteSession(CONTEXT, entry.sessionKey);
+    expect(promoted.statusCode).toBe(200);
+    const recovered = await service.enrichSessions(CONTEXT, [entry]);
+    expect(recovered[0]?.superagent?.status).toBe(SuperAgentBindingStatus.PROMOTED);
+    expect(fakePod.getSelectCalls()).toBe(1);
+  });
+
+  it('does not repopulate cache when a stale in-flight read resolves after invalidation', async () => {
+    const fakePod = createFakePodDb();
+    let releaseStaleRead!: () => void;
+    const staleGate = new Promise<void>((resolve) => { releaseStaleRead = resolve; });
+    let openCount = 0;
+    const entry = makeCatalogEntry({ sessionKey: 'hs_codex_epoch_1' });
+
+    const service = new HostSessionSuperAgentService({
+      syncService: {
+        openPodDb: async () => {
+          openCount += 1;
+          if (openCount === 1) {
+            await staleGate;
+          }
+          return {
+            db: fakePod.db,
+            podUrl: 'https://id.undefineds.cn/gbb-cloud/',
+            webId: 'https://id.undefineds.cn/gbb-cloud/profile/card#me',
+            podFetch: fetch,
+          };
+        },
+        ensureInitialized: async () => {},
+      },
+      dataPlane: {
+        listSessions: async () => ({
+          podUrl: 'https://id.undefineds.cn/gbb-cloud/',
+          storage: 'catalog',
+          harnesses: [],
+          sessions: [{ ...entry, deviceOnline: true }],
+        }),
+        continueSession: vi.fn(),
+      },
+      bindingsCacheTtlMs: 60_000,
+    });
+
+    const stalePromise = service.listBindings(CONTEXT);
+    // Invalidate while the read is still in flight.
+    service.invalidateBindingsCache(CONTEXT);
+    releaseStaleRead();
+    await stalePromise;
+    expect(fakePod.getSelectCalls()).toBe(1);
+
+    // Because the epoch advanced, the stale result must NOT have populated cache.
+    await service.listBindings(CONTEXT);
+    expect(fakePod.getSelectCalls()).toBe(2);
   });
 
   it('fails open when enriching catalog list if Pod storage times out', async () => {

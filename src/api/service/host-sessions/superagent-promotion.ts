@@ -92,32 +92,24 @@ function normalizePodRoot(rawPodUrl: string): string {
   return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
 }
 
-/**
- * Validates and normalizes an optional Pod-relative path.
- * Rejects absolute paths, URL schemes, backslashes, query/hash fragments,
- * control characters, and `.` / `..` / empty segments.
- */
-export function normalizeSafePodRelativePath(
-  raw: string | undefined,
+function validatePodRelativeCandidate(
+  value: string,
   label: string,
-  options: { isContainer?: boolean } = {},
-): string | undefined {
-  if (raw === undefined) return undefined;
-  const trimmed = raw.trim();
-  if (!trimmed) return undefined;
-  if (CONTROL_CHAR_RE.test(trimmed)) {
+  isContainer: boolean,
+): string[] {
+  if (CONTROL_CHAR_RE.test(value)) {
     throw Object.assign(new Error(`${label} must not contain control characters`), { statusCode: 400 });
   }
-  if (URL_SCHEME_RE.test(trimmed) || trimmed.startsWith('/') || trimmed.includes('\\')) {
+  if (URL_SCHEME_RE.test(value) || value.startsWith('/') || value.includes('\\')) {
     throw Object.assign(new Error(`${label} must be a safe Pod-relative path`), { statusCode: 400 });
   }
-  if (trimmed.includes('?') || trimmed.includes('#')) {
+  if (value.includes('?') || value.includes('#')) {
     throw Object.assign(new Error(`${label} must not include query strings or fragments`), { statusCode: 400 });
   }
-  if (!options.isContainer && trimmed.endsWith('/')) {
+  if (!isContainer && value.endsWith('/')) {
     throw Object.assign(new Error(`${label} must point to a resource, not a container`), { statusCode: 400 });
   }
-  const withoutTrailingSlash = options.isContainer ? trimmed.replace(/\/+$/u, '') : trimmed;
+  const withoutTrailingSlash = isContainer ? value.replace(/\/+$/u, '') : value;
   if (!withoutTrailingSlash) {
     throw Object.assign(new Error(`${label} must be a non-empty Pod-relative path`), { statusCode: 400 });
   }
@@ -127,8 +119,39 @@ export function normalizeSafePodRelativePath(
       throw Object.assign(new Error(`${label} contains an invalid path segment`), { statusCode: 400 });
     }
   }
+  return segments;
+}
+
+/**
+ * Validates and normalizes an optional Pod-relative path.
+ * Rejects absolute paths, URL schemes, backslashes, query/hash fragments,
+ * control characters, invalid percent-encoding, and `.` / `..` / empty segments
+ * in both raw and percent-decoded forms.
+ */
+export function normalizeSafePodRelativePath(
+  raw: string | undefined,
+  label: string,
+  options: { isContainer?: boolean } = {},
+): string | undefined {
+  if (raw === undefined) return undefined;
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw Object.assign(new Error(`${label} must not contain control characters`), { statusCode: 400 });
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const isContainer = options.isContainer === true;
+  const segments = validatePodRelativeCandidate(trimmed, label, isContainer);
+  if (trimmed.includes('%')) {
+    let decoded: string;
+    try {
+      decoded = decodeURIComponent(trimmed);
+    } catch {
+      throw Object.assign(new Error(`${label} contains invalid percent-encoding`), { statusCode: 400 });
+    }
+    validatePodRelativeCandidate(decoded, label, isContainer);
+  }
   const normalized = segments.join('/');
-  return options.isContainer ? `${normalized}/` : normalized;
+  return isContainer ? `${normalized}/` : normalized;
 }
 
 function toIsoString(value: Date | string | null | undefined): string | undefined {
@@ -484,6 +507,20 @@ export class HostSessionSuperAgentService {
     return { db, podUrl, webId };
   }
 
+  private async readBindingsFromPod(context: HostSessionSyncContext): Promise<{
+    records: HostSessionSuperAgentRecord[];
+    webId: string;
+    podUrl: string;
+  }> {
+    const { db, podUrl, webId } = await this.openInitializedDb(context);
+    const rows = await db.select().from(superAgentBindingResource).execute();
+    const records = (Array.isArray(rows) ? rows : [])
+      .map((row) => rowToRecord(row as Partial<SuperAgentBindingRow> & { id?: string }))
+      .filter((item): item is HostSessionSuperAgentRecord => item !== null)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    return { records, webId, podUrl };
+  }
+
   private async fetchBindingsWithCache(context: HostSessionSyncContext): Promise<HostSessionSuperAgentRecord[]> {
     const { ownerKey, podKey, cacheKey } = extractContextCacheParts(context);
     const cached = this.getCachedBindings(cacheKey);
@@ -496,21 +533,39 @@ export class HostSessionSuperAgentService {
 
     const startEpoch = this.cacheEpoch;
     const readPromise = (async () => {
-      const { db, podUrl, webId } = await this.openInitializedDb(context);
-      const rows = await db.select().from(superAgentBindingResource).execute();
-      const records = (Array.isArray(rows) ? rows : [])
-        .map((row) => rowToRecord(row as Partial<SuperAgentBindingRow> & { id?: string }))
-        .filter((item): item is HostSessionSuperAgentRecord => item !== null)
-        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-      if (this.bindingsCacheTtlMs > 0 && this.cacheEpoch === startEpoch) {
-        const resolvedOwnerKey = normalizeCachePart(webId) || ownerKey;
-        const resolvedPodKey = normalizeCachePart(podUrl) || podKey;
-        this.setCachedBindings(cacheKey, resolvedOwnerKey, resolvedPodKey, records);
+      const rawRead = this.readBindingsFromPod(context);
+      let result: { records: HostSessionSuperAgentRecord[]; webId: string; podUrl: string };
+      if (this.bindingsReadTimeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(new Error(`SuperAgent binding list timed out after ${this.bindingsReadTimeoutMs}ms`));
+            }, this.bindingsReadTimeoutMs);
+            timer.unref?.();
+          });
+          rawRead.catch(() => undefined);
+          result = await Promise.race([rawRead, timeoutPromise]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } else {
+        result = await rawRead;
       }
-      return records;
+      if (this.bindingsCacheTtlMs > 0 && this.cacheEpoch === startEpoch) {
+        const resolvedOwnerKey = normalizeCachePart(result.webId) || ownerKey;
+        const resolvedPodKey = normalizeCachePart(result.podUrl) || podKey;
+        this.setCachedBindings(cacheKey, resolvedOwnerKey, resolvedPodKey, result.records);
+      }
+      return result.records;
     })();
 
     if (this.bindingsCacheTtlMs > 0) {
+      while (this.inFlightReads.size >= this.bindingsCacheMaxEntries) {
+        const oldestKey = this.inFlightReads.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.inFlightReads.delete(oldestKey);
+      }
       this.inFlightReads.set(cacheKey, readPromise);
       readPromise.finally(() => {
         if (this.inFlightReads.get(cacheKey) === readPromise) {
@@ -528,25 +583,7 @@ export class HostSessionSuperAgentService {
   ): Promise<HostSessionSuperAgentRecord[]> {
     const includeDemoted = options.includeDemoted === true;
     try {
-      const readPromise = this.fetchBindingsWithCache(context);
-      let records: HostSessionSuperAgentRecord[];
-      if (options.failOpen && this.bindingsReadTimeoutMs > 0) {
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const timeoutPromise = new Promise<never>((_, reject) => {
-            timer = setTimeout(() => {
-              reject(new Error(`SuperAgent binding list timed out after ${this.bindingsReadTimeoutMs}ms`));
-            }, this.bindingsReadTimeoutMs);
-            timer.unref?.();
-          });
-          readPromise.catch(() => undefined);
-          records = await Promise.race([readPromise, timeoutPromise]);
-        } finally {
-          if (timer) clearTimeout(timer);
-        }
-      } else {
-        records = await readPromise;
-      }
+      const records = await this.fetchBindingsWithCache(context);
       return filterBindings(records, includeDemoted);
     } catch (error) {
       if (options.failOpen) {
@@ -702,6 +739,17 @@ export class HostSessionSuperAgentService {
       updatedAt: now,
     });
 
+    const mode: ContinueMode = options.mode === 'takeover' || options.mode === 'fork' ? options.mode : 'resume';
+    if (options.align === false && mode === 'fork') {
+      return {
+        statusCode: 400,
+        payload: {
+          error: 'invalid_promote_options',
+          message: 'Cannot promote with mode="fork" when align is false.',
+        },
+      };
+    }
+
     if (options.align === false) {
       const resourceId = superAgentBindingResourceId(entry.sessionKey);
       const binding = await this.upsertBinding(db, resourceId, buildBindingValues({
@@ -724,7 +772,6 @@ export class HostSessionSuperAgentService {
       };
     }
 
-    const mode: ContinueMode = options.mode === 'takeover' || options.mode === 'fork' ? options.mode : 'resume';
     let alignmentStatus: SuperAgentAlignmentStatusValue = SuperAgentAlignmentStatus.FAILED;
     let alignmentError: string | undefined;
     let lastAlignedAt: Date | undefined;
@@ -752,11 +799,15 @@ export class HostSessionSuperAgentService {
         const rawNewNativeId = typeof result.payload.newNativeSessionId === 'string' && result.payload.newNativeSessionId.trim()
           ? result.payload.newNativeSessionId.trim()
           : undefined;
-        const rawForkedSessionKey = typeof result.payload.forkedThreadId === 'string' && result.payload.forkedThreadId.trim()
+        const candidateForkedThreadId = typeof result.payload.forkedThreadId === 'string'
           ? result.payload.forkedThreadId.trim()
-          : (typeof result.payload.threadId === 'string' && result.payload.threadId.trim() && result.payload.threadId.trim() !== entry.sessionKey
-            ? result.payload.threadId.trim()
-            : undefined);
+          : '';
+        const candidateThreadId = typeof result.payload.threadId === 'string'
+          ? result.payload.threadId.trim()
+          : '';
+        const rawForkedSessionKey = candidateForkedThreadId && candidateForkedThreadId !== entry.sessionKey
+          ? candidateForkedThreadId
+          : (candidateThreadId && candidateThreadId !== entry.sessionKey ? candidateThreadId : undefined);
         const nativeChanged = Boolean(rawNewNativeId && rawNewNativeId !== entry.nativeSessionId);
         const sessionKeyChanged = Boolean(rawForkedSessionKey && rawForkedSessionKey !== entry.sessionKey);
         if (nativeChanged || sessionKeyChanged) {
@@ -765,7 +816,9 @@ export class HostSessionSuperAgentService {
           targetSessionKey = sessionKeyChanged
             ? rawForkedSessionKey!
             : deriveHostSessionCatalogKey(entry.deviceId, entry.harnessId, targetNativeSessionId);
-          targetTitle = entry.title.startsWith('[分支] ') ? entry.title : `[分支] ${entry.title}`;
+          if (mode === 'fork') {
+            targetTitle = entry.title.startsWith('[分支] ') ? entry.title : `[分支] ${entry.title}`;
+          }
         }
 
         alignmentPayload = {
