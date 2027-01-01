@@ -296,6 +296,7 @@ export function registerMatrixInviteRoutes(server: ApiServer, options: MatrixInv
       }
 
       let superAgentRedemptionStatus: MatrixInviteRedemptionStatus | undefined;
+      let broughtAgents = 0;
       if (bringSuperAgent) {
         const agentResult = await inviteStore.consumeAndRecordRedemption({
           token,
@@ -306,6 +307,15 @@ export function registerMatrixInviteRoutes(server: ApiServer, options: MatrixInv
           status: 'pending_acl',
         });
         superAgentRedemptionStatus = agentResult.redemption.status;
+        if (status === 'joined' && superAgentRedemptionStatus !== 'joined') {
+          // The link's owner allowed it, and only the member can wake it, so nobody has to approve it again.
+          await store.setState(invite.roomId, 'co.undefineds.agents', redeemerMatrixUserId, {
+            agents: [{ agent: bringSuperAgent.agentUri, ...(bringSuperAgent.displayName ? { displayName: bringSuperAgent.displayName } : {}) }],
+          }, roomContext);
+          await inviteStore.updateRedemptionStatus(agentResult.redemption.redemptionId, 'joined');
+          superAgentRedemptionStatus = 'joined';
+          broughtAgents = 1;
+        }
       }
 
       if (status === 'joined' && previousStatus !== 'joined' && context.webId !== invite.creatorWebId) {
@@ -313,7 +323,7 @@ export function registerMatrixInviteRoutes(server: ApiServer, options: MatrixInv
           invite.storage,
           invite.roomId,
           invite.memberCount + 1,
-          invite.superAgentCount,
+          invite.superAgentCount + broughtAgents,
         );
       }
 
