@@ -218,6 +218,7 @@ export interface FindOwningProcessesInput {
   selfPid?: number;
   parentPid?: number;
   execCommand?: (file: string, args: string[]) => Promise<{ stdout: string }>;
+  failClosedOnPsError?: boolean;
 }
 
 export interface ExecuteContinuationOptions {
@@ -889,9 +890,11 @@ function extractAntigravityRecordText(record: Record<string, unknown>): string {
   return '';
 }
 
+const ANTIGRAVITY_APP_BRAIN_SEGMENT_RE = /(?:^|\/)\.gemini\/antigravity\/brain(?:$|\/)/u;
+
 /**
  * Antigravity (`agy` CLI) natively supports non-interactive resume via
- * `agy --resume <conversation_id> -p <prompt> --output-format json` for CLI
+ * `agy --resume <conversation_id> -p=<prompt> --output-format json` for CLI
  * conversations stored under `~/.gemini/antigravity-cli/brain`. Desktop App
  * conversations under `~/.gemini/antigravity/brain` are not directly loadable
  * by the top-level `agy` CLI (which rejects `--app-data-dir`), so those and
@@ -905,6 +908,9 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
   readonly supportsTakeover = true;
   readonly supportsFork = false;
   readonly supportsCreate = false;
+  readonly supportsConcurrentContinue = true;
+  readonly requiresExternalOwnerCheckWhenActive = true;
+  readonly executableAliases = ['agy.real'] as const;
   readonly executorId = 'agy-acp';
 
   private readonly cliBrainRoots: readonly string[];
@@ -916,14 +922,19 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
   }
 
   private isAppOnlySession(sourcePath?: string): boolean {
-    return Boolean(sourcePath?.trim())
-      && isPathInsideRoots(sourcePath!, this.appBrainRoots)
-      && !isPathInsideRoots(sourcePath!, this.cliBrainRoots);
+    const trimmed = sourcePath?.trim();
+    if (!trimmed) return false;
+    if (isPathInsideRoots(trimmed, this.cliBrainRoots)) return false;
+    if (isPathInsideRoots(trimmed, this.appBrainRoots)) return true;
+    const normalized = path.posix.normalize(trimmed.replace(/\\/gu, '/'));
+    return ANTIGRAVITY_APP_BRAIN_SEGMENT_RE.test(normalized);
   }
 
   resolveCapabilities(input: { sourcePath?: string }): HostSessionCapabilities {
-    const appOnly = this.isAppOnlySession(input.sourcePath);
-    return { resumable: !appOnly, canTakeover: !appOnly, canFork: true };
+    if (this.isAppOnlySession(input.sourcePath)) {
+      return { resumable: false, canTakeover: false, canFork: true, canContinueWhileActive: false };
+    }
+    return { resumable: true, canTakeover: true, canFork: true, canContinueWhileActive: true };
   }
 
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
@@ -934,9 +945,9 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
     if ((input.mode === 'resume' || input.mode === 'takeover') && !isAppOnlySession) {
       return {
         harnessId: this.harnessId,
-        strategy: 'native-resume',
+        strategy: input.sessionActive ? 'serialized-resume' : 'native-resume',
         executable: 'agy',
-        args: ['--resume', sessionId, '-p', prompt, '--output-format', 'json'],
+        args: ['--resume', sessionId, `-p=${prompt}`, '--output-format', 'json'],
         prompt,
         usedHandoff: false,
       };
@@ -1232,7 +1243,10 @@ export async function findOwningProcesses(input: FindOwningProcessesInput): Prom
   try {
     const result = await execCommand('ps', ['-ax', '-o', 'pid=,command=']);
     psStdout = result.stdout;
-  } catch {
+  } catch (error) {
+    if (input.failClosedOnPsError) {
+      throw error instanceof Error ? error : new Error(String(error));
+    }
     return [];
   }
 
@@ -1458,14 +1472,37 @@ export async function executeContinuation(
 
     if (sessionActive && adapter.requiresExternalOwnerCheckWhenActive === true) {
       const find = options.takeover?.findProcesses ?? findOwningProcesses;
-      const pids = await find({
-        executable: spec.executable,
-        executableAliases: adapter.executableAliases,
-        nativeSessionId,
-        sourcePath: options.sourcePath,
-        selfPid: options.takeover?.selfPid,
-        parentPid: options.takeover?.parentPid,
-      });
+      let pids: number[];
+      try {
+        pids = await find({
+          executable: spec.executable,
+          executableAliases: adapter.executableAliases,
+          nativeSessionId,
+          sourcePath: options.sourcePath,
+          selfPid: options.takeover?.selfPid,
+          parentPid: options.takeover?.parentPid,
+          failClosedOnPsError: true,
+        });
+      } catch (error) {
+        const detail = redactSecrets(sanitizeSingleLine(error instanceof Error ? error.message : String(error), 200));
+        return {
+          ok: false,
+          code: 'session_busy',
+          status: 409,
+          sessionStatus: 'active',
+          suggestion: 'fork_or_wait',
+          capabilities: {
+            canTakeover: capabilities.canTakeover,
+            canFork: capabilities.canFork,
+            canContinueWhileActive: false,
+          },
+          message: `Unable to verify external process ownership for active session "${nativeSessionId}"${detail ? ` (${detail})` : ''}. Refusing concurrent resume; wait for it to finish or retry with --mode fork or --mode takeover.`,
+          harnessId,
+          mode,
+          nativeSessionId,
+          activeCheck,
+        };
+      }
       if (pids.length > 0) {
         return {
           ok: false,

@@ -626,7 +626,7 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     });
     expect(rejected.status).toBe(400);
     expect(rejected.json.error).toBe('takeover_unsupported');
-    expect(rejected.json.capabilities).toEqual({ canTakeover: false, canFork: true });
+    expect(rejected.json.capabilities).toEqual({ canTakeover: false, canFork: true, canContinueWhileActive: false });
     expect(capturedExec).toHaveLength(0);
 
     const takenOver = await invokeRoute(handler, {

@@ -1,9 +1,10 @@
 import { afterAll, describe, expect, it } from 'bun:test';
-import { mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { PerSessionContinuationQueue } from '../src/host-sessions/continue-queue';
 import {
+  AntigravityContinuationAdapter,
   CodexContinuationAdapter,
   HostHarnessContinuationRegistry,
   executeContinuation,
@@ -465,5 +466,354 @@ describe('CodexContinuationAdapter native queue continuation', () => {
     if (!allowed.ok) throw new Error(allowed.message);
     expect(allowed.strategy).toBe('serialized-resume');
     expect(allowed.replyText).toBe('serialized ok');
+  });
+});
+
+describe('AntigravityContinuationAdapter serialized continuation', () => {
+  const cliRoot = path.join(tmpDir, '.gemini', 'antigravity-cli', 'brain');
+  const appRoot = path.join(tmpDir, '.gemini', 'antigravity', 'brain');
+  const cliSessionId = 'agy-cli-conv-1';
+  const appSessionId = 'agy-app-conv-1';
+
+  function writeBrainTranscript(root: string, id: string, ageSeconds: number): string {
+    const filePath = path.join(root, id, '.system_generated', 'logs', 'transcript.jsonl');
+    const dir = path.dirname(filePath);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(filePath, '{"type":"USER_INPUT"}\n', 'utf8');
+    const mtime = new Date(Date.now() - ageSeconds * 1_000);
+    utimesSync(filePath, mtime, mtime);
+    return filePath;
+  }
+
+  function makeRegistry() {
+    return new HostHarnessContinuationRegistry().register(
+      new AntigravityContinuationAdapter({ cliBrainRoots: [cliRoot], appBrainRoots: [appRoot] }),
+    );
+  }
+
+  it('uses serialized-resume with flag-injection-safe -p=<prompt> and redaction when CLI session is active and unowned', async () => {
+    const sourcePath = writeBrainTranscript(cliRoot, cliSessionId, 2);
+    const registry = makeRegistry();
+    const seenArgs: string[][] = [];
+
+    const result = await executeContinuation({
+      harnessId: 'antigravity',
+      nativeSessionId: cliSessionId,
+      prompt: '-flag-test',
+      mode: 'resume',
+      sourcePath,
+      activeWithinSeconds: 60,
+      registry,
+      takeover: {
+        findProcesses: async (input) => {
+          expect(input.executable).toBe('agy');
+          expect(input.executableAliases).toEqual(['agy.real']);
+          expect(input.failClosedOnPsError).toBe(true);
+          return [];
+        },
+      },
+      runner: async (input) => {
+        expect(input.executable).toBe('agy');
+        seenArgs.push(input.args);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ conversation_id: cliSessionId, response: 'EXP_OK', num_turns: 2 }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    });
+
+    expect(seenArgs).toEqual([['--resume', cliSessionId, '-p=-flag-test', '--output-format', 'json']]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.message);
+    expect(result.strategy).toBe('serialized-resume');
+    expect(result.replyText).toBe('EXP_OK');
+    expect(result.command.args).toEqual(['--resume', cliSessionId, '-p=<prompt-redacted>', '--output-format', 'json']);
+  });
+
+  it('uses native-resume when CLI session is idle and keeps -p=<prompt> injection safety', async () => {
+    const sourcePath = writeBrainTranscript(cliRoot, 'agy-cli-idle-1', 600);
+    const registry = makeRegistry();
+    const seenArgs: string[][] = [];
+
+    const result = await executeContinuation({
+      harnessId: 'antigravity',
+      nativeSessionId: 'agy-cli-idle-1',
+      prompt: '-flag-test',
+      mode: 'resume',
+      sourcePath,
+      activeWithinSeconds: 30,
+      registry,
+      runner: async (input) => {
+        seenArgs.push(input.args);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ conversation_id: 'agy-cli-idle-1', response: 'IDLE_OK' }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    });
+
+    expect(seenArgs).toEqual([['--resume', 'agy-cli-idle-1', '-p=-flag-test', '--output-format', 'json']]);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error(result.message);
+    expect(result.strategy).toBe('native-resume');
+    expect(result.command.args).toEqual(['--resume', 'agy-cli-idle-1', '-p=<prompt-redacted>', '--output-format', 'json']);
+  });
+
+  it('fails closed with 409 session_busy when an external agy.real process owns the active CLI session', async () => {
+    const sourcePath = writeBrainTranscript(cliRoot, 'agy-cli-owned-1', 1);
+    const registry = makeRegistry();
+    let ran = false;
+
+    const result = await executeContinuation({
+      harnessId: 'antigravity',
+      nativeSessionId: 'agy-cli-owned-1',
+      prompt: 'should block',
+      mode: 'resume',
+      sourcePath,
+      activeWithinSeconds: 60,
+      registry,
+      takeover: {
+        findProcesses: (input) => findOwningProcesses({
+          ...input,
+          selfPid: 99999,
+          parentPid: 99998,
+          execCommand: async (file) => {
+            if (file === 'ps') {
+              return { stdout: '7777 /opt/agy/agy.real --resume agy-cli-owned-1 -p=running\n' };
+            }
+            return { stdout: '' };
+          },
+        }),
+      },
+      runner: async () => {
+        ran = true;
+        throw new Error('must not run while owned by agy.real');
+      },
+    });
+
+    expect(ran).toBe(false);
+    expect(result.ok).toBe(false);
+    if (result.ok || result.code !== 'session_busy') throw new Error('Expected session_busy');
+    expect(result.status).toBe(409);
+    expect(result.capabilities.canContinueWhileActive).toBe(false);
+    expect(result.message).toContain('7777');
+  });
+
+  it('fails closed with 409 session_busy when ps fails during requiresExternalOwnerCheckWhenActive, keeping default findOwningProcesses backward-compatible', async () => {
+    // Default behavior remains backward-compatible (returns [] when ps fails)
+    const fallbackPids = await findOwningProcesses({
+      executable: 'agy',
+      executableAliases: ['agy.real'],
+      nativeSessionId: 'agy-cli-ps-err',
+      execCommand: async (file) => {
+        if (file === 'ps') throw new Error('ps EACCES');
+        return { stdout: '' };
+      },
+    });
+    expect(fallbackPids).toEqual([]);
+
+    // Active owner check with failClosedOnPsError=true throws and causes executeContinuation to return 409 session_busy
+    const sourcePath = writeBrainTranscript(cliRoot, 'agy-cli-ps-err', 1);
+    const registry = makeRegistry();
+    let ran = false;
+
+    const result = await executeContinuation({
+      harnessId: 'antigravity',
+      nativeSessionId: 'agy-cli-ps-err',
+      prompt: 'should fail closed',
+      mode: 'resume',
+      sourcePath,
+      activeWithinSeconds: 60,
+      registry,
+      takeover: {
+        findProcesses: (input) => findOwningProcesses({
+          ...input,
+          execCommand: async (file) => {
+            if (file === 'ps') throw new Error('ps EACCES');
+            return { stdout: '' };
+          },
+        }),
+      },
+      runner: async () => {
+        ran = true;
+        throw new Error('must not run when ps fails');
+      },
+    });
+
+    expect(ran).toBe(false);
+    expect(result.ok).toBe(false);
+    if (result.ok || result.code !== 'session_busy') throw new Error('Expected session_busy');
+    expect(result.status).toBe(409);
+    expect(result.capabilities.canContinueWhileActive).toBe(false);
+    expect(result.message).toContain('Unable to verify external process ownership');
+  });
+
+  it('strictly serializes two concurrent executeContinuation calls to the same CLI session', async () => {
+    const sourcePath = writeBrainTranscript(cliRoot, 'agy-cli-serial-1', 1);
+    const registry = makeRegistry();
+    const queue = new PerSessionContinuationQueue();
+    const events: string[] = [];
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve; });
+
+    const callA = executeContinuation({
+      harnessId: 'antigravity',
+      nativeSessionId: 'agy-cli-serial-1',
+      prompt: 'TURN_2',
+      mode: 'resume',
+      sourcePath,
+      activeWithinSeconds: 60,
+      registry,
+      queue,
+      takeover: { findProcesses: async () => [] },
+      runner: async (input) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        events.push(`start:${input.args[2]}`);
+        if (input.args[2] === '-p=TURN_2') {
+          await firstGate;
+        }
+        events.push(`end:${input.args[2]}`);
+        inFlight -= 1;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ conversation_id: 'agy-cli-serial-1', response: `REPLY_${input.args[2]}` }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    });
+
+    const callB = executeContinuation({
+      harnessId: 'antigravity',
+      nativeSessionId: 'agy-cli-serial-1',
+      prompt: 'TURN_3',
+      mode: 'resume',
+      sourcePath,
+      activeWithinSeconds: 60,
+      registry,
+      queue,
+      takeover: { findProcesses: async () => [] },
+      runner: async (input) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        events.push(`start:${input.args[2]}`);
+        events.push(`end:${input.args[2]}`);
+        inFlight -= 1;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ conversation_id: 'agy-cli-serial-1', response: `REPLY_${input.args[2]}` }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    });
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(events).toEqual(['start:-p=TURN_2']);
+    expect(maxInFlight).toBe(1);
+
+    releaseFirst();
+    const [resA, resB] = await Promise.all([callA, callB]);
+    expect(resA.ok).toBe(true);
+    expect(resB.ok).toBe(true);
+    if (!resA.ok || !resB.ok) throw new Error('Expected both serialized calls to succeed');
+    expect(resA.strategy).toBe('serialized-resume');
+    expect(resB.strategy).toBe('serialized-resume');
+    expect(maxInFlight).toBe(1);
+    expect(events).toEqual([
+      'start:-p=TURN_2',
+      'end:-p=TURN_2',
+      'start:-p=TURN_3',
+      'end:-p=TURN_3',
+    ]);
+    expect(queue.activeSessionCount).toBe(0);
+  });
+
+  it('keeps Desktop App sessions non-resumable, non-takeoverable, non-concurrent, and never runs agy --resume', async () => {
+    const activeAppPath = writeBrainTranscript(appRoot, appSessionId, 1);
+    const idleAppPath = writeBrainTranscript(appRoot, 'agy-app-idle-1', 600);
+    const registry = makeRegistry();
+    const adapter = registry.get('antigravity')!;
+
+    expect(adapter.resolveCapabilities?.({ sourcePath: activeAppPath })).toEqual({
+      resumable: false,
+      canTakeover: false,
+      canFork: true,
+      canContinueWhileActive: false,
+    });
+    // Cross-host remote Desktop App sourcePaths must also resolve as app-only.
+    expect(adapter.resolveCapabilities?.({
+      sourcePath: '/Users/alice/.gemini/antigravity/brain/remote-app/.system_generated/logs/transcript.jsonl',
+    })).toEqual({
+      resumable: false,
+      canTakeover: false,
+      canFork: true,
+      canContinueWhileActive: false,
+    });
+    expect(adapter.resolveCapabilities?.({
+      sourcePath: '/Users/alice/.gemini/antigravity-cli/brain/remote-cli/.system_generated/logs/transcript.jsonl',
+    })).toEqual({
+      resumable: true,
+      canTakeover: true,
+      canFork: true,
+      canContinueWhileActive: true,
+    });
+
+    let ranResumeOnApp = false;
+    const activeBlocked = await executeContinuation({
+      harnessId: 'antigravity',
+      nativeSessionId: appSessionId,
+      prompt: 'Must not resume desktop app',
+      mode: 'resume',
+      sourcePath: activeAppPath,
+      activeWithinSeconds: 60,
+      registry,
+      runner: async () => {
+        ranResumeOnApp = true;
+        throw new Error('must not run');
+      },
+    });
+    expect(ranResumeOnApp).toBe(false);
+    expect(activeBlocked.ok).toBe(false);
+    if (activeBlocked.ok || activeBlocked.code !== 'session_busy') throw new Error('Expected session_busy');
+    expect(activeBlocked.status).toBe(409);
+    expect(activeBlocked.capabilities).toEqual({
+      canTakeover: false,
+      canFork: true,
+      canContinueWhileActive: false,
+    });
+
+    const seenArgs: string[][] = [];
+    const idleAppHandoff = await executeContinuation({
+      harnessId: 'antigravity',
+      nativeSessionId: 'agy-app-idle-1',
+      prompt: 'Fork-style handoff only',
+      mode: 'resume',
+      sourcePath: idleAppPath,
+      activeWithinSeconds: 30,
+      registry,
+      runner: async (input) => {
+        seenArgs.push(input.args);
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ conversation_id: 'new-cli-handoff', response: 'handoff ok' }),
+          stderr: '',
+          timedOut: false,
+        };
+      },
+    });
+    expect(idleAppHandoff.ok).toBe(true);
+    if (!idleAppHandoff.ok) throw new Error(idleAppHandoff.message);
+    expect(idleAppHandoff.strategy).toBe('pod-handoff');
+    expect(idleAppHandoff.usedHandoff).toBe(true);
+    expect(seenArgs[0]).not.toContain('--resume');
+    expect(seenArgs[0]?.[0]).toBe('-p');
   });
 });
