@@ -9,6 +9,10 @@ import { cancelRun } from './RunCancellation';
 import {
   loadApprovedNativeAcpReview, readNativeAcpReviewDocument, type ManagedWorkspaceResolver, type NativeAcpReviewDocument,
 } from './ApprovedNativeAcpReview';
+import { createApprovalJudge, type ApprovalJudge, type JudgeModels } from './ApprovalJudge';
+import { GroupAssistant } from './GroupAssistant';
+import { createGroupQuestions } from './GroupQuestions';
+import { createAssistantJudgeModels, createDecisionJudgeModels } from './AssistantJudgeModels';
 import { AgentProcessSupervisor } from './AgentProcessSupervisor';
 import { parseRunnerReference } from './AgentRuntimeTypes';
 import { readExecutorReply, type ReplyUnavailable } from './AgentWorkerReply';
@@ -17,6 +21,8 @@ import { InstalledAcpDevices, nativeAcpDeviceStorageRoot, type LocalAcpInstallat
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
 import { extractAcpWorkerTaskPolicy } from './LocalAcpRunDevice';
 import { PodDocumentChanges } from './PodDocumentChanges';
+import { SuperAgentBindingSync } from './SuperAgentBindingSync';
+import { SuperAgentUpdates } from './SuperAgentUpdates';
 import {
   isCopyWorkspace, RepositoryWork, type FinalizeOutcome, type PrepareOutcome, type RepositoryWorkStep,
 } from './RepositoryWork';
@@ -45,6 +51,9 @@ export interface AgentWorkerOptions {
   login: AgentWorkerLogin;
   report(message: string): void;
   supervisor?: Pick<AgentProcessSupervisor, 'launch'>;
+  /** Test seam: judges the requests the owner leaves to the assistant; asks the owner's own models when absent. */
+  approvalJudge?: ApprovalJudge;
+  assistantModels?: JudgeModels;
   /** Pause before an executor that could not start is checked again. */
   executorRetryMs?: number;
   /** Least pause between two reads of a finished execution's reply. */
@@ -117,6 +126,10 @@ export class AgentWorker {
   private readonly prepareRetries = new Map<string, number>();
   private readonly saveFailures = new Map<string, { at: number; outcome: FinalizeOutcome }>();
   private lastMaintenance = 0;
+  private readonly assistantModels: JudgeModels;
+  private readonly groupAssistant: GroupAssistant;
+  private superAgentBindingSync?: SuperAgentBindingSync;
+  private superAgentUpdates?: SuperAgentUpdates;
 
   private constructor(private readonly options: AgentWorkerOptions, private readonly lock: LocalStorageLock) {
     const { login } = options;
@@ -132,6 +145,17 @@ export class AgentWorker {
     this.bindings = new TaskAuthBindingService({
       repository: this.store, podBaseUrlResolver: this.resolvePod, taskCredentials: this.taskCredentials,
     });
+    this.assistantModels = options.assistantModels ?? createAssistantJudgeModels({
+      login, assistantModel: async signal => {
+        const opened = this.opened;
+        const context = opened && await opened.installation.resolveContext(opened.scope, signal);
+        return context && this.store.readAssistantModel(context);
+      },
+    });
+    this.groupAssistant = new GroupAssistant({
+      login, models: this.assistantModels, podFetch: this.podFetch, report: message => options.report(message),
+      questions: createGroupQuestions({ login, podFetch: this.podFetch }),
+    });
   }
 
   public static async open(options: AgentWorkerOptions): Promise<AgentWorker> {
@@ -142,6 +166,8 @@ export class AgentWorker {
     const worker = new AgentWorker(options, lock);
     try {
       await worker.openDevices();
+      worker.groupAssistant.start();
+      worker.startSuperAgentUpdates();
       return worker;
     } catch (error) {
       await worker.close();
@@ -151,12 +177,29 @@ export class AgentWorker {
 
   public async close(): Promise<void> {
     try {
+      await this.groupAssistant.close();
+      await this.superAgentBindingSync?.close();
+      await this.superAgentUpdates?.close();
       await this.taskChanges.close();
       await this.opened?.devices.close();
       await (await this.repositoryWork?.catch(() => undefined))?.close();
     } finally {
       await this.lock.release();
     }
+  }
+
+  private startSuperAgentUpdates(): void {
+    const { root, login, report } = this.options;
+    const deviceId = this.opened!.scope.deviceId;
+    this.superAgentBindingSync = new SuperAgentBindingSync({
+      login, deviceId, podFetch: this.podFetch, report: message => report(message),
+    });
+    this.superAgentBindingSync.start();
+    this.superAgentUpdates = new SuperAgentUpdates({
+      login, root: path.join(root, 'superagent-updates'), deviceId, podFetch: this.podFetch,
+      report: message => report(message),
+    });
+    this.superAgentUpdates.start();
   }
 
   /** Pauses between two polls, and ends early when the owner's Tasks change. */
@@ -284,6 +327,17 @@ export class AgentWorker {
       ownsRemoteTaskScope: async (webId, podIri) => webId === scope.webId && normalizeVerifiedPodRoot(podIri) === scope.podIri,
       authorizeScheduledTask: async (task, context) => Boolean(task.authBinding &&
         await this.bindings.resolveRunContext(task.authBinding.id, context)),
+      approvalJudge: this.options.approvalJudge ?? createApprovalJudge({ models: createDecisionJudgeModels({
+        login,
+        decisionModel: async signal => {
+          const context = await installation.resolveContext(scope, signal);
+          return context && this.store.readDecisionModel(context);
+        },
+        assistantModel: async signal => {
+          const context = await installation.resolveContext(scope, signal);
+          return context && this.store.readAssistantModel(context);
+        },
+      }) }),
       resolveTaskPolicy: async ({ taskId, context }) => {
         const task = await this.store.loadCommittedTask(taskId, context);
         return extractAcpWorkerTaskPolicy(task?.metadata);

@@ -4,13 +4,18 @@ import { AiGatewayService, type GatewayCredentialStore } from '../../../src/api/
 import {
   DeploymentBuiltinConnection,
   resolveDeploymentBuiltinConfig,
+  resolveDeploymentBuiltinDecisionConfig,
 } from '../../../src/api/ai-gateway/builtin/DeploymentBuiltinConnection';
+import { encodePlaintextCredential } from '../../../src/api/ai-gateway/credentials/PlaintextCredentialPayload';
+import { MAX_DECISION_RESPONSE_BYTES } from '../../../src/api/ai-gateway/decisions';
+import { ProviderHttpTransport } from '../../../src/api/service/provider-http-transport';
 import type { ProviderRegistry } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
 import type { ProviderRuntimeRegistry } from '../../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
 import type { ModelRouter } from '../../../src/api/ai-gateway/routing/ModelRouter';
 import type { AuthContext } from '../../../src/api/auth/AuthContext';
 
-vi.mock('../../../src/api/ai-gateway/providers/ProviderRegistry', () => ({
+vi.mock('../../../src/api/ai-gateway/providers/ProviderRegistry', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../../src/api/ai-gateway/providers/ProviderRegistry')>(),
   normalizeProviderId: (id: string) => id,
 }));
 
@@ -473,5 +478,298 @@ describe('DeploymentBuiltinConnection', () => {
     expect(init.redirect).toBe('error');
     expect(String(init.body)).not.toContain('dpop-token');
     expect(podDenied.route).not.toHaveBeenCalled();
+  });
+
+  it('resolves linx-decision only when explicitly configured on cloud and auto-derives wireFormat', () => {
+    const baseEnv = { DEFAULT_API_BASE: 'http://ai-gateway/v1', DEFAULT_API_KEY: KEY } as NodeJS.ProcessEnv;
+    expect(resolveDeploymentBuiltinDecisionConfig('cloud', baseEnv)).toBeUndefined();
+    expect(resolveDeploymentBuiltinDecisionConfig('local', {
+      ...baseEnv,
+      DEFAULT_DECISION_API_BASE: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+    } as NodeJS.ProcessEnv)).toBeUndefined();
+
+    expect(resolveDeploymentBuiltinDecisionConfig('cloud', {
+      ...baseEnv,
+      DEFAULT_DECISION_API_BASE: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+    } as NodeJS.ProcessEnv)).toEqual({
+      apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+      apiKey: KEY,
+      model: 'decision-model',
+      wireFormat: 'systemone',
+    });
+
+    expect(resolveDeploymentBuiltinDecisionConfig('cloud', {
+      ...baseEnv,
+      DEFAULT_DECISION_API_BASE: 'https://api.openai.com/v1/decisions',
+      DEFAULT_DECISION_API_KEY: 'sk-dec-only',
+      DEFAULT_DECISION_MODEL: 'gpt-6-luna',
+    } as NodeJS.ProcessEnv)).toEqual({
+      apiBase: 'https://api.openai.com/v1/decisions',
+      apiKey: 'sk-dec-only',
+      model: 'gpt-6-luna',
+      wireFormat: 'decisions',
+    });
+
+    expect(resolveDeploymentBuiltinDecisionConfig('cloud', {
+      ...baseEnv,
+      DEFAULT_API_MODEL_MAP: '{"linx-decision":"upstream-decision"}',
+    } as NodeJS.ProcessEnv)).toEqual({
+      apiBase: 'http://ai-gateway/v1',
+      apiKey: KEY,
+      model: 'upstream-decision',
+      wireFormat: 'decisions',
+    });
+  });
+
+  it('advertises linx-decision only when configured and allows it under cost-free while blocking BYOK', async () => {
+    const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      expect(String(url)).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1/systemone');
+      const body = JSON.parse(String(init?.body));
+      expect(body).toEqual({
+        model: 'decision-model',
+        state: { action: 'test' },
+        questions: { ok: { type: 'noul', instructions: 'Safe?' } },
+      });
+      expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${KEY}`);
+      expect(init?.redirect).toBe('error');
+      return Response.json({
+        id: 'd1',
+        model: 'decision-model',
+        answers: { ok: { type: 'noul', noul: 0.92 } },
+        usage: { input_tokens: 12 },
+      });
+    });
+    const conn = new DeploymentBuiltinConnection({
+      apiBase: 'http://ai-gateway/v1',
+      apiKey: KEY,
+      modelMap: {},
+      decision: {
+        apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+        apiKey: KEY,
+        model: 'decision-model',
+        wireFormat: 'systemone',
+      },
+    }, { fetch: fetchImpl as never });
+
+    const models = await service(conn, podDenied).listModels(DPOP_AUTH);
+    expect(models.map((m) => m.id)).toEqual(['linx', 'linx-lite', 'linx-decision']);
+    expect(models[2]).toMatchObject({
+      owned_by: 'xpod-builtin',
+      protocols: ['decisions'],
+      custom_capabilities: ['decision'],
+      capabilities: { decision: true },
+    });
+
+    const decision = await service(conn, podDenied).executeDecision({
+      auth: DPOP_AUTH,
+      routing: { policy: 'cost-free', privacy: 'default' },
+      request: {
+        model: 'linx-decision',
+        input: { action: 'test' },
+        questions: [{ id: 'ok', type: 'predicate', instructions: 'Safe?' }],
+      },
+    });
+    expect(decision.model).toBe('linx-decision');
+    expect(decision.usage).toEqual({ input_tokens: 12, output_tokens: 0, total_tokens: 12 });
+    expect(podDenied.route).not.toHaveBeenCalled();
+
+    await expect(service(conn, podDenied).executeDecision({
+      auth: DPOP_AUTH,
+      routing: { policy: 'cost-free', privacy: 'default' },
+      request: {
+        model: 'gpt-6-luna',
+        input: { action: 'test' },
+        questions: [{ id: 'ok', type: 'predicate', instructions: 'Safe?' }],
+      },
+    })).rejects.toMatchObject({ code: 'provider_error', status: 503 });
+  });
+
+  it('supports decision-only cloud deployments without chat builtin env vars', () => {
+    const config = resolveDeploymentBuiltinConfig('cloud', {
+      DEFAULT_DECISION_API_BASE: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+      DEFAULT_DECISION_API_KEY: 'sk-dec-only',
+    } as NodeJS.ProcessEnv);
+    expect(config).toEqual({
+      modelMap: {},
+      decision: {
+        apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+        apiKey: 'sk-dec-only',
+        model: 'decision-model',
+        wireFormat: 'systemone',
+      },
+    });
+    const conn = new DeploymentBuiltinConnection(config!);
+    expect(conn.modelIds).toEqual([]);
+    expect(conn.hasDecisionModel()).toBe(true);
+    expect(conn.owns('linx')).toBe(false);
+    expect(conn.ownsDecision('linx-decision')).toBe(true);
+    expect(conn.listModels().map((m) => m.id)).toEqual(['linx-decision']);
+  });
+
+  it('disambiguates linx-decision collisions between xpod-builtin and BYOK providers', async () => {
+    const conn = new DeploymentBuiltinConnection({
+      apiBase: 'http://ai-gateway/v1',
+      apiKey: KEY,
+      modelMap: {},
+      decision: {
+        apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+        apiKey: KEY,
+        model: 'decision-model',
+        wireFormat: 'systemone',
+      },
+    });
+    const router = {
+      listVisibleModels: vi.fn(async () => [
+        { id: 'linx-decision', object: 'model' as const, owned_by: 'deepseek' },
+      ]),
+    };
+    const models = await service(conn, router).listModels(DPOP_AUTH);
+    expect(models.map((m) => `${m.id}:${m.owned_by}`)).toEqual([
+      'linx:xpod-builtin',
+      'linx-lite:xpod-builtin',
+      'linx-decision:xpod-builtin',
+      'linx-decision:deepseek',
+    ]);
+    expect(models.map((m) => m.xpod_route_id)).toEqual([
+      undefined,
+      undefined,
+      `${builtinId}/linx-decision`,
+      'deepseek/linx-decision',
+    ]);
+  });
+
+  it('rejects oversized deployment decision responses with a bounded 502 error', async () => {
+    const oversized = new Uint8Array(MAX_DECISION_RESPONSE_BYTES + 1024);
+    oversized.fill(0x20);
+    const fetchImpl = vi.fn(async () => new Response(oversized, {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }));
+    const conn = new DeploymentBuiltinConnection({
+      apiBase: 'http://ai-gateway/v1',
+      apiKey: KEY,
+      modelMap: {},
+      decision: {
+        apiBase: 'https://api.openai.com/v1/decisions',
+        apiKey: KEY,
+        model: 'gpt-6-luna',
+        wireFormat: 'decisions',
+      },
+    }, { fetch: fetchImpl as never });
+
+    await expect(conn.executeDecision({
+      auth: DPOP_AUTH,
+      request: {
+        model: 'linx-decision',
+        input: 'evidence',
+        questions: [{ id: 'ok', type: 'predicate', instructions: 'Safe?' }],
+      },
+    })).rejects.toMatchObject({
+      code: 'provider_error',
+      status: 502,
+      message: 'Deployment decision response exceeded maximum allowed size',
+    });
+  });
+
+  it('prefers offering decisions URL over the stored chat baseUrl and enforces exact URL allowlisting in cloud', async () => {
+    const actualRegistry = await vi.importActual<typeof import('../../../src/api/ai-gateway/providers/ProviderRegistry')>(
+      '../../../src/api/ai-gateway/providers/ProviderRegistry',
+    );
+    const realRegistry = actualRegistry.createDefaultProviderRegistry();
+    const requestMock = vi.fn(async () => Response.json({
+      id: 'd-openai',
+      model: 'gpt-6-luna',
+      answers: [{ type: 'predicate', name: 'ok', probability: 0.9 }],
+      usage: { input_tokens: 8 },
+    }));
+    const transport = { request: requestMock } as unknown as ProviderHttpTransport;
+    const openAiProvider = realRegistry.requireProvider('openai');
+    const routerOpenAi = {
+      route: vi.fn(async () => ({
+        provider: openAiProvider,
+        model: 'gpt-6-luna',
+        credential: {
+          id: 'c1',
+          credentialIri: 'https://pod.example/c1',
+          provider: 'openai',
+          authMode: 'apiKey' as const,
+          enabled: true,
+          storageMode: 'plaintext-v1',
+          secretPayload: encodePlaintextCredential({ apiKey: 'sk-user' }),
+          metadata: { offeringId: 'api-platform', baseUrl: 'https://api.openai.com/v1' },
+        },
+        source: 'exact-model' as const,
+        failover: { allowedBeforeFirstEvent: false, committed: true, clientEventEmitted: false },
+      })),
+      canFailOver: vi.fn(() => false),
+      recordCooldown: vi.fn(),
+    };
+    const svcOpenAi = new AiGatewayService({
+      deployment: 'cloud',
+      registry: realRegistry,
+      router: routerOpenAi as unknown as ModelRouter,
+      credentials: { listCredentials: vi.fn(async () => []) } as GatewayCredentialStore,
+      vault: { seal: vi.fn(), rewrap: vi.fn(), open: vi.fn() },
+      runtimes: { get: vi.fn() } as unknown as ProviderRuntimeRegistry,
+      transport,
+    });
+    const okRes = await svcOpenAi.executeDecision({
+      auth: { type: 'solid', webId: WEB_ID, viaGatewayApiKey: true, scopes: ['inference:write'] },
+      request: {
+        model: 'gpt-6-luna',
+        input: 'evidence',
+        questions: [{ id: 'ok', type: 'predicate', instructions: 'Safe?' }],
+      },
+    });
+    expect(okRes.model).toBe('gpt-6-luna');
+    expect(requestMock).toHaveBeenCalledWith(expect.objectContaining({
+      url: 'https://api.openai.com/v1/decisions',
+    }));
+
+    const evilPathRouter = {
+      route: vi.fn(async () => ({
+        provider: {
+          ...realRegistry.requireProvider('openai'),
+          safeBaseUrls: ['https://api.openai.com/v1'],
+        },
+        model: 'gpt-6-luna',
+        credential: {
+          id: 'c2',
+          credentialIri: 'https://pod.example/c2',
+          provider: 'openai',
+          authMode: 'apiKey' as const,
+          enabled: true,
+          storageMode: 'plaintext-v1',
+          secretPayload: encodePlaintextCredential({ apiKey: 'sk-user' }),
+          metadata: { offeringId: 'official-subscription', baseUrl: 'https://api.openai.com/arbitrary/path' },
+        },
+        source: 'exact-model' as const,
+        failover: { allowedBeforeFirstEvent: false, committed: true, clientEventEmitted: false },
+      })),
+      canFailOver: vi.fn(() => false),
+      recordCooldown: vi.fn(),
+    };
+    const svcEvil = new AiGatewayService({
+      deployment: 'cloud',
+      registry: {
+        ...realRegistry,
+        getProduct: () => undefined,
+        admissionForCredential: () => undefined,
+        dispatchForCredential: () => undefined,
+      } as unknown as ProviderRegistry,
+      router: evilPathRouter as unknown as ModelRouter,
+      credentials: { listCredentials: vi.fn(async () => []) } as GatewayCredentialStore,
+      vault: { seal: vi.fn(), rewrap: vi.fn(), open: vi.fn() },
+      runtimes: { get: vi.fn() } as unknown as ProviderRuntimeRegistry,
+      transport,
+    });
+    await expect(svcEvil.executeDecision({
+      auth: { type: 'solid', webId: WEB_ID, viaGatewayApiKey: true, scopes: ['inference:write'] },
+      request: {
+        model: 'gpt-6-luna',
+        input: 'evidence',
+        questions: [{ id: 'ok', type: 'predicate', instructions: 'Safe?' }],
+      },
+    })).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
   });
 });

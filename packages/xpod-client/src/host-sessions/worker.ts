@@ -1,9 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { authenticatedFetch } from '../solid-auth.js';
+import { defaultContinuationQueue, type PerSessionContinuationQueue } from './continue-queue.js';
 import {
   createDefaultContinuationRegistry,
   defaultPiSessionRoots,
   executeContinuation,
+  executeCreateSession,
   type ContinueCommandRunner,
   type ContinueMode,
   type HostHarnessContinuationRegistry,
@@ -11,10 +13,22 @@ import {
 } from './continue.js';
 import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
+import { sanitizeMessageActivities } from './scanners/activity-utils.js';
 import type { HostHarnessSessionMessage } from './types.js';
+import { HostDirectHttpServer } from './direct-http-server.js';
+import {
+  HostWebRtcPeerManager,
+  type WebRtcIceCandidatePayload,
+  type WebRtcIceServerConfig,
+  type WebRtcSessionDescriptionPayload,
+  type WeriftModule,
+} from './webrtc-peer.js';
 
 const DEVICE_JOBS_NEXT_PATH = '/api/host-sessions/device/jobs/next';
 const DEVICE_JOBS_BASE_PATH = '/api/host-sessions/device/jobs';
+const DEVICE_DIRECT_ENDPOINT_PATH = '/api/host-sessions/device/direct-endpoint';
+const WEBRTC_SESSIONS_BASE_PATH = '/api/host-sessions/webrtc/sessions';
+const DIRECT_ENDPOINT_REFRESH_MS = 2 * 60_000;
 
 export const DEFAULT_WORKER_WAIT_SECONDS = 25;
 export const MAX_WORKER_WAIT_SECONDS = 30;
@@ -26,7 +40,7 @@ export type HostSessionWorkerAuth =
   | { type: 'solid'; token: string; podUrl?: string }
   | { type: 'node'; nodeToken: string };
 
-export type HostSessionJobOp = 'continue' | 'read_messages';
+export type HostSessionJobOp = 'continue' | 'read_messages' | 'start' | 'webrtc_offer';
 
 export interface ReadMessagesJobRequest {
   threadId: string;
@@ -64,9 +78,13 @@ export interface ClaimedContinuationJob {
     prompt?: string;
     handoffContext?: string;
     cwd?: string;
+    model?: string;
     sourcePath?: string;
     afterCursor?: string;
     limit?: number;
+    signalId?: string;
+    offer?: WebRtcSessionDescriptionPayload;
+    iceServers?: WebRtcIceServerConfig[];
   };
 }
 
@@ -101,8 +119,10 @@ export interface HostSessionContinueWorkerOptions {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   continuationRegistry?: HostHarnessContinuationRegistry;
+  queue?: PerSessionContinuationQueue;
   scannerRegistry?: HostHarnessScannerRegistry;
   homeDir?: string;
+  cwd?: string;
   allowedSessionRoots?: readonly string[];
   runner?: ContinueCommandRunner;
   timeoutMs?: number;
@@ -111,6 +131,20 @@ export interface HostSessionContinueWorkerOptions {
   sleepImpl?: (ms: number, signal?: AbortSignal) => Promise<void>;
   onLog?: (message: string) => void;
   onJobEvent?: (event: HostSessionWorkerJobEvent) => void;
+  /** Advertise `webrtc=1` on heartbeat polls and lazily handle `op: 'webrtc_offer'` jobs. Defaults to `true`. */
+  enableWebRtc?: boolean;
+  webrtcPeerManager?: HostWebRtcPeerManager;
+  maxWebRtcPeers?: number;
+  webrtcIdleTimeoutMs?: number;
+  webrtcIceServers?: WebRtcIceServerConfig[];
+  /** Optional lazy `werift` module loader override for tests. */
+  loadWerift?: () => Promise<WeriftModule>;
+  /** Optional public HTTPS (or loopback HTTP) direct RPC base URL (e.g., via frp tunnel). */
+  directUrl?: string;
+  /** Optional local listen address for direct HTTP RPC server (default `127.0.0.1:4190`). */
+  directListen?: string;
+  /** Optional best-effort callback invoked after a `start` job succeeds (e.g. trigger immediate catalog rescan). */
+  onSessionCreated?: (info: { harnessId: string; nativeSessionId?: string; cwd?: string }) => void | Promise<void>;
 }
 
 function normalizeOrigin(raw: string): string {
@@ -219,9 +253,10 @@ export async function executeReadMessagesJob(
   const sessions = await scannerRegistry.scan({
     homeDir: options.homeDir,
     harnessIds: [ request.harnessId ],
+    nativeSessionId: request.nativeSessionId,
     withMessages: true,
     maxMessages: 200,
-    limit: 100,
+    limit: 1,
   });
   const target = sessions.find(
     (s) => s.harnessId === request.harnessId && s.nativeSessionId === request.nativeSessionId,
@@ -244,13 +279,17 @@ export async function executeReadMessagesJob(
     }
   }
 
-  const slice = all.slice(startIndex, startIndex + limit).map((msg) => ({
-    key: msg.key,
-    role: msg.role,
-    content: redactSecrets(msg.content),
-    createdAt: msg.createdAt,
-    ...(msg.senderName ? { senderName: redactSecrets(msg.senderName) } : {}),
-  }));
+  const slice = all.slice(startIndex, startIndex + limit).map((msg) => {
+    const activities = sanitizeMessageActivities(msg.activities);
+    return {
+      key: msg.key,
+      role: msg.role,
+      content: redactSecrets(msg.content),
+      createdAt: msg.createdAt,
+      ...(msg.senderName ? { senderName: redactSecrets(msg.senderName) } : {}),
+      ...(activities ? { activities } : {}),
+    };
+  });
   const hasMore = startIndex + limit < all.length;
   const nextCursor = hasMore && slice.length > 0 ? slice[slice.length - 1]!.key : null;
   return { messages: slice, nextCursor, hasMore };
@@ -287,6 +326,7 @@ export async function runHostSessionContinueWorkerLoop(
   const registry = options.continuationRegistry ?? createDefaultContinuationRegistry({
     allowedSessionRoots,
   });
+  const continuationQueue = options.queue ?? defaultContinuationQueue;
 
   const stats: HostSessionContinueWorkerStats = {
     polls: 0,
@@ -299,12 +339,112 @@ export async function runHostSessionContinueWorkerLoop(
   };
 
   const activeTasks = new Set<Promise<void>>();
+  const enableWebRtc = options.enableWebRtc !== false;
+  const ownsPeerManager = !options.webrtcPeerManager;
+  let peerManager = options.webrtcPeerManager;
+  const candidatePollTimers = new Map<string, ReturnType<typeof setInterval>>();
+  const seenRemoteCandidates = new Map<string, Set<string>>();
+  let directServer: HostDirectHttpServer | undefined;
+  let lastDirectRegisterMs = 0;
+
+  const registerDirectEndpoint = async (payload: { directBaseUrl: string | null; directSecret?: string }): Promise<void> => {
+    const url = `${origin}${DEVICE_DIRECT_ENDPOINT_PATH}`;
+    await sendHostSessionRequest(fetchImpl, url, options.auth, options.getAuthHeaders, deviceId, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceId, ...payload }),
+      signal: AbortSignal.timeout(10_000),
+    });
+  };
+
+  const stopCandidatePolling = (signalId: string): void => {
+    const timer = candidatePollTimers.get(signalId);
+    if (timer) {
+      clearInterval(timer);
+      candidatePollTimers.delete(signalId);
+    }
+    seenRemoteCandidates.delete(signalId);
+  };
+
+  const ensurePeerManager = (): HostWebRtcPeerManager => {
+    if (!peerManager) {
+      peerManager = new HostWebRtcPeerManager({
+        scannerRegistry: options.scannerRegistry,
+        continuationRegistry: registry,
+        queue: continuationQueue,
+        homeDir: options.homeDir,
+        allowedSessionRoots,
+        runner: options.runner,
+        timeoutMs: options.timeoutMs,
+        maxPeers: options.maxWebRtcPeers,
+        idleTimeoutMs: options.webrtcIdleTimeoutMs,
+        iceServers: options.webrtcIceServers,
+        onLog: options.onLog,
+        loadWerift: options.loadWerift,
+        onLocalCandidate: async (signalId, candidate) => {
+          const url = `${origin}${WEBRTC_SESSIONS_BASE_PATH}/${encodeURIComponent(signalId)}/candidates`;
+          await sendHostSessionRequest(fetchImpl, url, options.auth, options.getAuthHeaders, deviceId, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ deviceId, role: 'host', candidate }),
+            signal: AbortSignal.timeout(10_000),
+          });
+        },
+        onPeerStateChange: (signalId, state) => {
+          if (state === 'connected' || state === 'closed' || state === 'failed' || state === 'disconnected') {
+            stopCandidatePolling(signalId);
+          }
+        },
+      });
+    }
+    return peerManager;
+  };
+
+  const startCandidatePolling = (signalId: string): void => {
+    stopCandidatePolling(signalId);
+    const seen = new Set<string>();
+    seenRemoteCandidates.set(signalId, seen);
+    let attempts = 0;
+    const pollUrl = `${origin}${WEBRTC_SESSIONS_BASE_PATH}/${encodeURIComponent(signalId)}?deviceId=${encodeURIComponent(deviceId)}`;
+    const timer = setInterval(() => {
+      attempts += 1;
+      if (attempts > 30 || options.signal?.aborted) {
+        stopCandidatePolling(signalId);
+        return;
+      }
+      void sendHostSessionRequest(fetchImpl, pollUrl, options.auth, options.getAuthHeaders, deviceId, {
+        method: 'GET',
+        signal: AbortSignal.timeout(5_000),
+      }).then(async (res) => {
+        if (!res.ok) return;
+        const body = await res.json() as { clientCandidates?: WebRtcIceCandidatePayload[] };
+        const manager = peerManager;
+        if (!manager) return;
+        for (const candidate of body.clientCandidates ?? []) {
+          if (!candidate?.candidate) continue;
+          const key = `${candidate.candidate}|${candidate.sdpMid ?? ''}|${candidate.sdpMLineIndex ?? ''}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          await manager.addRemoteCandidate(signalId, candidate).catch(() => undefined);
+        }
+      }).catch(() => undefined);
+    }, 500);
+    timer.unref?.();
+    candidatePollTimers.set(signalId, timer);
+  };
+
   let backoffMs = backoffBaseMs;
   let logged404 = false;
 
   const dispatchJob = async (job: ClaimedContinuationJob): Promise<void> => {
     const req = job.request;
-    const op: HostSessionJobOp = job.op === 'read_messages' ? 'read_messages' : 'continue';
+    const op: HostSessionJobOp = job.op === 'read_messages'
+      ? 'read_messages'
+      : job.op === 'start'
+        ? 'start'
+        : job.op === 'webrtc_offer'
+          ? 'webrtc_offer'
+          : 'continue';
     const mode: ContinueMode = req.mode ?? 'resume';
     options.onJobEvent?.({
       jobId: job.jobId,
@@ -316,8 +456,9 @@ export async function runHostSessionContinueWorkerLoop(
     });
 
     let outcome:
-      | { ok: true; replyText: string; newNativeSessionId?: string; model?: string }
+      | { ok: true; replyText: string; cwd?: string; newNativeSessionId?: string; model?: string; queued?: boolean; queuedMessageId?: string }
       | { ok: true; messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
+      | { ok: true; answer: WebRtcSessionDescriptionPayload }
       | {
         ok: false;
         code: 'session_busy';
@@ -326,10 +467,60 @@ export async function runHostSessionContinueWorkerLoop(
         suggestion: 'fork_or_wait';
         capabilities: HostSessionActionCapabilities;
       }
-      | { ok: false; code: 'execution_failed'; message: string };
+      | { ok: false; code: 'execution_failed' | 'invalid_request' | 'create_unsupported'; message: string };
 
     try {
-      if (op === 'read_messages') {
+      if (op === 'webrtc_offer') {
+        if (!enableWebRtc) {
+          outcome = { ok: false, code: 'execution_failed', message: 'WebRTC host peer is disabled' };
+        } else if (!req.signalId || !req.offer?.sdp || req.offer.type !== 'offer') {
+          outcome = { ok: false, code: 'execution_failed', message: 'Invalid WebRTC offer job payload' };
+        } else {
+          const answer = await ensurePeerManager().acceptOffer({
+            signalId: req.signalId,
+            offer: req.offer,
+            iceServers: req.iceServers,
+          });
+          startCandidatePolling(req.signalId);
+          outcome = { ok: true, answer };
+        }
+      } else if (op === 'start') {
+        const execResult = await executeCreateSession({
+          harnessId: req.harnessId,
+          prompt: req.prompt ?? '',
+          ...(req.cwd !== undefined ? { cwd: req.cwd } : {}),
+          defaultCwd: options.cwd ?? process.cwd(),
+          ...(req.model !== undefined ? { model: req.model } : {}),
+          timeoutMs: options.timeoutMs,
+          registry,
+          runner: options.runner,
+        });
+        if (execResult.ok) {
+          outcome = {
+            ok: true,
+            replyText: redactSecrets(execResult.replyText),
+            cwd: execResult.cwd,
+            ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
+            ...(execResult.model ? { model: execResult.model } : {}),
+          };
+          if (options.onSessionCreated) {
+            void Promise.resolve(options.onSessionCreated({
+              harnessId: req.harnessId,
+              nativeSessionId: execResult.newNativeSessionId,
+              cwd: execResult.cwd,
+            })).catch(() => undefined);
+          }
+        } else {
+          const code = execResult.code === 'invalid_request' || execResult.code === 'create_unsupported'
+            ? execResult.code
+            : 'execution_failed';
+          outcome = {
+            ok: false,
+            code,
+            message: redactSecrets(execResult.message),
+          };
+        }
+      } else if (op === 'read_messages') {
         const page = await executeReadMessagesJob(
           {
             harnessId: req.harnessId,
@@ -351,6 +542,7 @@ export async function runHostSessionContinueWorkerLoop(
           nativeSessionId: req.nativeSessionId,
           prompt: req.prompt ?? '',
           mode,
+          ...(typeof req.model === 'string' ? { model: req.model } : {}),
           sourcePath: req.sourcePath,
           cwd: req.cwd,
           handoffContext: req.handoffContext,
@@ -358,6 +550,7 @@ export async function runHostSessionContinueWorkerLoop(
           allowedSessionRoots: req.harnessId === 'pi' ? allowedSessionRoots : undefined,
           timeoutMs: options.timeoutMs,
           registry,
+          queue: continuationQueue,
           runner: options.runner,
         });
 
@@ -367,6 +560,8 @@ export async function runHostSessionContinueWorkerLoop(
             replyText: redactSecrets(execResult.replyText),
             ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
             ...(execResult.model ? { model: execResult.model } : {}),
+            ...(execResult.queued ? { queued: true } : {}),
+            ...(execResult.queuedMessageId ? { queuedMessageId: execResult.queuedMessageId } : {}),
           };
         } else if (execResult.code === 'session_busy' && 'capabilities' in execResult) {
           outcome = {
@@ -466,13 +661,44 @@ export async function runHostSessionContinueWorkerLoop(
   };
 
   try {
+    if (options.directUrl?.trim()) {
+      directServer = new HostDirectHttpServer({
+        deviceId,
+        directBaseUrl: options.directUrl.trim(),
+        listenAddress: options.directListen,
+        scannerRegistry: options.scannerRegistry,
+        continuationRegistry: registry,
+        queue: continuationQueue,
+        homeDir: options.homeDir,
+        allowedSessionRoots,
+        runner: options.runner,
+        timeoutMs: options.timeoutMs,
+        onLog: options.onLog,
+      });
+      await directServer.start();
+      await registerDirectEndpoint({
+        directBaseUrl: directServer.directBaseUrl,
+        directSecret: directServer.secret,
+      }).catch((error) => {
+        options.onLog?.(`Failed to register direct HTTP endpoint: ${redactSecrets(error instanceof Error ? error.message : String(error))}`);
+      });
+      lastDirectRegisterMs = Date.now();
+    }
+
     while (!options.signal?.aborted) {
+      if (directServer && Date.now() - lastDirectRegisterMs >= DIRECT_ENDPOINT_REFRESH_MS) {
+        lastDirectRegisterMs = Date.now();
+        void registerDirectEndpoint({
+          directBaseUrl: directServer.directBaseUrl,
+          directSecret: directServer.secret,
+        }).catch(() => undefined);
+      }
       if (activeTasks.size >= maxConcurrent) {
         await Promise.race(activeTasks);
         continue;
       }
 
-      const pollUrl = `${origin}${DEVICE_JOBS_NEXT_PATH}?deviceId=${encodeURIComponent(deviceId)}&wait=${waitSeconds}`;
+      const pollUrl = `${origin}${DEVICE_JOBS_NEXT_PATH}?deviceId=${encodeURIComponent(deviceId)}&wait=${waitSeconds}${enableWebRtc ? '&webrtc=1' : ''}`;
       stats.polls += 1;
 
       let response: Response;
@@ -549,6 +775,16 @@ export async function runHostSessionContinueWorkerLoop(
   } finally {
     if (activeTasks.size > 0) {
       await Promise.allSettled(activeTasks);
+    }
+    for (const signalId of [...candidatePollTimers.keys()]) {
+      stopCandidatePolling(signalId);
+    }
+    if (ownsPeerManager && peerManager) {
+      await peerManager.closeAll();
+    }
+    if (directServer) {
+      await registerDirectEndpoint({ directBaseUrl: null }).catch(() => undefined);
+      await directServer.close();
     }
   }
 

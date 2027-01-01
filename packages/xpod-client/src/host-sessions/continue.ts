@@ -1,9 +1,10 @@
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { defaultContinuationQueue, type PerSessionContinuationQueue } from './continue-queue.js';
 import { parseJsonLines, isRecord, asNonEmptyString } from './fs-utils.js';
 import { redactSecrets, sanitizeSingleLine, truncateText } from './redaction.js';
 
@@ -23,16 +24,30 @@ export interface HostSessionCapabilities {
   resumable: boolean;
   canTakeover: boolean;
   canFork: boolean;
+  canContinueWhileActive?: boolean;
+  /** When true, a resume against an active session is held in the per-session queue until the session goes idle. */
+  canQueueUntilIdle?: boolean;
 }
 
 export interface HostSessionActionCapabilities {
   canTakeover: boolean;
   canFork: boolean;
+  canContinueWhileActive?: boolean;
+  /** When true, a resume against an active session is held in the per-session queue until the session goes idle. */
+  canQueueUntilIdle?: boolean;
 }
 
-export type ContinueStrategy = 'native-resume' | 'native-fork' | 'pod-handoff';
+export type ContinueStrategy =
+  | 'native-resume'
+  | 'native-fork'
+  | 'pod-handoff'
+  | 'native-queue'
+  | 'serialized-resume';
 
 export const DEFAULT_ACTIVE_WITHIN_SECONDS = 30;
+export const DEFAULT_QUEUE_UNTIL_IDLE_MAX_WAIT_MS = 10 * 60_000;
+export const MAX_QUEUE_UNTIL_IDLE_WAIT_MS = 30 * 60_000;
+export const DEFAULT_QUEUE_UNTIL_IDLE_POLL_MS = 1_000;
 export const DEFAULT_TAKEOVER_SIGTERM_WAIT_MS = 3_000;
 export const DEFAULT_TAKEOVER_FLUSH_WAIT_MS = 300;
 export const DEFAULT_CONTINUE_TIMEOUT_MS = 120_000;
@@ -42,11 +57,26 @@ export const DEFAULT_HANDOFF_CONTEXT_CHARS = 4_000;
 export const MAX_NATIVE_SESSION_ID_LENGTH = 128;
 
 const SAFE_NATIVE_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
+const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/u;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
+
+export interface HostHarnessModelOption {
+  id: string;
+  name: string;
+}
+
+export interface CreateSessionCommandInput {
+  prompt: string;
+  cwd: string;
+  model?: string;
+}
 
 export interface ContinueCommandInput {
   nativeSessionId: string;
   prompt: string;
   mode: ContinueMode;
+  model?: string;
+  sessionActive?: boolean;
   sourcePath?: string;
   cwd?: string;
   allowedSessionRoots?: readonly string[];
@@ -69,19 +99,43 @@ export interface ParsedContinueOutput {
   nativeSessionIdentityConflict?: boolean;
   nativeSessionIdentityConfirmed?: boolean;
   model?: string;
+  queued?: boolean;
+  queuedMessageId?: string;
 }
 
 export interface HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId;
+  readonly displayName?: string;
   readonly supportsResume: boolean;
   readonly supportsTakeover: boolean;
   readonly supportsFork: boolean;
+  /** Declarative flag indicating this harness can start a brand-new session. */
+  readonly supportsCreate?: boolean;
+  /** Declarative flag indicating concurrent continuations may be dispatched while a session is active. */
+  readonly supportsConcurrentContinue?: boolean;
+  /** Declarative flag: resume against an active session may wait (queued per session) until it goes idle instead of failing with 409. */
+  readonly supportsQueueUntilIdle?: boolean;
+  /** Adapter-preferred max wait for queue-until-idle (bounded by MAX_QUEUE_UNTIL_IDLE_WAIT_MS). */
+  readonly queueUntilIdleMaxWaitMs?: number;
+  /** When true and continuing an active session, check for external owning CLI processes first and fail closed with 409 session_busy. */
+  readonly requiresExternalOwnerCheckWhenActive?: boolean;
+  /** When true, always check for external owning processes on resume regardless of transcript mtime, and fail closed with 409 session_busy. */
+  readonly requiresExternalOwnerCheckOnResume?: boolean;
+  /** Optional adapter-specific external owner lookup (e.g. session registry + process table). */
+  findExternalOwners?(input: ExternalOwnerLookupInput): Promise<ExternalSessionOwner[]>;
+  /** Alternate executable basenames matched during process ownership checks (e.g. wrapper target binaries). */
+  readonly executableAliases?: readonly string[];
   /** Declarative UI/API capabilities resolved for a specific session source path. */
   resolveCapabilities?(input: { sourcePath?: string }): HostSessionCapabilities;
+  /** Optional runtime probe merged over static capabilities (e.g. local daemon socket availability). */
+  probeRuntimeCapabilities?(input: { sourcePath?: string }): Promise<Partial<HostSessionCapabilities>> | Partial<HostSessionCapabilities>;
+  /** Optional host-side discovery of models supported by this harness CLI. */
+  discoverModels?(): Promise<HostHarnessModelOption[]>;
   /** Resume must confirm the original native identity, including at Pod persistence. */
   readonly preservesNativeSessionIdentityOnResume?: boolean;
   readonly executorId?: string;
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec;
+  buildCreateCommand?(input: CreateSessionCommandInput): ContinueCommandSpec;
   parseOutput(stdout: string): ParsedContinueOutput;
 }
 
@@ -120,6 +174,8 @@ export interface ContinueExecutionSuccess {
   nativeSessionId: string;
   newNativeSessionId?: string;
   model?: string;
+  queued?: boolean;
+  queuedMessageId?: string;
   replyText: string;
   usedHandoff: boolean;
   dryRun: boolean;
@@ -167,9 +223,31 @@ export type ContinueExecutionResult =
   | ContinueExecutionBusyConflict
   | ContinueExecutionError;
 
+export interface ExternalSessionOwner {
+  pid: number;
+  ownerKind: 'remote-control' | 'cli';
+  detail?: string;
+}
+
+export interface ExternalOwnerLookupInput {
+  nativeSessionId: string;
+  sourcePath?: string;
+  cwd?: string;
+  executable: string;
+  executableAliases?: readonly string[];
+  selfPid?: number;
+  parentPid?: number;
+  configDir?: string;
+  findProcesses?: (input: FindOwningProcessesInput) => Promise<number[]>;
+  isAlive?: (pid: number) => boolean;
+}
+
 export interface TakeoverProcessControl {
   findProcesses?: (input: FindOwningProcessesInput) => Promise<number[]>;
+  findExternalOwners?: (input: ExternalOwnerLookupInput) => Promise<ExternalSessionOwner[]>;
   killProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
+  isAlive?: (pid: number) => boolean;
+  configDir?: string;
   sleep?: (ms: number) => Promise<void>;
   sigtermWaitMs?: number;
   flushWaitMs?: number;
@@ -179,11 +257,13 @@ export interface TakeoverProcessControl {
 
 export interface FindOwningProcessesInput {
   executable: string;
+  executableAliases?: readonly string[];
   nativeSessionId: string;
   sourcePath?: string;
   selfPid?: number;
   parentPid?: number;
   execCommand?: (file: string, args: string[]) => Promise<{ stdout: string }>;
+  failClosedOnPsError?: boolean;
 }
 
 export interface ExecuteContinuationOptions {
@@ -191,6 +271,7 @@ export interface ExecuteContinuationOptions {
   nativeSessionId: string;
   prompt: string;
   mode?: ContinueMode;
+  model?: string;
   sourcePath?: string;
   cwd?: string;
   handoffContext?: string;
@@ -202,8 +283,77 @@ export interface ExecuteContinuationOptions {
   dryRun?: boolean;
   nowMs?: number;
   registry?: HostHarnessContinuationRegistry;
+  queue?: PerSessionContinuationQueue;
   runner?: ContinueCommandRunner;
   takeover?: TakeoverProcessControl;
+  /** Queue-until-idle tuning (only used when the adapter declares canQueueUntilIdle). Injectable for tests. */
+  queueUntilIdle?: {
+    maxWaitMs?: number;
+    pollIntervalMs?: number;
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+  };
+}
+
+export interface CreateSessionExecutionSuccess {
+  ok: true;
+  harnessId: string;
+  cwd: string;
+  newNativeSessionId?: string;
+  model?: string;
+  replyText: string;
+  exitCode: number | null;
+  command: {
+    executable: string;
+    args: string[];
+    note?: string;
+  };
+}
+
+export interface CreateSessionExecutionError {
+  ok: false;
+  code: 'invalid_request' | 'create_unsupported' | 'execution_timeout' | 'execution_failed';
+  status: number;
+  message: string;
+  harnessId: string;
+  command?: {
+    executable: string;
+    args: string[];
+    note?: string;
+  };
+}
+
+export type CreateSessionExecutionResult =
+  | CreateSessionExecutionSuccess
+  | CreateSessionExecutionError;
+
+export interface ExecuteCreateSessionOptions {
+  harnessId: string;
+  prompt: string;
+  cwd?: string;
+  defaultCwd?: string;
+  model?: string;
+  timeoutMs?: number;
+  maxStdoutBytes?: number;
+  maxStderrBytes?: number;
+  registry?: HostHarnessContinuationRegistry;
+  runner?: ContinueCommandRunner;
+}
+
+/**
+ * Strictly validate an optional model identifier before placing it into argv.
+ */
+export function validateModelName(raw?: string): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') {
+    throw new Error('Invalid model: must be a string');
+  }
+  const value = raw.trim();
+  if (!value) return undefined;
+  if (value.startsWith('-') || !SAFE_MODEL_NAME_RE.test(value)) {
+    throw new Error('Invalid model: contains disallowed characters');
+  }
+  return value;
 }
 
 /**
@@ -289,8 +439,16 @@ export function defaultAntigravityAppBrainRoots(homeDir = os.homedir()): string[
 export function redactCommandArgsForDisplay(args: readonly string[], rawPrompt: string): string[] {
   const summary = summarizePromptForDisplay(rawPrompt);
   return args.map((arg) => {
-    if (arg === rawPrompt || (rawPrompt && arg.includes(rawPrompt))) {
-      return summary;
+    if (rawPrompt) {
+      if (arg === `--message=${rawPrompt}` || (arg.startsWith('--message=') && arg.slice('--message='.length).includes(rawPrompt))) {
+        return '--message=<prompt-redacted>';
+      }
+      if (arg === `-p=${rawPrompt}` || (arg.startsWith('-p=') && arg.slice('-p='.length).includes(rawPrompt))) {
+        return '-p=<prompt-redacted>';
+      }
+      if (arg === rawPrompt || arg.includes(rawPrompt)) {
+        return summary;
+      }
     }
     return redactSecrets(arg);
   });
@@ -332,9 +490,20 @@ export async function checkSessionActiveWrite(
   }
 }
 
-export async function validateWorkingDirectory(cwd?: string): Promise<string | undefined> {
-  if (!cwd?.trim()) return undefined;
-  const resolved = path.resolve(cwd.trim());
+export async function validateWorkingDirectory(
+  cwd?: string,
+  options: { requireAbsolute?: boolean } = {},
+): Promise<string | undefined> {
+  if (cwd === undefined) return undefined;
+  if (CONTROL_CHAR_RE.test(cwd)) {
+    throw new Error('Working directory must not contain control characters');
+  }
+  const trimmed = cwd.trim();
+  if (!trimmed) return undefined;
+  if (options.requireAbsolute && !path.isAbsolute(trimmed)) {
+    throw new Error(`Working directory must be an absolute path: ${trimmed}`);
+  }
+  const resolved = path.resolve(trimmed);
   let info;
   try {
     info = await stat(resolved);
@@ -367,35 +536,208 @@ function extractClaudeTextContent(content: unknown): string {
   return parts.join('\n\n').trim();
 }
 
+const CLAUDE_REMOTE_CONTROL_BRIDGE_RE = /(?:^|[/\\_-])bridge-cse[_-]/u;
+
+export function isClaudeRemoteControlBridgeSource(sourcePath?: string): boolean {
+  if (!sourcePath?.trim()) return false;
+  return CLAUDE_REMOTE_CONTROL_BRIDGE_RE.test(sourcePath.trim());
+}
+
+export interface ClaudeSessionRegistryLookupOptions {
+  configDir?: string;
+  sourcePath?: string;
+  selfPid?: number;
+  parentPid?: number;
+  isAlive?: (pid: number) => boolean;
+}
+
+export function claudeBridgeIdMatchesSourcePath(bridgeSessionId: string, sourcePath?: string): boolean {
+  if (!sourcePath?.trim()) return false;
+  const suffix = bridgeSessionId.startsWith('session_')
+    ? bridgeSessionId.slice('session_'.length)
+    : bridgeSessionId;
+  if (!suffix) return false;
+  return sourcePath.includes(`cse_${suffix}`) || sourcePath.includes(`cse-${suffix}`);
+}
+
+/**
+ * Reads `<configDir>/sessions/*.json` written by live Claude Code CLI / Remote Control
+ * processes. Returns live owner records matching `nativeSessionId` (or `sourcePath` bridge ID).
+ * Returns `[]` only when the `sessions/` directory does not exist (`ENOENT`); other directory
+ * read errors propagate so callers can fail closed.
+ */
+export function readClaudeSessionRegistryEntries(
+  options: Pick<ClaudeSessionRegistryLookupOptions, 'configDir' | 'selfPid' | 'parentPid' | 'isAlive'> = {},
+): Array<{ pid: number; sessionId?: string; bridgeSessionId?: string; ownerKind: 'remote-control' | 'cli' }> {
+  const configDir = options.configDir?.trim()
+    || process.env.CLAUDE_CONFIG_DIR?.trim()
+    || path.join(os.homedir(), '.claude');
+  const sessionsDir = path.join(configDir, 'sessions');
+  const selfPid = options.selfPid ?? process.pid;
+  const parentPid = options.parentPid ?? process.ppid;
+  const isAlive = options.isAlive ?? ((pid: number) => defaultIsAlive(pid, (p, sig) => { process.kill(p, sig); }));
+
+  let names: string[];
+  try {
+    names = readdirSync(sessionsDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return [];
+    }
+    throw error;
+  }
+
+  const entries: Array<{ pid: number; sessionId?: string; bridgeSessionId?: string; ownerKind: 'remote-control' | 'cli' }> = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    let raw: string;
+    try {
+      raw = readFileSync(path.join(sessionsDir, name), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    const pid = typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) ? parsed.pid : -1;
+    if (pid <= 1 || pid === selfPid || pid === parentPid) continue;
+    if (!isAlive(pid)) continue;
+    const sessionId = asNonEmptyString(parsed.sessionId);
+    const bridgeSessionId = asNonEmptyString(parsed.bridgeSessionId);
+    if (!sessionId && !bridgeSessionId) continue;
+    entries.push({
+      pid,
+      ...(sessionId ? { sessionId } : {}),
+      ...(bridgeSessionId ? { bridgeSessionId } : {}),
+      ownerKind: bridgeSessionId ? 'remote-control' : 'cli',
+    });
+  }
+  return entries;
+}
+
+export function findClaudeSessionRegistryOwners(
+  nativeSessionId: string,
+  options: ClaudeSessionRegistryLookupOptions = {},
+): ExternalSessionOwner[] {
+  const entries = readClaudeSessionRegistryEntries(options);
+  const owners: ExternalSessionOwner[] = [];
+  for (const entry of entries) {
+    const matchesSession = entry.sessionId === nativeSessionId;
+    const matchesBridge = entry.bridgeSessionId !== undefined
+      && claudeBridgeIdMatchesSourcePath(entry.bridgeSessionId, options.sourcePath);
+    if (!matchesSession && !matchesBridge) continue;
+    owners.push({
+      pid: entry.pid,
+      ownerKind: entry.ownerKind,
+      ...(entry.bridgeSessionId ? { detail: entry.bridgeSessionId } : {}),
+    });
+  }
+  return owners;
+}
+
 export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'claude-code';
+  readonly displayName = 'Claude Code';
   readonly supportsResume = true;
   readonly supportsTakeover = true;
   readonly supportsFork = true;
+  readonly supportsCreate = true;
+  readonly supportsQueueUntilIdle = false;
+  readonly requiresExternalOwnerCheckOnResume = true;
   readonly executorId = 'claude-acp';
 
-  resolveCapabilities(): HostSessionCapabilities {
-    return { resumable: true, canTakeover: true, canFork: true };
+  resolveCapabilities(input?: { sourcePath?: string }): HostSessionCapabilities {
+    if (isClaudeRemoteControlBridgeSource(input?.sourcePath)) {
+      return { resumable: false, canTakeover: false, canFork: true, canQueueUntilIdle: false };
+    }
+    return { resumable: true, canTakeover: true, canFork: true, canQueueUntilIdle: false };
+  }
+
+  async findExternalOwners(input: ExternalOwnerLookupInput): Promise<ExternalSessionOwner[]> {
+    const byPid = new Map<number, ExternalSessionOwner>();
+    const registryOwners = findClaudeSessionRegistryOwners(input.nativeSessionId, {
+      configDir: input.configDir,
+      sourcePath: input.sourcePath,
+      selfPid: input.selfPid,
+      parentPid: input.parentPid,
+      isAlive: input.isAlive,
+    });
+    for (const owner of registryOwners) {
+      byPid.set(owner.pid, owner);
+    }
+    const find = input.findProcesses ?? findOwningProcesses;
+    const pids = await find({
+      executable: input.executable,
+      executableAliases: input.executableAliases,
+      nativeSessionId: input.nativeSessionId,
+      sourcePath: input.sourcePath,
+      selfPid: input.selfPid,
+      parentPid: input.parentPid,
+      failClosedOnPsError: true,
+    });
+    const isBridge = isClaudeRemoteControlBridgeSource(input.sourcePath);
+    for (const pid of pids) {
+      const existing = byPid.get(pid);
+      if (!existing) {
+        byPid.set(pid, {
+          pid,
+          ownerKind: isBridge ? 'remote-control' : 'cli',
+        });
+      } else if (isBridge && existing.ownerKind !== 'remote-control') {
+        byPid.set(pid, { ...existing, ownerKind: 'remote-control' });
+      }
+    }
+    return [...byPid.values()];
+  }
+
+  buildCreateCommand(input: CreateSessionCommandInput): ContinueCommandSpec {
+    const prompt = assertPrompt(input.prompt);
+    const model = validateModelName(input.model);
+    const args = ['-p', '--output-format', 'stream-json', '--verbose'];
+    if (model) {
+      args.push('--model', model);
+    }
+    args.push('--', prompt);
+    return {
+      harnessId: this.harnessId,
+      strategy: 'native-resume',
+      executable: 'claude',
+      args,
+      prompt,
+      usedHandoff: false,
+    };
   }
 
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
     const sessionId = validateNativeSessionId(input.nativeSessionId);
     const prompt = assertPrompt(input.prompt);
+    const model = validateModelName(input.model);
     if (input.mode === 'fork') {
+      const args = ['--resume', sessionId, '--fork-session', '-p', '--output-format', 'stream-json', '--verbose'];
+      if (model) args.push('--model', model);
+      args.push('--', prompt);
       return {
         harnessId: this.harnessId,
         strategy: 'native-fork',
         executable: 'claude',
-        args: ['--resume', sessionId, '--fork-session', '-p', prompt, '--output-format', 'stream-json'],
+        args,
         prompt,
         usedHandoff: false,
       };
     }
+    const args = ['--resume', sessionId, '-p', '--output-format', 'stream-json', '--verbose'];
+    if (model) args.push('--model', model);
+    args.push('--', prompt);
     return {
       harnessId: this.harnessId,
       strategy: 'native-resume',
       executable: 'claude',
-      args: ['--resume', sessionId, '-p', prompt, '--output-format', 'stream-json'],
+      args,
       prompt,
       usedHandoff: false,
     };
@@ -447,16 +789,166 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
   }
 }
 
+export interface CodexContinuationAdapterOptions {
+  isAppServerRunning?: () => Promise<boolean> | boolean;
+  socketPath?: string;
+  supportsQueueResume?: () => Promise<boolean> | boolean;
+}
+
+const CODEX_QUEUED_OUTPUT_RE = /^Queued message\s+(\S+)\s+for thread\s+([^\s.]+)\.?$/iu;
+const CLI_DEPRECATION_WARNING_BANNER_RE = /^Warning:\s+\[features\]\.[^\n]*(?:\n(?!\s*\n)[^\n]*)*\n*/gmu;
+
+function stripCliDeprecationWarnings(text: string): string {
+  return text.replace(CLI_DEPRECATION_WARNING_BANNER_RE, '').trim();
+}
+
+const DEFAULT_EXTRA_CLI_BIN_DIRS = [
+  '.local/bin',
+  '.bun/bin',
+  '.npm-global/bin',
+];
+const SYSTEM_EXTRA_CLI_BIN_DIRS = ['/opt/homebrew/bin', '/usr/local/bin'];
+
+/**
+ * Returns an env copy whose PATH appends standard user/system CLI bin directories
+ * (`~/.local/bin`, `~/.bun/bin`, `~/.npm-global/bin`, `/opt/homebrew/bin`, `/usr/local/bin`)
+ * when not already present, so launchd/daemon workers can locate `claude`, `codex`, `agy`, etc.
+ */
+export function buildAugmentedCliEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+): NodeJS.ProcessEnv {
+  const delimiter = path.delimiter || ':';
+  const current = (baseEnv.PATH ?? '').split(delimiter).filter(Boolean);
+  const seen = new Set(current);
+  const additions: string[] = [];
+  for (const rel of DEFAULT_EXTRA_CLI_BIN_DIRS) {
+    if (!homeDir) continue;
+    const candidate = path.join(homeDir, rel);
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      additions.push(candidate);
+    }
+  }
+  for (const candidate of SYSTEM_EXTRA_CLI_BIN_DIRS) {
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      additions.push(candidate);
+    }
+  }
+  if (additions.length === 0) return baseEnv;
+  return {
+    ...baseEnv,
+    PATH: [...current, ...additions].join(delimiter),
+  };
+}
+const CODEX_SOCKET_CACHE_TTL_MS = 2_000;
+const CODEX_QUEUE_HELP_TIMEOUT_MS = 3_000;
+const CODEX_QUEUE_RESUME_FLAG_RE = /(?:^|[\s,])--resume(?:\s|$)/mu;
+
+function defaultCodexAppServerSocketPath(): string {
+  return path.join(os.homedir(), '.codex', 'app-server-control', 'app-server-control.sock');
+}
+
+function isLocalUnixSocket(socketPath: string): boolean {
+  try {
+    return existsSync(socketPath) && statSync(socketPath).isSocket();
+  } catch {
+    return false;
+  }
+}
+
+async function defaultProbeCodexQueueResume(): Promise<boolean> {
+  try {
+    const result = await execFileAsync('codex', ['queue', '--help'], {
+      encoding: 'utf8',
+      maxBuffer: 256 * 1024,
+      timeout: CODEX_QUEUE_HELP_TIMEOUT_MS,
+      env: buildAugmentedCliEnv(),
+    });
+    return CODEX_QUEUE_RESUME_FLAG_RE.test(result.stdout);
+  } catch {
+    return false;
+  }
+}
+
 export class CodexContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'codex';
+  readonly displayName = 'Codex';
   readonly supportsResume = true;
   readonly supportsTakeover = true;
   readonly supportsFork = false;
+  readonly supportsCreate = true;
+  readonly supportsConcurrentContinue = true;
   readonly preservesNativeSessionIdentityOnResume = true;
   readonly executorId = 'codex-acp';
 
+  private readonly socketPath: string;
+  private readonly isAppServerRunningFn: () => Promise<boolean> | boolean;
+  private readonly supportsQueueResumeFn: () => Promise<boolean> | boolean;
+  private socketCache?: { value: boolean; expiresAt: number };
+  private queueResumeSupported?: boolean;
+  private queueResumeProbePromise?: Promise<boolean>;
+
+  constructor(options: CodexContinuationAdapterOptions = {}) {
+    this.socketPath = options.socketPath ?? defaultCodexAppServerSocketPath();
+    this.isAppServerRunningFn = options.isAppServerRunning ?? (() => {
+      const now = Date.now();
+      if (this.socketCache && this.socketCache.expiresAt > now) {
+        return this.socketCache.value;
+      }
+      const value = isLocalUnixSocket(this.socketPath);
+      this.socketCache = { value, expiresAt: now + CODEX_SOCKET_CACHE_TTL_MS };
+      return value;
+    });
+    this.supportsQueueResumeFn = options.supportsQueueResume ?? defaultProbeCodexQueueResume;
+  }
+
+  private async probeQueueResumeSupport(): Promise<boolean> {
+    if (this.queueResumeSupported !== undefined) {
+      return this.queueResumeSupported;
+    }
+    if (!this.queueResumeProbePromise) {
+      this.queueResumeProbePromise = Promise.resolve()
+        .then(() => this.supportsQueueResumeFn())
+        .then((value) => Boolean(value))
+        .catch(() => false)
+        .then((resolved) => {
+          this.queueResumeSupported = resolved;
+          return resolved;
+        });
+    }
+    return this.queueResumeProbePromise;
+  }
+
   resolveCapabilities(): HostSessionCapabilities {
-    return { resumable: true, canTakeover: true, canFork: true };
+    return { resumable: true, canTakeover: true, canFork: true, canContinueWhileActive: true };
+  }
+
+  async probeRuntimeCapabilities(): Promise<Partial<HostSessionCapabilities>> {
+    const [appServerRunning] = await Promise.all([
+      Promise.resolve().then(() => this.isAppServerRunningFn()).then(Boolean).catch(() => false),
+      this.probeQueueResumeSupport(),
+    ]);
+    return { canContinueWhileActive: appServerRunning };
+  }
+
+  buildCreateCommand(input: CreateSessionCommandInput): ContinueCommandSpec {
+    const prompt = assertPrompt(input.prompt);
+    const model = validateModelName(input.model);
+    const args = ['exec', '--json', '--skip-git-repo-check'];
+    if (model) {
+      args.push('--model', model);
+    }
+    args.push('--', prompt);
+    return {
+      harnessId: this.harnessId,
+      strategy: 'native-resume',
+      executable: 'codex',
+      args,
+      prompt,
+      usedHandoff: false,
+    };
   }
 
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
@@ -474,11 +966,30 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
         note: 'Codex does not support native session fork; falling back to bounded Pod-context handoff.',
       };
     }
+    if (input.mode === 'resume' && input.sessionActive === true) {
+      const args = ['queue', '--thread', sessionId];
+      if (this.queueResumeSupported === true) {
+        args.push('--resume');
+      }
+      args.push(`--message=${prompt}`);
+      return {
+        harnessId: this.harnessId,
+        strategy: 'native-queue',
+        executable: 'codex',
+        args,
+        prompt,
+        usedHandoff: false,
+      };
+    }
+    const model = validateModelName(input.model);
+    const args = ['exec', 'resume', sessionId, '--json', '--skip-git-repo-check'];
+    if (model) args.push('--model', model);
+    args.push('--', prompt);
     return {
       harnessId: this.harnessId,
       strategy: 'native-resume',
       executable: 'codex',
-      args: ['exec', 'resume', sessionId, prompt, '--json'],
+      args,
       prompt,
       usedHandoff: false,
     };
@@ -487,7 +998,18 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
   parseOutput(stdout: string): ParsedContinueOutput {
     const records = parseJsonLines(stdout);
     if (records.length === 0) {
-      return { replyText: redactSecrets(stdout.trim()) };
+      const trimmed = stripCliDeprecationWarnings(stdout.trim());
+      const queuedMatch = trimmed.match(CODEX_QUEUED_OUTPUT_RE);
+      if (queuedMatch?.[1] && queuedMatch[2]) {
+        return {
+          replyText: '',
+          queued: true,
+          queuedMessageId: queuedMatch[1],
+          newNativeSessionId: queuedMatch[2],
+          nativeSessionIdentityConfirmed: true,
+        };
+      }
+      return { replyText: redactSecrets(trimmed) };
     }
 
     const officialSessionIds = new Set<string>();
@@ -569,9 +1091,11 @@ export interface PiContinuationAdapterOptions {
 
 export class PiContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'pi';
+  readonly displayName = 'Pi';
   readonly supportsResume = true;
   readonly supportsTakeover = true;
   readonly supportsFork = false;
+  readonly supportsCreate = false;
   readonly executorId = 'pi';
 
   resolveCapabilities(): HostSessionCapabilities {
@@ -634,6 +1158,59 @@ export class PiContinuationAdapter implements HostHarnessSessionContinuationAdap
 export interface AntigravityContinuationAdapterOptions {
   cliBrainRoots?: readonly string[];
   appBrainRoots?: readonly string[];
+  listModels?: () => Promise<HostHarnessModelOption[]>;
+}
+
+const ANTIGRAVITY_MODELS_CACHE_TTL_MS = 60_000;
+const ANTIGRAVITY_MODELS_TIMEOUT_MS = 5_000;
+
+export function sanitizeHarnessModelOptions(raw: readonly HostHarnessModelOption[]): HostHarnessModelOption[] {
+  const seen = new Set<string>();
+  const models: HostHarnessModelOption[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry.id !== 'string') continue;
+    let id: string | undefined;
+    try {
+      id = validateModelName(entry.id);
+    } catch {
+      continue;
+    }
+    if (!id || seen.has(id)) continue;
+    const rawName = typeof entry.name === 'string' ? entry.name : id;
+    const name = sanitizeSingleLine(rawName, 160) || id;
+    seen.add(id);
+    models.push({ id, name });
+  }
+  return models;
+}
+
+export function parseAgyModelsOutput(stdout: string): HostHarnessModelOption[] {
+  const parsed: HostHarnessModelOption[] = [];
+  for (const rawLine of stdout.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tabIdx = line.indexOf('\t');
+    if (tabIdx <= 0) continue;
+    const rawId = line.slice(0, tabIdx).trim();
+    const rawName = line.slice(tabIdx + 1).trim();
+    if (!rawId || !rawName) continue;
+    parsed.push({ id: rawId, name: rawName });
+  }
+  return sanitizeHarnessModelOptions(parsed);
+}
+
+async function defaultListAgyModels(): Promise<HostHarnessModelOption[]> {
+  try {
+    const result = await execFileAsync('agy', ['models'], {
+      encoding: 'utf8',
+      maxBuffer: 1024 * 1024,
+      timeout: ANTIGRAVITY_MODELS_TIMEOUT_MS,
+      env: buildAugmentedCliEnv(),
+    });
+    return parseAgyModelsOutput(result.stdout);
+  } catch {
+    return [];
+  }
 }
 
 export type DefaultContinuationRegistryOptions =
@@ -656,9 +1233,11 @@ function extractAntigravityRecordText(record: Record<string, unknown>): string {
   return '';
 }
 
+const ANTIGRAVITY_APP_BRAIN_SEGMENT_RE = /(?:^|\/)\.gemini\/antigravity\/brain(?:$|\/)/u;
+
 /**
  * Antigravity (`agy` CLI) natively supports non-interactive resume via
- * `agy --resume <conversation_id> -p <prompt> --output-format json` for CLI
+ * `agy --resume <conversation_id> -p=<prompt> --output-format json` for CLI
  * conversations stored under `~/.gemini/antigravity-cli/brain`. Desktop App
  * conversations under `~/.gemini/antigravity/brain` are not directly loadable
  * by the top-level `agy` CLI (which rejects `--app-data-dir`), so those and
@@ -667,28 +1246,83 @@ function extractAntigravityRecordText(record: Record<string, unknown>): string {
  */
 export class AntigravityContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'antigravity';
+  readonly displayName = 'Antigravity';
   readonly supportsResume = true;
   readonly supportsTakeover = true;
   readonly supportsFork = false;
+  readonly supportsCreate = true;
+  readonly supportsConcurrentContinue = true;
+  readonly requiresExternalOwnerCheckWhenActive = true;
+  readonly executableAliases = ['agy.real'] as const;
   readonly executorId = 'agy-acp';
 
   private readonly cliBrainRoots: readonly string[];
   private readonly appBrainRoots: readonly string[];
+  private readonly listModelsFn: () => Promise<HostHarnessModelOption[]>;
+  private modelsCache?: { value: HostHarnessModelOption[]; expiresAt: number };
+  private modelsPromise?: Promise<HostHarnessModelOption[]>;
 
   constructor(options: AntigravityContinuationAdapterOptions = {}) {
     this.cliBrainRoots = options.cliBrainRoots ?? defaultAntigravityCliBrainRoots();
     this.appBrainRoots = options.appBrainRoots ?? defaultAntigravityAppBrainRoots();
+    this.listModelsFn = options.listModels ?? defaultListAgyModels;
+  }
+
+  async discoverModels(): Promise<HostHarnessModelOption[]> {
+    const now = Date.now();
+    if (this.modelsCache && this.modelsCache.expiresAt > now) {
+      return this.modelsCache.value;
+    }
+    if (this.modelsPromise) {
+      return this.modelsPromise;
+    }
+    const pending = (async () => {
+      try {
+        const raw = await this.listModelsFn();
+        const models = Array.isArray(raw) ? sanitizeHarnessModelOptions(raw) : [];
+        this.modelsCache = { value: models, expiresAt: Date.now() + ANTIGRAVITY_MODELS_CACHE_TTL_MS };
+        return models;
+      } catch {
+        this.modelsCache = { value: [], expiresAt: Date.now() + ANTIGRAVITY_MODELS_CACHE_TTL_MS };
+        return [];
+      }
+    })();
+    this.modelsPromise = pending;
+    return pending.finally(() => {
+      if (this.modelsPromise === pending) {
+        this.modelsPromise = undefined;
+      }
+    });
   }
 
   private isAppOnlySession(sourcePath?: string): boolean {
-    return Boolean(sourcePath?.trim())
-      && isPathInsideRoots(sourcePath!, this.appBrainRoots)
-      && !isPathInsideRoots(sourcePath!, this.cliBrainRoots);
+    const trimmed = sourcePath?.trim();
+    if (!trimmed) return false;
+    if (isPathInsideRoots(trimmed, this.cliBrainRoots)) return false;
+    if (isPathInsideRoots(trimmed, this.appBrainRoots)) return true;
+    const normalized = path.posix.normalize(trimmed.replace(/\\/gu, '/'));
+    return ANTIGRAVITY_APP_BRAIN_SEGMENT_RE.test(normalized);
   }
 
   resolveCapabilities(input: { sourcePath?: string }): HostSessionCapabilities {
-    const appOnly = this.isAppOnlySession(input.sourcePath);
-    return { resumable: !appOnly, canTakeover: !appOnly, canFork: true };
+    if (this.isAppOnlySession(input.sourcePath)) {
+      return { resumable: false, canTakeover: false, canFork: true, canContinueWhileActive: false };
+    }
+    return { resumable: true, canTakeover: true, canFork: true, canContinueWhileActive: true };
+  }
+
+  buildCreateCommand(input: CreateSessionCommandInput): ContinueCommandSpec {
+    const prompt = assertPrompt(input.prompt);
+    const model = validateModelName(input.model);
+    const args = [...(model ? ['--model', model] : []), `-p=${prompt}`, '--output-format', 'json'];
+    return {
+      harnessId: this.harnessId,
+      strategy: 'native-resume',
+      executable: 'agy',
+      args,
+      prompt,
+      usedHandoff: false,
+    };
   }
 
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
@@ -697,11 +1331,12 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
     const isAppOnlySession = this.isAppOnlySession(input.sourcePath);
 
     if ((input.mode === 'resume' || input.mode === 'takeover') && !isAppOnlySession) {
+      const model = validateModelName(input.model);
       return {
         harnessId: this.harnessId,
-        strategy: 'native-resume',
+        strategy: input.sessionActive ? 'serialized-resume' : 'native-resume',
         executable: 'agy',
-        args: ['--resume', sessionId, '-p', prompt, '--output-format', 'json'],
+        args: ['--resume', sessionId, ...(model ? ['--model', model] : []), `-p=${prompt}`, '--output-format', 'json'],
         prompt,
         usedHandoff: false,
       };
@@ -797,9 +1432,11 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
 
 export class OpenCodeContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'opencode';
+  readonly displayName = 'OpenCode';
   readonly supportsResume = false;
   readonly supportsTakeover = false;
   readonly supportsFork = false;
+  readonly supportsCreate = false;
 
   resolveCapabilities(): HostSessionCapabilities {
     return { resumable: false, canTakeover: false, canFork: true };
@@ -881,6 +1518,7 @@ export function createDefaultContinueRunner(): ContinueCommandRunner {
   return (input: ContinueRunnerInput) => new Promise<ContinueRunnerOutput>((resolve, reject) => {
     const child = spawn(input.executable, input.args, {
       cwd: input.cwd,
+      env: buildAugmentedCliEnv(),
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
@@ -950,7 +1588,7 @@ function commandMatchesExecutable(commandLine: string, executable: string): bool
 function isSafeTakeoverCandidate(
   pid: number,
   commandLine: string,
-  executable: string,
+  executables: readonly string[],
   selfPid: number,
   parentPid: number,
 ): boolean {
@@ -958,17 +1596,19 @@ function isSafeTakeoverCandidate(
   if (!commandLine.trim()) return false;
   if (XPOD_PROCESS_RE.test(commandLine)) return false;
   if (GUI_OR_HELPER_PROCESS_RE.test(commandLine)) return false;
-  return commandMatchesExecutable(commandLine, executable);
+  return executables.some((executable) => commandMatchesExecutable(commandLine, executable));
 }
 
 /**
- * Locate CLI processes that own a session by matching the adapter executable AND
- * either an open handle on `sourcePath` (`lsof`) or `nativeSessionId` in argv (`ps`).
- * Excludes self, parent, xpod, and Electron/GUI app processes.
+ * Locate CLI processes that own a session by matching the adapter executable
+ * (or declared `executableAliases`) AND either an open handle on `sourcePath`
+ * (`lsof`) or `nativeSessionId` in argv (`ps`). Excludes self, parent, xpod,
+ * and Electron/GUI app processes.
  */
 export async function findOwningProcesses(input: FindOwningProcessesInput): Promise<number[]> {
   const selfPid = input.selfPid ?? process.pid;
   const parentPid = input.parentPid ?? process.ppid;
+  const executables = [input.executable, ...(input.executableAliases ?? [])];
   const execCommand = input.execCommand ?? (async (file: string, args: string[]) => {
     const result = await execFileAsync(file, args, { encoding: 'utf8', maxBuffer: 4 * 1024 * 1024, timeout: 5_000 });
     return { stdout: result.stdout };
@@ -993,7 +1633,10 @@ export async function findOwningProcesses(input: FindOwningProcessesInput): Prom
   try {
     const result = await execCommand('ps', ['-ax', '-o', 'pid=,command=']);
     psStdout = result.stdout;
-  } catch {
+  } catch (error) {
+    if (input.failClosedOnPsError) {
+      throw error instanceof Error ? error : new Error(String(error));
+    }
     return [];
   }
 
@@ -1003,7 +1646,7 @@ export async function findOwningProcesses(input: FindOwningProcessesInput): Prom
     if (!match) continue;
     const pid = Number.parseInt(match[1]!, 10);
     const commandLine = match[2] ?? '';
-    if (!isSafeTakeoverCandidate(pid, commandLine, input.executable, selfPid, parentPid)) continue;
+    if (!isSafeTakeoverCandidate(pid, commandLine, executables, selfPid, parentPid)) continue;
     if (openPids.has(pid) || commandLine.includes(input.nativeSessionId)) {
       matched.add(pid);
     }
@@ -1070,6 +1713,32 @@ export async function terminateOwningProcesses(
   return { terminatedPids, killedPids };
 }
 
+export async function resolveEffectiveHostSessionCapabilities(
+  adapter: HostHarnessSessionContinuationAdapter,
+  input: { sourcePath?: string } = {},
+): Promise<HostSessionCapabilities> {
+  const base: HostSessionCapabilities = adapter.resolveCapabilities?.({ sourcePath: input.sourcePath }) ?? {
+    resumable: adapter.supportsResume,
+    canTakeover: adapter.supportsTakeover,
+    canFork: true,
+  };
+  if (adapter.supportsQueueUntilIdle === true && base.canQueueUntilIdle === undefined) {
+    base.canQueueUntilIdle = true;
+  }
+  if (!adapter.probeRuntimeCapabilities) {
+    return base;
+  }
+  try {
+    const probed = await adapter.probeRuntimeCapabilities({ sourcePath: input.sourcePath });
+    return { ...base, ...probed };
+  } catch {
+    return {
+      ...base,
+      ...(base.canContinueWhileActive !== undefined ? { canContinueWhileActive: false } : {}),
+    };
+  }
+}
+
 export async function executeContinuation(
   options: ExecuteContinuationOptions,
 ): Promise<ContinueExecutionResult> {
@@ -1094,23 +1763,6 @@ export async function executeContinuation(
     };
   }
 
-  const capabilities = adapter.resolveCapabilities?.({ sourcePath: options.sourcePath }) ?? {
-    resumable: adapter.supportsResume,
-    canTakeover: adapter.supportsTakeover,
-    canFork: true,
-  };
-  if (mode === 'takeover' && !capabilities.canTakeover) {
-    return {
-      ok: false,
-      code: 'takeover_unsupported',
-      status: 400,
-      message: `Session takeover is not supported for harness "${harnessId}" with this session source.`,
-      harnessId,
-      mode,
-      nativeSessionId: options.nativeSessionId,
-    };
-  }
-
   let nativeSessionId: string;
   try {
     nativeSessionId = validateNativeSessionId(options.nativeSessionId);
@@ -1126,67 +1778,584 @@ export async function executeContinuation(
     };
   }
 
-  let validatedCwd: string | undefined;
-  try {
-    validatedCwd = await validateWorkingDirectory(options.cwd);
-  } catch (error) {
-    return {
-      ok: false,
-      code: 'invalid_cwd',
-      status: 400,
-      message: error instanceof Error ? error.message : 'Invalid working directory',
-      harnessId,
-      mode,
-      nativeSessionId,
-    };
-  }
+  const queue = options.queue ?? defaultContinuationQueue;
+  return queue.enqueue(`${harnessId}:${nativeSessionId}`, async () => {
+    const capabilities = await resolveEffectiveHostSessionCapabilities(adapter, { sourcePath: options.sourcePath });
+    // Adapters enforcing single-owner resume refuse resume outright when non-resumable
+    // (instead of falling through to a pod-handoff strategy like Antigravity Desktop App).
+    if (mode === 'resume' && !capabilities.resumable && adapter.requiresExternalOwnerCheckOnResume === true) {
+      const message = harnessId === 'claude-code' && isClaudeRemoteControlBridgeSource(options.sourcePath)
+        ? '该会话由 Claude Remote Control 远程托管，无法原地续聊，请使用 FORK 模式基于当前上下文新开分支继续。'
+        : `Session "${nativeSessionId}" is not resumable in place for harness "${harnessId}".${capabilities.canFork ? ' Use --mode fork to continue on a new branch.' : ''}`;
+      return {
+        ok: false,
+        code: 'session_busy',
+        status: 409,
+        sessionStatus: 'active',
+        suggestion: 'fork_or_wait',
+        capabilities: {
+          canTakeover: capabilities.canTakeover,
+          canFork: capabilities.canFork,
+          canContinueWhileActive: false,
+          ...(capabilities.canQueueUntilIdle === false ? { canQueueUntilIdle: false } : {}),
+        },
+        message,
+        harnessId,
+        mode,
+        nativeSessionId,
+        activeCheck: {
+          busy: true,
+          ...(options.sourcePath ? { sourcePath: options.sourcePath } : {}),
+          activeWithinSeconds: options.activeWithinSeconds ?? DEFAULT_ACTIVE_WITHIN_SECONDS,
+        },
+      };
+    }
+    if (mode === 'takeover' && !capabilities.canTakeover) {
+      const message = harnessId === 'claude-code' && isClaudeRemoteControlBridgeSource(options.sourcePath)
+        ? '该会话由 Claude Remote Control 远程托管，无法直接结束接管，请使用 FORK 模式基于当前上下文新开分支继续。'
+        : `Session takeover is not supported for harness "${harnessId}" with this session source.`;
+      return {
+        ok: false,
+        code: 'takeover_unsupported',
+        status: 400,
+        message,
+        harnessId,
+        mode,
+        nativeSessionId,
+      };
+    }
 
-  const activeCheck = await checkSessionActiveWrite(
-    options.sourcePath,
-    options.activeWithinSeconds ?? DEFAULT_ACTIVE_WITHIN_SECONDS,
-    options.nowMs ?? Date.now(),
-  );
+    let validatedCwd: string | undefined;
+    try {
+      validatedCwd = await validateWorkingDirectory(options.cwd);
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'invalid_cwd',
+        status: 400,
+        message: error instanceof Error ? error.message : 'Invalid working directory',
+        harnessId,
+        mode,
+        nativeSessionId,
+      };
+    }
 
-  if (mode === 'resume' && activeCheck.busy) {
-    return {
-      ok: false,
-      code: 'session_busy',
-      status: 409,
-      sessionStatus: 'active',
-      suggestion: 'fork_or_wait',
-      capabilities: {
-        canTakeover: capabilities.canTakeover,
-        canFork: capabilities.canFork,
-      },
-      message: `Session "${nativeSessionId}" was written ${activeCheck.ageSeconds ?? 0}s ago (within ${activeCheck.activeWithinSeconds}s active window). Wait for it to finish or retry with --mode fork or --mode takeover.`,
-      harnessId,
-      mode,
-      nativeSessionId,
-      activeCheck,
-    };
-  }
+    const activeWithinSeconds = options.activeWithinSeconds ?? DEFAULT_ACTIVE_WITHIN_SECONDS;
+    let activeCheck = await checkSessionActiveWrite(
+      options.sourcePath,
+      activeWithinSeconds,
+      options.nowMs ?? Date.now(),
+    );
 
-  let spec: ContinueCommandSpec;
-  try {
-    spec = adapter.buildCommand({
+    // Queue-until-idle: hold inside the per-session queue (never killing anything) until the
+    // session has been quiet for the active window. The loop only exits on a fresh idle check,
+    // so the spawn below always follows an up-to-date check.
+    if (
+      mode === 'resume'
+      && activeCheck.busy
+      && capabilities.canContinueWhileActive !== true
+      && capabilities.canQueueUntilIdle === true
+    ) {
+      const tuning = options.queueUntilIdle ?? {};
+      const now = tuning.now ?? Date.now;
+      const sleep = tuning.sleep ?? ((ms: number) => new Promise<void>((resolve) => { setTimeout(resolve, ms); }));
+      const requestedMax = tuning.maxWaitMs ?? adapter.queueUntilIdleMaxWaitMs ?? DEFAULT_QUEUE_UNTIL_IDLE_MAX_WAIT_MS;
+      const maxWaitMs = Math.min(MAX_QUEUE_UNTIL_IDLE_WAIT_MS, Math.max(0, Number.isFinite(requestedMax) ? requestedMax : DEFAULT_QUEUE_UNTIL_IDLE_MAX_WAIT_MS));
+      const pollMs = Math.max(1, tuning.pollIntervalMs ?? DEFAULT_QUEUE_UNTIL_IDLE_POLL_MS);
+      const startedAt = now();
+      while (activeCheck.busy) {
+        const elapsed = now() - startedAt;
+        if (elapsed >= maxWaitMs) {
+          return {
+            ok: false,
+            code: 'session_busy',
+            status: 409,
+            sessionStatus: 'active',
+            suggestion: 'fork_or_wait',
+            capabilities: {
+              canTakeover: capabilities.canTakeover,
+              canFork: capabilities.canFork,
+              canContinueWhileActive: false,
+              canQueueUntilIdle: true,
+            },
+            message: `Session "${nativeSessionId}" stayed active for ${Math.round(elapsed / 1000)}s while queued for idle (max wait ${Math.round(maxWaitMs / 1000)}s). The message was not sent; retry later or use --mode fork.`,
+            harnessId,
+            mode,
+            nativeSessionId,
+            activeCheck,
+          };
+        }
+        await sleep(Math.min(pollMs, maxWaitMs - elapsed));
+        activeCheck = await checkSessionActiveWrite(options.sourcePath, activeWithinSeconds, now());
+      }
+    }
+
+    const sessionActive = mode === 'resume' && activeCheck.busy;
+    const shouldCheckOwnersOnResume = mode === 'resume'
+      && (adapter.requiresExternalOwnerCheckOnResume === true
+        || (sessionActive && adapter.requiresExternalOwnerCheckWhenActive === true));
+
+    let spec: ContinueCommandSpec | undefined;
+    const buildSpec = (): ContinueCommandSpec => adapter.buildCommand({
       nativeSessionId,
       prompt: options.prompt,
       mode: mode === 'takeover' ? 'resume' : mode,
+      ...(options.model !== undefined ? { model: options.model } : {}),
+      sessionActive,
       sourcePath: options.sourcePath,
       cwd: validatedCwd,
       allowedSessionRoots: options.allowedSessionRoots,
       handoffContext: options.handoffContext,
     });
+
+    if (shouldCheckOwnersOnResume) {
+      try {
+        spec = buildSpec();
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'invalid_continuation_request',
+          status: 400,
+          message: redactSecrets(error instanceof Error ? error.message : String(error)),
+          harnessId,
+          mode,
+          nativeSessionId,
+          activeCheck,
+        };
+      }
+      const lookupInput: ExternalOwnerLookupInput = {
+        nativeSessionId,
+        sourcePath: options.sourcePath,
+        cwd: validatedCwd,
+        executable: spec.executable,
+        executableAliases: adapter.executableAliases,
+        selfPid: options.takeover?.selfPid,
+        parentPid: options.takeover?.parentPid,
+        configDir: options.takeover?.configDir,
+        findProcesses: options.takeover?.findProcesses,
+        isAlive: options.takeover?.isAlive,
+      };
+      let owners: ExternalSessionOwner[];
+      try {
+        if (options.takeover?.findExternalOwners) {
+          owners = await options.takeover.findExternalOwners(lookupInput);
+        } else if (adapter.findExternalOwners) {
+          owners = await adapter.findExternalOwners(lookupInput);
+        } else {
+          const find = options.takeover?.findProcesses ?? findOwningProcesses;
+          const pids = await find({
+            executable: spec.executable,
+            executableAliases: adapter.executableAliases,
+            nativeSessionId,
+            sourcePath: options.sourcePath,
+            selfPid: options.takeover?.selfPid,
+            parentPid: options.takeover?.parentPid,
+            failClosedOnPsError: true,
+          });
+          owners = pids.map((pid) => ({ pid, ownerKind: 'cli' as const }));
+        }
+      } catch (error) {
+        const detail = redactSecrets(sanitizeSingleLine(error instanceof Error ? error.message : String(error), 200));
+        return {
+          ok: false,
+          code: 'session_busy',
+          status: 409,
+          sessionStatus: 'active',
+          suggestion: 'fork_or_wait',
+          capabilities: {
+            canTakeover: capabilities.canTakeover,
+            canFork: capabilities.canFork,
+            canContinueWhileActive: false,
+            ...(capabilities.canQueueUntilIdle === false ? { canQueueUntilIdle: false } : {}),
+          },
+          message: `Unable to verify external process ownership for session "${nativeSessionId}"${detail ? ` (${detail})` : ''}. Refusing concurrent resume; wait for it to exit or retry with --mode fork${capabilities.canTakeover ? ' or --mode takeover' : ''}.`,
+          harnessId,
+          mode,
+          nativeSessionId,
+          activeCheck,
+        };
+      }
+      if (owners.length > 0) {
+        const pids = owners.map((o) => o.pid);
+        const hasRemoteControl = owners.some((o) => o.ownerKind === 'remote-control');
+        return {
+          ok: false,
+          code: 'session_busy',
+          status: 409,
+          sessionStatus: 'active',
+          suggestion: 'fork_or_wait',
+          capabilities: {
+            canTakeover: hasRemoteControl ? false : capabilities.canTakeover,
+            canFork: capabilities.canFork,
+            canContinueWhileActive: false,
+            ...(capabilities.canQueueUntilIdle === false ? { canQueueUntilIdle: false } : {}),
+          },
+          message: hasRemoteControl
+            ? `该会话由 Claude Remote Control 远程托管（PID ${pids.join(', ')}），无法原地续聊，请使用 FORK 模式基于当前上下文新开分支继续。`
+            : `Session "${nativeSessionId}" is currently owned by an active external process (PID ${pids.join(', ')}). In-place resume is blocked; wait for it to exit or retry with --mode fork${capabilities.canTakeover ? ' or --mode takeover' : ''}.`,
+          harnessId,
+          mode,
+          nativeSessionId,
+          activeCheck,
+        };
+      }
+    }
+
+    if (sessionActive && capabilities.canContinueWhileActive !== true) {
+      return {
+        ok: false,
+        code: 'session_busy',
+        status: 409,
+        sessionStatus: 'active',
+        suggestion: 'fork_or_wait',
+        capabilities: {
+          canTakeover: capabilities.canTakeover,
+          canFork: capabilities.canFork,
+          canContinueWhileActive: false,
+        },
+        message: `Session "${nativeSessionId}" was written ${activeCheck.ageSeconds ?? 0}s ago (within ${activeCheck.activeWithinSeconds}s active window). Wait for it to finish or retry with --mode fork or --mode takeover.`,
+        harnessId,
+        mode,
+        nativeSessionId,
+        activeCheck,
+      };
+    }
+
+    if (!spec) {
+      try {
+        spec = buildSpec();
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'invalid_continuation_request',
+          status: 400,
+          message: redactSecrets(error instanceof Error ? error.message : String(error)),
+          harnessId,
+          mode,
+          nativeSessionId,
+          activeCheck,
+        };
+      }
+    }
+
+    let displayCommand = {
+      executable: spec.executable,
+      args: redactCommandArgsForDisplay(spec.args, spec.prompt),
+      ...(spec.note ? { note: spec.note } : {}),
+    };
+
+    if (options.dryRun) {
+      return {
+        ok: true,
+        harnessId,
+        mode,
+        strategy: spec.strategy,
+        nativeSessionId,
+        replyText: '',
+        usedHandoff: spec.usedHandoff,
+        dryRun: true,
+        exitCode: null,
+        activeCheck,
+        command: displayCommand,
+      };
+    }
+
+    if (mode === 'takeover') {
+      const lookupInput: ExternalOwnerLookupInput = {
+        nativeSessionId,
+        sourcePath: options.sourcePath,
+        cwd: validatedCwd,
+        executable: spec.executable,
+        executableAliases: adapter.executableAliases,
+        selfPid: options.takeover?.selfPid,
+        parentPid: options.takeover?.parentPid,
+        configDir: options.takeover?.configDir,
+        findProcesses: options.takeover?.findProcesses,
+        isAlive: options.takeover?.isAlive,
+      };
+      let pids: number[];
+      if (options.takeover?.findExternalOwners || adapter.findExternalOwners) {
+        const owners = options.takeover?.findExternalOwners
+          ? await options.takeover.findExternalOwners(lookupInput)
+          : await adapter.findExternalOwners!(lookupInput);
+        if (owners.some((o) => o.ownerKind === 'remote-control')) {
+          return {
+            ok: false,
+            code: 'takeover_unsupported',
+            status: 400,
+            message: '该会话由 Claude Remote Control 远程托管，无法直接结束接管，请使用 FORK 模式基于当前上下文新开分支继续。',
+            harnessId,
+            mode,
+            nativeSessionId,
+          };
+        }
+        pids = owners.map((o) => o.pid);
+      } else {
+        const find = options.takeover?.findProcesses ?? findOwningProcesses;
+        pids = await find({
+          executable: spec.executable,
+          executableAliases: adapter.executableAliases,
+          nativeSessionId,
+          sourcePath: options.sourcePath,
+          selfPid: options.takeover?.selfPid,
+          parentPid: options.takeover?.parentPid,
+        });
+      }
+      if (pids.length > 0) {
+        await terminateOwningProcesses(pids, options.takeover);
+      }
+    }
+
+    const runner = options.runner ?? createDefaultContinueRunner();
+    let runResult: ContinueRunnerOutput;
+    try {
+      runResult = await runner({
+        executable: spec.executable,
+        args: spec.args,
+        cwd: validatedCwd,
+        timeoutMs: options.timeoutMs ?? DEFAULT_CONTINUE_TIMEOUT_MS,
+        maxStdoutBytes: options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES,
+        maxStderrBytes: options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES,
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        code: 'execution_failed',
+        status: 500,
+        message: redactSecrets(error instanceof Error ? error.message : String(error)),
+        harnessId,
+        mode,
+        nativeSessionId,
+        activeCheck,
+        command: displayCommand,
+      };
+    }
+
+    if (runResult.timedOut) {
+      return {
+        ok: false,
+        code: 'execution_timeout',
+        status: 504,
+        message: `Continuation command "${spec.executable}" timed out`,
+        harnessId,
+        mode,
+        nativeSessionId,
+        activeCheck,
+        command: displayCommand,
+      };
+    }
+
+    if (
+      runResult.exitCode !== 0
+      && mode === 'resume'
+      && !sessionActive
+      && spec.strategy === 'native-resume'
+      && capabilities.canContinueWhileActive === true
+      && /thread-store conflict/iu.test(`${runResult.stderr}\n${runResult.stdout}`)
+    ) {
+      try {
+        const queueSpec = adapter.buildCommand({
+          nativeSessionId,
+          prompt: options.prompt,
+          mode: 'resume',
+          ...(options.model !== undefined ? { model: options.model } : {}),
+          sessionActive: true,
+          sourcePath: options.sourcePath,
+          cwd: validatedCwd,
+          allowedSessionRoots: options.allowedSessionRoots,
+          handoffContext: options.handoffContext,
+        });
+        if (queueSpec.strategy === 'native-queue') {
+          const fallbackDisplayCommand = {
+            executable: queueSpec.executable,
+            args: redactCommandArgsForDisplay(queueSpec.args, queueSpec.prompt),
+            ...(queueSpec.note ? { note: queueSpec.note } : {}),
+          };
+          const fallbackResult = await runner({
+            executable: queueSpec.executable,
+            args: queueSpec.args,
+            cwd: validatedCwd,
+            timeoutMs: options.timeoutMs ?? DEFAULT_CONTINUE_TIMEOUT_MS,
+            maxStdoutBytes: options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES,
+            maxStderrBytes: options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES,
+          });
+          spec = queueSpec;
+          displayCommand = fallbackDisplayCommand;
+          runResult = fallbackResult;
+          if (runResult.timedOut) {
+            return {
+              ok: false,
+              code: 'execution_timeout',
+              status: 504,
+              message: `Continuation command "${spec.executable}" timed out`,
+              harnessId,
+              mode,
+              nativeSessionId,
+              activeCheck,
+              command: displayCommand,
+            };
+          }
+        }
+      } catch {
+        // Fall through to report the original exit failure cleanly.
+      }
+    }
+
+    if (runResult.exitCode !== 0) {
+      const stderrSummary = sanitizeSingleLine(runResult.stderr, 240);
+      return {
+        ok: false,
+        code: 'execution_failed',
+        status: 502,
+        message: `Continuation command "${spec.executable}" exited with code ${runResult.exitCode}${stderrSummary ? `: ${stderrSummary}` : ''}`,
+        harnessId,
+        mode,
+        nativeSessionId,
+        activeCheck,
+        command: displayCommand,
+      };
+    }
+
+    const parsed = adapter.parseOutput(runResult.stdout);
+    const isQueued = spec.strategy === 'native-queue' && parsed.queued === true;
+    const identityConfirmed = Boolean(parsed.nativeSessionIdentityConfirmed)
+      && (spec.strategy === 'native-queue' || parsed.queued !== true);
+    if ((mode === 'resume' || mode === 'takeover') && adapter.preservesNativeSessionIdentityOnResume
+      && (!identityConfirmed || parsed.nativeSessionIdentityConflict || parsed.newNativeSessionId !== nativeSessionId)) {
+      return {
+        ok: false,
+        code: 'session_identity_unconfirmed',
+        status: 502,
+        message: 'Native continuation did not confirm the requested session identity; its reply was not accepted.',
+        harnessId,
+        mode,
+        nativeSessionId,
+        activeCheck,
+        command: displayCommand,
+      };
+    }
+    return {
+      ok: true,
+      harnessId,
+      mode,
+      strategy: spec.strategy,
+      nativeSessionId,
+      ...(parsed.newNativeSessionId ? { newNativeSessionId: parsed.newNativeSessionId } : {}),
+      ...(parsed.model ? { model: parsed.model } : {}),
+      ...(isQueued ? { queued: true } : {}),
+      ...(isQueued && parsed.queuedMessageId ? { queuedMessageId: parsed.queuedMessageId } : {}),
+      replyText: redactSecrets(parsed.replyText),
+      usedHandoff: spec.usedHandoff,
+      dryRun: false,
+      exitCode: runResult.exitCode,
+      activeCheck,
+      command: displayCommand,
+    };
+  });
+}
+
+/**
+ * Start a brand-new host harness session in a validated absolute working directory.
+ * Always spawns with `shell: false`, bounds output, redacts secrets, and fails
+ * cleanly with structured `invalid_request` / `create_unsupported` errors.
+ */
+export async function executeCreateSession(
+  options: ExecuteCreateSessionOptions,
+): Promise<CreateSessionExecutionResult> {
+  const harnessId = typeof options.harnessId === 'string' ? options.harnessId.trim().toLowerCase() : '';
+  if (!harnessId) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      message: 'harnessId must be a non-empty string',
+      harnessId,
+    };
+  }
+
+  if (typeof options.prompt !== 'string' || !options.prompt.trim()) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      message: 'prompt must be a non-empty string',
+      harnessId,
+    };
+  }
+
+  let rawCwd: string;
+  if (options.cwd !== undefined) {
+    if (typeof options.cwd !== 'string') {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        status: 400,
+        message: 'cwd must be a non-empty absolute directory path',
+        harnessId,
+      };
+    }
+    if (CONTROL_CHAR_RE.test(options.cwd)) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        status: 400,
+        message: 'Working directory must not contain control characters',
+        harnessId,
+      };
+    }
+    rawCwd = options.cwd.trim() || options.defaultCwd?.trim() || process.cwd();
+  } else {
+    rawCwd = options.defaultCwd?.trim() || process.cwd();
+  }
+
+  let validatedCwd: string | undefined;
+  try {
+    validatedCwd = await validateWorkingDirectory(rawCwd, { requireAbsolute: true });
   } catch (error) {
     return {
       ok: false,
-      code: 'invalid_continuation_request',
+      code: 'invalid_request',
+      status: 400,
+      message: redactSecrets(error instanceof Error ? error.message : 'Invalid working directory'),
+      harnessId,
+    };
+  }
+  if (!validatedCwd) {
+    return {
+      ok: false,
+      code: 'invalid_request',
+      status: 400,
+      message: 'cwd must be a non-empty absolute directory path',
+      harnessId,
+    };
+  }
+
+  const registry = options.registry ?? createDefaultContinuationRegistry();
+  const adapter = registry.get(harnessId);
+  if (!adapter || !adapter.supportsCreate || !adapter.buildCreateCommand) {
+    return {
+      ok: false,
+      code: 'create_unsupported',
+      status: 400,
+      message: `Creating a new session is not supported for harness "${harnessId}"`,
+      harnessId,
+    };
+  }
+
+  let spec: ContinueCommandSpec;
+  try {
+    spec = adapter.buildCreateCommand({
+      prompt: options.prompt,
+      cwd: validatedCwd,
+      ...(options.model !== undefined ? { model: options.model } : {}),
+    });
+  } catch (error) {
+    return {
+      ok: false,
+      code: 'invalid_request',
       status: 400,
       message: redactSecrets(error instanceof Error ? error.message : String(error)),
       harnessId,
-      mode,
-      nativeSessionId,
-      activeCheck,
     };
   }
 
@@ -1195,36 +2364,6 @@ export async function executeContinuation(
     args: redactCommandArgsForDisplay(spec.args, spec.prompt),
     ...(spec.note ? { note: spec.note } : {}),
   };
-
-  if (options.dryRun) {
-    return {
-      ok: true,
-      harnessId,
-      mode,
-      strategy: spec.strategy,
-      nativeSessionId,
-      replyText: '',
-      usedHandoff: spec.usedHandoff,
-      dryRun: true,
-      exitCode: null,
-      activeCheck,
-      command: displayCommand,
-    };
-  }
-
-  if (mode === 'takeover') {
-    const find = options.takeover?.findProcesses ?? findOwningProcesses;
-    const pids = await find({
-      executable: spec.executable,
-      nativeSessionId,
-      sourcePath: options.sourcePath,
-      selfPid: options.takeover?.selfPid,
-      parentPid: options.takeover?.parentPid,
-    });
-    if (pids.length > 0) {
-      await terminateOwningProcesses(pids, options.takeover);
-    }
-  }
 
   const runner = options.runner ?? createDefaultContinueRunner();
   let runResult: ContinueRunnerOutput;
@@ -1244,9 +2383,6 @@ export async function executeContinuation(
       status: 500,
       message: redactSecrets(error instanceof Error ? error.message : String(error)),
       harnessId,
-      mode,
-      nativeSessionId,
-      activeCheck,
       command: displayCommand,
     };
   }
@@ -1256,58 +2392,33 @@ export async function executeContinuation(
       ok: false,
       code: 'execution_timeout',
       status: 504,
-      message: `Continuation command "${spec.executable}" timed out`,
+      message: `Session creation command "${spec.executable}" timed out`,
       harnessId,
-      mode,
-      nativeSessionId,
-      activeCheck,
       command: displayCommand,
     };
   }
 
   if (runResult.exitCode !== 0) {
-    const stderrSummary = sanitizeSingleLine(runResult.stderr, 240);
+    const stderrSummary = redactSecrets(sanitizeSingleLine(runResult.stderr, 240));
     return {
       ok: false,
       code: 'execution_failed',
       status: 502,
-      message: `Continuation command "${spec.executable}" exited with code ${runResult.exitCode}${stderrSummary ? `: ${stderrSummary}` : ''}`,
+      message: `Session creation command "${spec.executable}" exited with code ${runResult.exitCode}${stderrSummary ? `: ${stderrSummary}` : ''}`,
       harnessId,
-      mode,
-      nativeSessionId,
-      activeCheck,
       command: displayCommand,
     };
   }
 
   const parsed = adapter.parseOutput(runResult.stdout);
-  if ((mode === 'resume' || mode === 'takeover') && adapter.preservesNativeSessionIdentityOnResume
-    && (!parsed.nativeSessionIdentityConfirmed || parsed.nativeSessionIdentityConflict || parsed.newNativeSessionId !== nativeSessionId)) {
-    return {
-      ok: false,
-      code: 'session_identity_unconfirmed',
-      status: 502,
-      message: 'Native continuation did not confirm the requested session identity; its reply was not accepted.',
-      harnessId,
-      mode,
-      nativeSessionId,
-      activeCheck,
-      command: displayCommand,
-    };
-  }
   return {
     ok: true,
     harnessId,
-    mode,
-    strategy: spec.strategy,
-    nativeSessionId,
+    cwd: validatedCwd,
     ...(parsed.newNativeSessionId ? { newNativeSessionId: parsed.newNativeSessionId } : {}),
     ...(parsed.model ? { model: parsed.model } : {}),
     replyText: redactSecrets(parsed.replyText),
-    usedHandoff: spec.usedHandoff,
-    dryRun: false,
     exitCode: runResult.exitCode,
-    activeCheck,
     command: displayCommand,
   };
 }

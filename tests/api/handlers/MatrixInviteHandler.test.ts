@@ -266,12 +266,12 @@ describe('MatrixInviteHandler', () => {
     );
     expect(redeem.response.statusCode).toBe(200);
     expect(redeem.body().status).toBe('joined');
-    expect(redeem.body().storageBinding).toEqual(deriveRoomStorageBinding(alicePod, roomId));
+    expect(redeem.body().storageBinding).toEqual({ storage: alicePod, ...deriveRoomStorageBinding(alicePod, roomId) });
   });
 
   it('auto_grant consumes slot first, grants room-scoped ACL only, joins as redeemer, returns storageBinding, and retries idempotently', async () => {
     const events: string[] = [];
-    const expectedBinding = deriveRoomStorageBinding(alicePod, roomId);
+    const expectedBinding = { storage: alicePod, ...deriveRoomStorageBinding(alicePod, roomId) };
     const inviteStore = new InMemoryMatrixRoomInviteStore(() => 10_000);
     const baseConsume = inviteStore.consumeAndRecordRedemption.bind(inviteStore);
     inviteStore.consumeAndRecordRedemption = vi.fn(async (input) => {
@@ -377,6 +377,19 @@ describe('MatrixInviteHandler', () => {
       `grant:${bob}:${expectedBinding.roomContainer}`,
       `join:${bob}:${expectedBinding.roomContainer}`,
     ]);
+
+    // Coming back with an assistant: the link allows it and only Bob can wake it, so nobody approves it again.
+    const brought = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(mintedBody.token)}/redeem`,
+        { bringSuperAgent: { agentUri: 'https://pods.example/bob/agents/linx#this', displayName: 'Bob LinX' } }, bob),
+      brought.response,
+      { token: encodeURIComponent(mintedBody.token) },
+    );
+    expect(brought.body()).toMatchObject({ status: 'joined', superAgent: { status: 'joined' } });
+    expect(store.setState).toHaveBeenCalledWith(roomId, 'co.undefineds.agents', bobMxid,
+      { agents: [{ agent: 'https://pods.example/bob/agents/linx#this', displayName: 'Bob LinX' }] },
+      expect.objectContaining({ webId: bob, podUrl: bobPod, roomStorage: alicePod }));
 
     // Idempotent retry does not consume another slot or re-invoke grantRoomMemberAccess.
     const retry = createResponse();
@@ -661,7 +674,7 @@ describe('MatrixInviteHandler', () => {
     expect(okFalse.response.statusCode).toBe(200);
     expect(okFalse.body().status).toBe('joined');
     expect(okFalse.body().superAgent).toBeUndefined();
-    expect(okFalse.body().storageBinding).toEqual(deriveRoomStorageBinding(alicePod, roomId));
+    expect(okFalse.body().storageBinding).toEqual({ storage: alicePod, ...deriveRoomStorageBinding(alicePod, roomId) });
   });
 
   it('uses single-pass getRoomInviteSnapshot and falls back to body.roomName when m.room.name is absent', async () => {
@@ -756,7 +769,7 @@ describe('MatrixInviteHandler', () => {
     );
     expect(first.response.statusCode).toBe(200);
     expect(first.body().status).toBe('joined');
-    expect(first.body().storageBinding).toEqual(deriveRoomStorageBinding(alicePod, roomId));
+    expect(first.body().storageBinding).toEqual({ storage: alicePod, ...deriveRoomStorageBinding(alicePod, roomId) });
 
     const preview = createResponse();
     await routes['GET /api/matrix/invites/:token'].handler(

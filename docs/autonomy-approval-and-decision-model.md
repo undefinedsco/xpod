@@ -4,6 +4,8 @@
 > **核查基线**：`xpod` `origin/staging`（`5abeb3ea3`）、`LinX` 本地工作区（`f5a847de`）、`@undefineds.co/models` 最新发布 `v0.2.65`（及 `xpod` vendored tarball `vendor/models-without-comunica-0.2.68.tgz`）。
 > **范围**：统一自动审批（`auto-judge`）、长期放权（`Grant Wiki`）、审批与审计资源字段映射、「决策」模型槽位职责与 TTS/STT 供给策略；明确代码已落地与待补缺口；列出 `LinX` 后续清理 PR 需处理的精确文档清单。
 
+> **2026-12-31 更新**：判断材料、判例和放权边界改以 [`decision-material-and-precedents.md`](decision-material-and-precedents.md) 为准。本文 §2.1 第 4 条、§2.2“高影响操作保护”和 §2.4 第 3 条中的高影响过滤属于预设的人工专属清单，已决定废除；该文第 6 节第 4 步合入前，运行时仍按旧规则执行。
+
 ---
 
 ## 1. 文档现状与过时清单（跨 `xpod` / `LinX`）

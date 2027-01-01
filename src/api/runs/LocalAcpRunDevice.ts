@@ -10,6 +10,7 @@ import type { StoreContext } from '../chatkit/store';
 import { createAgentPermissionBridge } from './AgentPermissionBridge';
 import { createAgentSignIn } from './AgentSignInBridge';
 import { ApprovalDetailStore } from './ApprovalDetailStore';
+import type { ApprovalJudge } from './ApprovalJudge';
 import type { ApprovalDetail } from './ApprovalRequestDetail';
 import type { AgentRuntimeRegistry } from './AgentRuntimeRegistry';
 import { parseRunnerReference, usesXpodModels, type AcpConcurrencySnapshot, type AcpRunnerType,
@@ -78,6 +79,8 @@ export interface LocalAcpRunDeviceOptions {
   syncNextProjection(outbox: RunProjectionOutbox, dispatch: LocalRunDispatchStore, signal: AbortSignal): Promise<boolean>;
   resolveCancellation?(run: LocalRunDispatchReceipt, signal: AbortSignal): Promise<boolean>;
   resolveApprovals?(run: Pick<LocalRunDispatchReceipt, 'runId' | 'attemptId'>, signal: AbortSignal): Promise<RunApprovalSource | undefined>;
+  /** The owner's assistant, which decides requests of a Worker the owner leaves to it. */
+  approvalJudge?: ApprovalJudge;
   /** Progress ledger read by the watchdog. Defaults to the process-wide one. */
   activity?: RunActivityRegistry;
   /** Opens this Run's control relay when its Task is a SuperAgent. Workers resolve to nothing. */
@@ -595,6 +598,7 @@ export class LocalAcpRunDevice {
         };
         const permissionBridge = approvals && createAgentPermissionBridge({
           ...approvals, detail: { runId, store: this.approvalDetails },
+          ...(this.options.approvalJudge && { assistant: { judge: this.options.approvalJudge, goal: accepted.body } }),
         });
         const signIn = approvals && openLogin && (async (promptSignal?: AbortSignal) => {
           const signInSignal = AbortSignal.any([ active.controller.signal, ...(promptSignal ? [ promptSignal ] : []) ]);

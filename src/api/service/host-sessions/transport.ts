@@ -13,7 +13,7 @@ import type {
 } from '../HostSessionContinueBroker';
 import { sanitizeHostSessionText } from '../HostSessionSyncService';
 
-export type HostRpcOp = 'continue' | 'read_messages';
+export type HostRpcOp = 'continue' | 'read_messages' | 'start';
 
 export interface HostRpcTarget {
   ownerWebId: string;
@@ -469,9 +469,15 @@ export class CloudBrokerRelayTransport implements HostRpcTransport {
     }
 
     if (settled.status === 'failed') {
+      const errorCode = typeof settled.result?.error === 'string' && (
+        settled.result.error === 'invalid_request' || settled.result.error === 'create_unsupported'
+      )
+        ? settled.result.error
+        : 'execution_failed';
+      const statusCode = errorCode === 'invalid_request' || errorCode === 'create_unsupported' ? 400 : 502;
       throw new HostRpcDomainError(
-        502,
-        'execution_failed',
+        statusCode,
+        errorCode,
         settled.error ?? `Host session ${op} failed on target device`,
         settled.result,
       );

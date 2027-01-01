@@ -27,7 +27,7 @@ import {
   type CredentialRoutingBoundary,
 } from './CredentialRoutingScope';
 import type { AuthContext } from '../../auth/AuthContext';
-import type { GatewayAudioProtocol, GatewayModelProtocol, GatewayProtocol } from '../types';
+import type { GatewayAudioProtocol, GatewayDecisionProtocol, GatewayModelProtocol, GatewayProtocol } from '../types';
 import { gatewayModelIdentity } from '../models/GatewayModelProjection';
 import { EmbeddingModelPolicy } from '../../../ai/service/EmbeddingModelPolicy';
 
@@ -178,7 +178,7 @@ export interface ModelRouteInput {
    * connection without dispatching; those get the conservative all-protocol
    * identity instead of being narrowed to Chat.
    */
-  protocol?: GatewayProtocol;
+  protocol?: GatewayProtocol | GatewayDecisionProtocol;
   /**
    * In-flight replacement only: the credential whose transient failure is being
    * retried. The replacement must bill through the same program-declared
@@ -988,7 +988,7 @@ export class ModelRouter {
     input: ModelRouterCredentialLookupInput,
     usable: GatewayCredentialCandidate[],
     target: ResolvedModelTarget,
-    protocol: GatewayProtocol | undefined,
+    protocol: GatewayProtocol | GatewayDecisionProtocol | undefined,
   ): Promise<GatewayCredentialCandidate | undefined> {
     if (usable.length === 0) {
       return undefined;
@@ -1045,7 +1045,7 @@ export class ModelRouter {
    */
   private equalPriorityRotationGroup(
     bestPriorityGroup: GatewayCredentialCandidate[],
-    protocol: GatewayProtocol | undefined,
+    protocol: GatewayProtocol | GatewayDecisionProtocol | undefined,
   ): GatewayCredentialCandidate[] {
     const anchor = bestPriorityGroup[0];
     const anchorScope = this.routingScopeFor(anchor, protocol);
@@ -1196,7 +1196,7 @@ export class ModelRouter {
     failed: GatewayCredentialCandidate,
     failedBoundary: CredentialRoutingBoundary,
     candidate: GatewayCredentialCandidate,
-    protocol: GatewayProtocol | undefined,
+    protocol: GatewayProtocol | GatewayDecisionProtocol | undefined,
   ): boolean {
     if (candidate.source === 'platform' || failed.source === 'platform') {
       // Operator-owned capacity is not a caller's billing contract and may be a
@@ -1216,7 +1216,7 @@ export class ModelRouter {
    */
   private routingScopeFor(
     candidate: GatewayCredentialCandidate,
-    protocol: GatewayProtocol | undefined,
+    protocol: GatewayProtocol | GatewayDecisionProtocol | undefined,
   ): CredentialRoutingBoundary {
     const product = this.registry.getProduct(this.routeProviderIdForCredential(candidate))
       ?? this.registry.getProduct(candidate.provider);
@@ -1294,13 +1294,19 @@ export class ModelRouter {
           seen.add(key);
           const customCapabilities = this.visibleCustomCapabilities(provider.id, id, customModel.capabilities);
           const audioProtocols = inferAudioProtocols(provider, id, undefined, customModel);
+          const decisionModel = isDecisionModel(id, undefined, customModel);
+          const protocols: GatewayModelProtocol[] = Array.from(new Set<GatewayModelProtocol>([
+            ...audioProtocols,
+            ...(decisionModel ? ['decisions' as const] : []),
+          ]));
           models.push({
             id,
             object: 'model',
             owned_by: provider.id,
             custom: true,
             ...(customModel.displayName ? { display_name: customModel.displayName } : {}),
-            ...(audioProtocols.length > 0 ? { protocols: audioProtocols } : {}),
+            ...(decisionModel ? { capabilities: { decision: true } } : {}),
+            ...(protocols.length > 0 ? { protocols } : {}),
             ...((customModel.inputModalities?.length || customModel.outputModalities?.length)
               ? {
                   modalities: {
@@ -1382,16 +1388,25 @@ function modelProjection(
   const descriptor = resolvePublishedModelDescriptor(provider, modelId);
   const name = displayName ?? customModel?.displayName ?? catalogDisplayName(descriptor);
   const audioProtocols = inferAudioProtocols(provider, id, descriptor, customModel);
-  const protocols: GatewayModelProtocol[] | undefined = audioProtocols.length > 0
-    ? Array.from(new Set<GatewayModelProtocol>([...(descriptor?.protocols ?? []), ...audioProtocols]))
+  const decisionModel = isDecisionModel(id, descriptor, customModel);
+  const combinedProtocols = Array.from(new Set<GatewayModelProtocol>([
+    ...(descriptor?.protocols ?? []),
+    ...audioProtocols,
+    ...(decisionModel ? ['decisions' as const] : []),
+  ]));
+  const protocols: GatewayModelProtocol[] | undefined = combinedProtocols.length > 0
+    ? combinedProtocols
     : descriptor?.protocols;
+  const capabilities = decisionModel
+    ? { ...(descriptor?.capabilities ?? {}), decision: true }
+    : descriptor?.capabilities;
   return {
     id,
     object: 'model',
     owned_by: provider.id,
     ...(name ? { display_name: name } : {}),
     ...(descriptor?.contextWindow !== undefined ? { context_window: descriptor.contextWindow } : {}),
-    ...(descriptor?.capabilities ? { capabilities: descriptor.capabilities } : {}),
+    ...(capabilities ? { capabilities } : {}),
     ...(protocols ? { protocols } : {}),
   };
 }
@@ -1458,6 +1473,20 @@ function inferAudioProtocols(
     protocols.add('audioSpeech');
   }
   return Array.from(protocols);
+}
+
+function isDecisionModel(
+  modelId: string,
+  descriptor?: ProviderModelDescriptor,
+  customModel?: CustomProviderModel,
+): boolean {
+  if (descriptor?.capabilities?.decision === true || descriptor?.protocols?.includes('decisions')) {
+    return true;
+  }
+  if (customModel?.capabilities?.some((value) => value.trim().toLowerCase() === 'decision')) {
+    return true;
+  }
+  return inferProviderModelType(descriptor?.metadata ?? {}, modelId) === 'decision';
 }
 
 function normalizeModalities(modalities: readonly string[] | undefined): Set<string> {
@@ -1540,7 +1569,7 @@ function compareCredentialPriority(
 function rotationPoolFingerprint(
   priority: number,
   group: readonly GatewayCredentialCandidate[],
-  protocol: GatewayProtocol | undefined,
+  protocol: GatewayProtocol | GatewayDecisionProtocol | undefined,
 ): string {
   return createHash('sha256').update(JSON.stringify({
     priority,

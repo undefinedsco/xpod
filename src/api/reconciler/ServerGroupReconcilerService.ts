@@ -8,6 +8,7 @@ import {
   createWakeAgentQueue,
   sharedWakeAgentJobId,
   type WakeAgentQueue,
+  type WakeAnnouncement,
 } from './WakeAgentQueue';
 
 export interface ReconcileGroupThreadMessageInput {
@@ -94,6 +95,11 @@ export class ServerGroupReconcilerService {
     }
 
     return { wakeJobs: enqueued, inserted };
+  }
+
+  /** Lets the runtime of an assistant's owner know that there is work for it. */
+  public async announce(executor: string, work: WakeAnnouncement): Promise<void> {
+    await this.wakeQueue.announce(executor, work);
   }
 
   public getQueue(): WakeAgentQueue {

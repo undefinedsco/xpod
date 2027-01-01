@@ -31,9 +31,9 @@ const WEB_ID = 'https://pod.example/alice/profile/card#me'
 const POD_BASE = 'https://pod.example/alice/'
 
 describe('AI Connection management client', () => {
-  it('publishes the Gateway smart and fast wire roles once', () => {
+  it('publishes the Gateway smart, fast, and decision wire roles once', () => {
     expect(PLATFORM_MODEL_ROLES).toEqual({
-      smart: { id: 'linx' }, fast: { id: 'linx-lite' },
+      smart: { id: 'linx' }, fast: { id: 'linx-lite' }, decision: { id: 'linx-decision' },
     })
   })
 
