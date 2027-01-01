@@ -89,7 +89,7 @@ Pi Durable 不再单独发布：设备库随 API 发布（`docs/module-distribut
 
 - 服务 RC/stable 是否也改用同样的方式：本文不处理，S6 时按核对结果再议。
 - 国内用户的下载速度：`ModuleStore` 是否支持配置镜像 registry，或在镜像同步之后再提升 `latest`。
-- npm 发布凭据：provenance 需要工作流有 `id-token: write`；`NPM_TOKEN` 的存放位置与发布环境保护在 S2 落实。
+- npm 发布凭据：`module-release` 用 npm Trusted Publishing（OIDC），不存 npm 令牌。`publish`、`promote`、`promote-existing` 三个作业持有 `id-token: write`，发布前要求 npm ≥ 11.21.0（OIDC 下 `npm dist-tag` 的最低版本）。每个模块包（含 `xpod-cli`、`xpod-client` 与各 `-materials` 包）须在 npmjs.com 配置 GitHub Actions 发布者 `undefinedsco/xpod` / `module-release.yml`，并勾选 Allow npm dist-tag。npm 只允许为已存在的包配置，新包名先由维护者在本机手动发布一次占位版本；新配置须在 2 天内完成首次发布，否则失效。
 
 ## 10 依赖在安装时解析（2026-12-02 决定）
 
