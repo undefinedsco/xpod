@@ -47,6 +47,10 @@ function createFakePodDb() {
       expect(table).toBe(superAgentBindingResource);
       return {
         values(row: Record<string, unknown>) {
+          for (const [k, v] of Object.entries(row)) {
+            expect(v, `insert key ${k} must not be null/undefined`).not.toBeNull();
+            expect(v, `insert key ${k} must not be null/undefined`).not.toBeUndefined();
+          }
           return {
             async execute() {
               store.set(String(row.id), { ...row });

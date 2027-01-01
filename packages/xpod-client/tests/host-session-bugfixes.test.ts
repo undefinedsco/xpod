@@ -167,4 +167,42 @@ describe('host-session mobile handoff bug fixes', () => {
       expect(result.queuedMessageId).toBe('msg_q1');
     }
   });
+
+  it('preserves the original native-resume error and command when the queue fallback throws', async () => {
+    const adapter = new CodexContinuationAdapter({
+      isAppServerRunning: () => true,
+      probeQueueResume: () => true,
+    });
+    const registry = new HostHarnessContinuationRegistry();
+    registry.register(adapter);
+
+    let attempt = 0;
+    const result = await executeContinuation({
+      registry,
+      harnessId: 'codex',
+      nativeSessionId: '01a27d70-8a63-7ca1-ad5e-5d73af831658',
+      prompt: 'Align with Pod',
+      mode: 'resume',
+      runner: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: 'thread-store conflict on original thread',
+            timedOut: false,
+            truncated: false,
+          };
+        }
+        throw new Error('fallback spawn boom');
+      },
+    });
+
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.code).toBe('execution_failed');
+      expect(result.message).toContain('thread-store conflict on original thread');
+      expect(result.command?.args.slice(0, 2)).toEqual(['exec', 'resume']);
+    }
+  });
 });

@@ -1898,20 +1898,22 @@ export async function executeContinuation(
           handoffContext: options.handoffContext,
         });
         if (queueSpec.strategy === 'native-queue') {
-          spec = queueSpec;
-          displayCommand = {
-            executable: spec.executable,
-            args: redactCommandArgsForDisplay(spec.args, spec.prompt),
-            ...(spec.note ? { note: spec.note } : {}),
+          const fallbackDisplayCommand = {
+            executable: queueSpec.executable,
+            args: redactCommandArgsForDisplay(queueSpec.args, queueSpec.prompt),
+            ...(queueSpec.note ? { note: queueSpec.note } : {}),
           };
-          runResult = await runner({
-            executable: spec.executable,
-            args: spec.args,
+          const fallbackResult = await runner({
+            executable: queueSpec.executable,
+            args: queueSpec.args,
             cwd: validatedCwd,
             timeoutMs: options.timeoutMs ?? DEFAULT_CONTINUE_TIMEOUT_MS,
             maxStdoutBytes: options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES,
             maxStderrBytes: options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES,
           });
+          spec = queueSpec;
+          displayCommand = fallbackDisplayCommand;
+          runResult = fallbackResult;
           if (runResult.timedOut) {
             return {
               ok: false,
