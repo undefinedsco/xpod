@@ -1,14 +1,18 @@
 import { afterAll, beforeAll, describe, expect, it } from 'bun:test';
 import { spawn } from 'node:child_process';
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { WebSocketServer, type WebSocket } from 'ws';
 
 let tempHome = '';
-let server: ReturnType<typeof Bun.serve>;
+let server: Server;
+let wss: WebSocketServer;
 let baseUrl = '';
 let currentEtag = '"etag-1"';
-const wsClients = new Set<{ send(data: string): void }>();
+const wsClients = new Set<WebSocket>();
 
 function runCliSubprocess(
   args: string[],
@@ -50,45 +54,40 @@ function runCliSubprocess(
   });
 }
 
-beforeAll(() => {
+beforeAll(async () => {
   tempHome = mkdtempSync(path.join(tmpdir(), 'xpod-watch-cli-test-'));
   const authDir = path.join(tempHome, 'auth');
   mkdirSync(authDir, { recursive: true });
 
-  server = Bun.serve({
-    port: 0,
-    fetch(req, srv) {
-      const url = new URL(req.url);
-      if (url.pathname === '/.notifications/WebSocketChannel2023/' && req.method === 'POST') {
-        const receiveFrom = `ws://127.0.0.1:${url.port}/ws/ch-1`;
-        return new Response(JSON.stringify({ receiveFrom }), {
-          status: 200,
-          headers: { 'content-type': 'application/ld+json' },
-        });
-      }
-      if (url.pathname === '/ws/ch-1') {
-        if (srv.upgrade(req)) return;
-        return new Response('Upgrade failed', { status: 400 });
-      }
-      if (req.method === 'HEAD' && url.pathname === '/alice/test.txt') {
-        return new Response(null, { status: 200, headers: { etag: currentEtag } });
-      }
-      return new Response('Not found', { status: 404 });
-    },
-    websocket: {
-      open(ws) {
-        wsClients.add(ws);
-      },
-      close(ws) {
-        wsClients.delete(ws);
-      },
-      message() {
-        // No-op
-      },
-    },
+  server = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    if (url.pathname === '/.notifications/WebSocketChannel2023/' && req.method === 'POST') {
+      const port = (server.address() as AddressInfo).port;
+      const receiveFrom = `ws://127.0.0.1:${port}/ws/ch-1`;
+      res.writeHead(200, { 'content-type': 'application/ld+json' });
+      res.end(JSON.stringify({ receiveFrom }));
+      return;
+    }
+    if (req.method === 'HEAD' && url.pathname === '/alice/test.txt') {
+      res.writeHead(200, { etag: currentEtag });
+      res.end();
+      return;
+    }
+    res.writeHead(404);
+    res.end('Not found');
   });
 
-  baseUrl = `http://127.0.0.1:${server.port}/`;
+  wss = new WebSocketServer({ server, path: '/ws/ch-1' });
+  wss.on('connection', (ws) => {
+    wsClients.add(ws);
+    ws.on('close', () => {
+      wsClients.delete(ws);
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = (server.address() as AddressInfo).port;
+  baseUrl = `http://127.0.0.1:${port}/`;
   const credsPath = path.join(authDir, 'credentials.json');
   writeFileSync(
     credsPath,
@@ -107,9 +106,13 @@ beforeAll(() => {
   chmodSync(credsPath, 0o600);
 });
 
-afterAll(() => {
+afterAll(async () => {
+  for (const ws of wsClients) {
+    ws.terminate();
+  }
   wsClients.clear();
-  server?.stop(true);
+  await new Promise<void>((resolve) => (wss ? wss.close(() => resolve()) : resolve()));
+  await new Promise<void>((resolve) => (server ? server.close(() => resolve()) : resolve()));
   if (tempHome) rmSync(tempHome, { recursive: true, force: true });
 });
 
