@@ -1,9 +1,11 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { authenticatedFetch } from '../solid-auth.js';
+import { defaultContinuationQueue, type PerSessionContinuationQueue } from './continue-queue.js';
 import {
   createDefaultContinuationRegistry,
   defaultPiSessionRoots,
   executeContinuation,
+  executeCreateSession,
   type ContinueCommandRunner,
   type ContinueMode,
   type HostHarnessContinuationRegistry,
@@ -37,7 +39,7 @@ export type HostSessionWorkerAuth =
   | { type: 'solid'; token: string; podUrl?: string }
   | { type: 'node'; nodeToken: string };
 
-export type HostSessionJobOp = 'continue' | 'read_messages' | 'webrtc_offer';
+export type HostSessionJobOp = 'continue' | 'read_messages' | 'start' | 'webrtc_offer';
 
 export interface ReadMessagesJobRequest {
   threadId: string;
@@ -75,6 +77,7 @@ export interface ClaimedContinuationJob {
     prompt?: string;
     handoffContext?: string;
     cwd?: string;
+    model?: string;
     sourcePath?: string;
     afterCursor?: string;
     limit?: number;
@@ -115,6 +118,7 @@ export interface HostSessionContinueWorkerOptions {
   signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   continuationRegistry?: HostHarnessContinuationRegistry;
+  queue?: PerSessionContinuationQueue;
   scannerRegistry?: HostHarnessScannerRegistry;
   homeDir?: string;
   allowedSessionRoots?: readonly string[];
@@ -137,6 +141,8 @@ export interface HostSessionContinueWorkerOptions {
   directUrl?: string;
   /** Optional local listen address for direct HTTP RPC server (default `127.0.0.1:4190`). */
   directListen?: string;
+  /** Optional best-effort callback invoked after a `start` job succeeds (e.g. trigger immediate catalog rescan). */
+  onSessionCreated?: (info: { harnessId: string; nativeSessionId?: string; cwd?: string }) => void | Promise<void>;
 }
 
 function normalizeOrigin(raw: string): string {
@@ -314,6 +320,7 @@ export async function runHostSessionContinueWorkerLoop(
   const registry = options.continuationRegistry ?? createDefaultContinuationRegistry({
     allowedSessionRoots,
   });
+  const continuationQueue = options.queue ?? defaultContinuationQueue;
 
   const stats: HostSessionContinueWorkerStats = {
     polls: 0,
@@ -358,6 +365,7 @@ export async function runHostSessionContinueWorkerLoop(
       peerManager = new HostWebRtcPeerManager({
         scannerRegistry: options.scannerRegistry,
         continuationRegistry: registry,
+        queue: continuationQueue,
         homeDir: options.homeDir,
         allowedSessionRoots,
         runner: options.runner,
@@ -426,9 +434,11 @@ export async function runHostSessionContinueWorkerLoop(
     const req = job.request;
     const op: HostSessionJobOp = job.op === 'read_messages'
       ? 'read_messages'
-      : job.op === 'webrtc_offer'
-        ? 'webrtc_offer'
-        : 'continue';
+      : job.op === 'start'
+        ? 'start'
+        : job.op === 'webrtc_offer'
+          ? 'webrtc_offer'
+          : 'continue';
     const mode: ContinueMode = req.mode ?? 'resume';
     options.onJobEvent?.({
       jobId: job.jobId,
@@ -440,7 +450,7 @@ export async function runHostSessionContinueWorkerLoop(
     });
 
     let outcome:
-      | { ok: true; replyText: string; newNativeSessionId?: string; model?: string }
+      | { ok: true; replyText: string; newNativeSessionId?: string; model?: string; queued?: boolean; queuedMessageId?: string }
       | { ok: true; messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
       | { ok: true; answer: WebRtcSessionDescriptionPayload }
       | {
@@ -451,7 +461,7 @@ export async function runHostSessionContinueWorkerLoop(
         suggestion: 'fork_or_wait';
         capabilities: HostSessionActionCapabilities;
       }
-      | { ok: false; code: 'execution_failed'; message: string };
+      | { ok: false; code: 'execution_failed' | 'invalid_request' | 'create_unsupported'; message: string };
 
     try {
       if (op === 'webrtc_offer') {
@@ -467,6 +477,40 @@ export async function runHostSessionContinueWorkerLoop(
           });
           startCandidatePolling(req.signalId);
           outcome = { ok: true, answer };
+        }
+      } else if (op === 'start') {
+        const execResult = await executeCreateSession({
+          harnessId: req.harnessId,
+          prompt: req.prompt ?? '',
+          cwd: req.cwd ?? '',
+          ...(req.model !== undefined ? { model: req.model } : {}),
+          timeoutMs: options.timeoutMs,
+          registry,
+          runner: options.runner,
+        });
+        if (execResult.ok) {
+          outcome = {
+            ok: true,
+            replyText: redactSecrets(execResult.replyText),
+            ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
+            ...(execResult.model ? { model: execResult.model } : {}),
+          };
+          if (options.onSessionCreated) {
+            void Promise.resolve(options.onSessionCreated({
+              harnessId: req.harnessId,
+              nativeSessionId: execResult.newNativeSessionId,
+              cwd: execResult.cwd,
+            })).catch(() => undefined);
+          }
+        } else {
+          const code = execResult.code === 'invalid_request' || execResult.code === 'create_unsupported'
+            ? execResult.code
+            : 'execution_failed';
+          outcome = {
+            ok: false,
+            code,
+            message: redactSecrets(execResult.message),
+          };
         }
       } else if (op === 'read_messages') {
         const page = await executeReadMessagesJob(
@@ -497,6 +541,7 @@ export async function runHostSessionContinueWorkerLoop(
           allowedSessionRoots: req.harnessId === 'pi' ? allowedSessionRoots : undefined,
           timeoutMs: options.timeoutMs,
           registry,
+          queue: continuationQueue,
           runner: options.runner,
         });
 
@@ -506,6 +551,8 @@ export async function runHostSessionContinueWorkerLoop(
             replyText: redactSecrets(execResult.replyText),
             ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
             ...(execResult.model ? { model: execResult.model } : {}),
+            ...(execResult.queued ? { queued: true } : {}),
+            ...(execResult.queuedMessageId ? { queuedMessageId: execResult.queuedMessageId } : {}),
           };
         } else if (execResult.code === 'session_busy' && 'capabilities' in execResult) {
           outcome = {
@@ -612,6 +659,7 @@ export async function runHostSessionContinueWorkerLoop(
         listenAddress: options.directListen,
         scannerRegistry: options.scannerRegistry,
         continuationRegistry: registry,
+        queue: continuationQueue,
         homeDir: options.homeDir,
         allowedSessionRoots,
         runner: options.runner,

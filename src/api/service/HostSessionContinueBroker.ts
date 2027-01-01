@@ -16,6 +16,8 @@ import { sanitizeHostSessionText } from './HostSessionSyncService';
 export const DEFAULT_BROKER_MAX_TOTAL_JOBS = 512;
 export const DEFAULT_BROKER_MAX_PENDING_PER_OWNER = 32;
 export const DEFAULT_BROKER_JOB_TTL_MS = 5 * 60_000;
+/** Lease applied once a host claims a job: must outlive queue-until-idle waiting (<= 30 min) plus execution. */
+export const DEFAULT_BROKER_RUNNING_JOB_TTL_MS = 45 * 60_000;
 export const DEFAULT_BROKER_DEFAULT_WAIT_MS = 25_000;
 export const DEFAULT_BROKER_MAX_WAIT_MS = 55_000;
 export const DEFAULT_DEVICE_ONLINE_WINDOW_MS = 60_000;
@@ -30,7 +32,21 @@ export type HostSessionContinueJobStatus =
   | 'failed'
   | 'expired';
 
-export type HostSessionBrokerOp = 'continue' | 'read_messages' | 'webrtc_offer';
+export type HostSessionBrokerOp = 'continue' | 'read_messages' | 'start' | 'webrtc_offer';
+
+export interface HostSessionStartJobRequest {
+  threadId: string;
+  threadIri: string;
+  chatIri: string;
+  harnessId: string;
+  harnessName: string;
+  nativeSessionId: string;
+  deviceId: string;
+  hostId: string;
+  cwd: string;
+  prompt: string;
+  model?: string;
+}
 
 export interface HostSessionWebRtcOfferJobRequest {
   signalId: string;
@@ -74,6 +90,8 @@ export type HostSessionContinueJobOutcome =
     replyText: string;
     newNativeSessionId?: string;
     model?: string;
+    queued?: boolean;
+    queuedMessageId?: string;
   }
   | {
     ok: true;
@@ -95,7 +113,7 @@ export type HostSessionContinueJobOutcome =
   }
   | {
     ok: false;
-    code: 'execution_failed';
+    code: 'execution_failed' | 'invalid_request' | 'create_unsupported';
     message?: string;
   };
 
@@ -106,7 +124,7 @@ export interface HostSessionContinueJobRecord {
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionWebRtcOfferJobRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionStartJobRequest | HostSessionWebRtcOfferJobRequest;
   activeWithinSeconds: number;
   status: HostSessionContinueJobStatus;
   result?: Record<string, unknown>;
@@ -123,7 +141,7 @@ export interface HostSessionContinueJobClaim {
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionWebRtcOfferJobRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionStartJobRequest | HostSessionWebRtcOfferJobRequest;
   activeWithinSeconds: number;
   createdAt: string;
   expiresAt: string;
@@ -155,6 +173,8 @@ export type HostSessionContinueJobCompletionCallback = (outcome: {
   replyText: string;
   newNativeSessionId?: string;
   model?: string;
+  queued?: boolean;
+  queuedMessageId?: string;
 }) => Promise<Record<string, unknown>>;
 
 export interface EnqueueHostSessionContinueJobInput {
@@ -171,7 +191,7 @@ export interface EnqueueHostSessionOpJobInput {
   ownerWebId: string;
   podUrl: string;
   targetDeviceId: string;
-  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionWebRtcOfferJobRequest;
+  request: HostSessionContinuationRequest | HostSessionReadMessagesJobRequest | HostSessionStartJobRequest | HostSessionWebRtcOfferJobRequest;
   activeWithinSeconds: number;
   onCompleted?: HostSessionContinueJobCompletionCallback;
 }
@@ -201,6 +221,7 @@ export interface HostSessionContinueBrokerOptions {
   maxTotalJobs?: number;
   maxPendingPerOwner?: number;
   jobTtlMs?: number;
+  runningJobTtlMs?: number;
   defaultWaitMs?: number;
   maxWaitMs?: number;
   deviceOnlineWindowMs?: number;
@@ -274,6 +295,7 @@ export class HostSessionContinueBroker {
   public readonly maxTotalJobs: number;
   public readonly maxPendingPerOwner: number;
   public readonly jobTtlMs: number;
+  public readonly runningJobTtlMs: number;
   public readonly defaultWaitMs: number;
   public readonly maxWaitMs: number;
   public readonly deviceOnlineWindowMs: number;
@@ -300,6 +322,7 @@ export class HostSessionContinueBroker {
     this.maxTotalJobs = options.maxTotalJobs ?? DEFAULT_BROKER_MAX_TOTAL_JOBS;
     this.maxPendingPerOwner = options.maxPendingPerOwner ?? DEFAULT_BROKER_MAX_PENDING_PER_OWNER;
     this.jobTtlMs = options.jobTtlMs ?? DEFAULT_BROKER_JOB_TTL_MS;
+    this.runningJobTtlMs = options.runningJobTtlMs ?? DEFAULT_BROKER_RUNNING_JOB_TTL_MS;
     this.defaultWaitMs = options.defaultWaitMs ?? DEFAULT_BROKER_DEFAULT_WAIT_MS;
     this.maxWaitMs = options.maxWaitMs ?? DEFAULT_BROKER_MAX_WAIT_MS;
     this.deviceOnlineWindowMs = options.deviceOnlineWindowMs ?? DEFAULT_DEVICE_ONLINE_WINDOW_MS;
@@ -366,6 +389,8 @@ export class HostSessionContinueBroker {
         replyText: result.replyText,
         ...(result.newNativeSessionId ? { newNativeSessionId: result.newNativeSessionId } : {}),
         ...(result.model ? { model: result.model } : {}),
+        ...(result.queued ? { queued: true } : {}),
+        ...(result.queuedMessageId ? { queuedMessageId: result.queuedMessageId } : {}),
       };
     }
     if (result.code === 'session_busy') {
@@ -408,9 +433,11 @@ export class HostSessionContinueBroker {
     const jobId = `hscj_${randomBytes(12).toString('hex')}`;
     const op: HostSessionBrokerOp = input.op === 'read_messages'
       ? 'read_messages'
-      : input.op === 'webrtc_offer'
-        ? 'webrtc_offer'
-        : 'continue';
+      : input.op === 'start'
+        ? 'start'
+        : input.op === 'webrtc_offer'
+          ? 'webrtc_offer'
+          : 'continue';
 
     const record: HostSessionContinueJobRecord = {
       jobId,
@@ -638,12 +665,19 @@ export class HostSessionContinueBroker {
         record.status = 'completed';
       } else if (input.outcome.ok) {
         const sanitizedReply = sanitizeHostSessionText(input.outcome.replyText, 4_000);
+        const queuedFields = {
+          ...(input.outcome.queued === true ? { queued: true } : {}),
+          ...(typeof input.outcome.queuedMessageId === 'string' && input.outcome.queuedMessageId.trim()
+            ? { queuedMessageId: input.outcome.queuedMessageId.trim() }
+            : {}),
+        };
         if (callback) {
           try {
             const persisted = await callback({
               replyText: sanitizedReply,
               ...(input.outcome.newNativeSessionId ? { newNativeSessionId: input.outcome.newNativeSessionId } : {}),
               ...(input.outcome.model ? { model: input.outcome.model } : {}),
+              ...queuedFields,
             });
             record.result = persisted;
             record.status = 'completed';
@@ -662,6 +696,7 @@ export class HostSessionContinueBroker {
             replyText: sanitizedReply,
             ...(input.outcome.newNativeSessionId ? { newNativeSessionId: input.outcome.newNativeSessionId } : {}),
             ...(input.outcome.model ? { model: input.outcome.model } : {}),
+            ...queuedFields,
             bypassedSuperAgent: true,
           };
           record.status = 'completed';
@@ -691,6 +726,9 @@ export class HostSessionContinueBroker {
         );
         record.status = 'failed';
         record.error = message;
+        if (input.outcome.code === 'invalid_request' || input.outcome.code === 'create_unsupported') {
+          record.result = { error: input.outcome.code, message };
+        }
       }
 
       record.updatedAt = this.now().toISOString();
@@ -791,6 +829,7 @@ export class HostSessionContinueBroker {
       job.status = 'running';
       job.claimToken = claimToken;
       job.updatedAt = this.now().toISOString();
+      this.extendRunningLease(job);
 
       return {
         jobId: job.jobId,
@@ -832,6 +871,21 @@ export class HostSessionContinueBroker {
       waiter.resolve(view);
     }
     this.completionWaiters.delete(jobId);
+  }
+
+  /** A claimed job may legitimately wait (queue-until-idle) before running; extend its lease past the queued TTL. */
+  private extendRunningLease(job: HostSessionContinueJobRecord): void {
+    const leaseMs = Math.max(this.runningJobTtlMs, 1);
+    const nowMs = this.now().getTime();
+    const newExpiry = nowMs + leaseMs;
+    if (newExpiry <= Date.parse(job.expiresAt)) return;
+    job.expiresAt = new Date(newExpiry).toISOString();
+    this.clearExpiryTimer(job.jobId);
+    const timer = setTimeout(() => {
+      this.expireJob(job.jobId);
+    }, leaseMs);
+    timer.unref?.();
+    this.expiryTimers.set(job.jobId, timer);
   }
 
   private clearExpiryTimer(jobId: string): void {

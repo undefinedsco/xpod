@@ -540,6 +540,7 @@ function registerSharedRoutes(
   const hostSessionDataPlane = new HostSessionDataPlane({
     catalog: hostSessionCatalog,
     router: hostSessionRouter,
+    ownedDeviceIds: hostSessionOwnedDeviceIds,
   });
   const hostSessionWebRtcSignaling = new InMemoryWebRtcSignalingStore();
   const hostSessionDirectEndpoints = new InMemoryDirectEndpointStore();

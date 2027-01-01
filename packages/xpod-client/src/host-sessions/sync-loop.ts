@@ -3,6 +3,12 @@ import { watch as fsWatch, type FSWatcher } from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import {
+  createDefaultContinuationRegistry,
+  resolveEffectiveHostSessionCapabilities,
+  type HostHarnessContinuationRegistry,
+  type HostSessionCapabilities,
+} from './continue.js';
 import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
 import type { HostHarnessSessionSummary, HostHarnessSyncBatch } from './types.js';
@@ -46,6 +52,7 @@ export interface HostSessionSyncLoopOptions {
   auth?: HostSessionWorkerAuth;
   getAuthHeaders?: () => Promise<Record<string, string>>;
   registry?: HostHarnessScannerRegistry;
+  continuationRegistry?: HostHarnessContinuationRegistry;
   homeDir?: string;
   cwd?: string;
   harnessIds?: string[];
@@ -60,6 +67,8 @@ export interface HostSessionSyncLoopOptions {
   watchRoots?: readonly string[];
   watchDebounceMs?: number;
   watchImpl?: (dir: string, options: { recursive?: boolean }, listener: () => void) => Pick<FSWatcher, 'close'>;
+  /** Optional external wake callback registration for immediate best-effort rescans (e.g. after creating a session). */
+  registerWakeTrigger?: (wake: () => void) => void;
   timeoutMs?: number;
   backoffBaseMs?: number;
   backoffMaxMs?: number;
@@ -99,9 +108,19 @@ function deriveHostIdForSync(hostname: string): string {
 }
 
 export function sessionSyncFingerprint(
-  session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'> & { title?: string },
+  session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'> & {
+    title?: string;
+    canContinueWhileActive?: boolean;
+    canQueueUntilIdle?: boolean;
+  },
 ): string {
-  return `${session.nativeSessionId}\0${session.updatedAt}\0${session.messageCount}\0${session.title ?? ''}`;
+  const base = `${session.nativeSessionId}\0${session.updatedAt}\0${session.messageCount}\0${session.title ?? ''}`;
+  const withActive = typeof session.canContinueWhileActive === 'boolean'
+    ? `${base}\0${session.canContinueWhileActive ? '1' : '0'}`
+    : base;
+  return typeof session.canQueueUntilIdle === 'boolean'
+    ? `${withActive}\0q${session.canQueueUntilIdle ? '1' : '0'}`
+    : withActive;
 }
 
 export function sessionSyncFingerprintKey(
@@ -278,6 +297,7 @@ export async function runHostSessionSyncLoop(
   }
 
   const registry = options.registry ?? createDefaultScannerRegistry();
+  const continuationRegistry = options.continuationRegistry ?? createDefaultContinuationRegistry();
   const fetchImpl = options.fetchImpl ?? fetch;
   const sleepImpl = options.sleepImpl ?? defaultSleep;
   const nowImpl = options.nowImpl ?? (() => new Date());
@@ -298,6 +318,15 @@ export async function runHostSessionSyncLoop(
       watchImpl: options.watchImpl,
     })
     : undefined;
+  let externalDirty = false;
+  let externalWake: (() => void) | undefined;
+  const triggerExternalWake = (): void => {
+    externalDirty = true;
+    const wake = externalWake;
+    externalWake = undefined;
+    wake?.();
+  };
+  options.registerWakeTrigger?.(triggerExternalWake);
 
   const syncUrl = `${origin}${HOST_SESSIONS_SYNC_PATH}`;
   const stats: HostSessionSyncLoopStats = {
@@ -334,11 +363,40 @@ export async function runHostSessionSyncLoop(
 
       if (options.signal?.aborted) break;
 
-      scannedCount = scanned.length;
+      const capabilityCache = new Map<string, Promise<HostSessionCapabilities>>();
+      const resolveSessionCapabilities = async (session: HostHarnessSessionSummary): Promise<HostSessionCapabilities | undefined> => {
+        const adapter = continuationRegistry.get(session.harnessId);
+        if (!adapter || (!adapter.resolveCapabilities && !adapter.probeRuntimeCapabilities)) {
+          return undefined;
+        }
+        const cacheKey = `${session.harnessId}\0${session.sourcePath ?? ''}`;
+        let pending = capabilityCache.get(cacheKey);
+        if (!pending) {
+          pending = resolveEffectiveHostSessionCapabilities(adapter, { sourcePath: session.sourcePath });
+          capabilityCache.set(cacheKey, pending);
+        }
+        return pending;
+      };
+
+      const enriched: HostHarnessSessionSummary[] = await Promise.all(
+        scanned.map(async (session) => {
+          const caps = await resolveSessionCapabilities(session);
+          const extra: Partial<HostHarnessSessionSummary> = {};
+          if (typeof caps?.canContinueWhileActive === 'boolean') {
+            extra.canContinueWhileActive = caps.canContinueWhileActive;
+          }
+          if (typeof caps?.canQueueUntilIdle === 'boolean') {
+            extra.canQueueUntilIdle = caps.canQueueUntilIdle;
+          }
+          return Object.keys(extra).length > 0 ? { ...session, ...extra } : session;
+        }),
+      );
+
+      scannedCount = enriched.length;
       stats.scanned += scannedCount;
       const changed: HostHarnessSessionSummary[] = [];
 
-      for (const session of scanned) {
+      for (const session of enriched) {
         const key = sessionSyncFingerprintKey(session);
         const fp = sessionSyncFingerprint(session);
         if (fingerprints.get(key) === fp) {
@@ -464,8 +522,41 @@ export async function runHostSessionSyncLoop(
     if (options.once) break;
     if (options.maxCycles !== undefined && stats.cycles >= options.maxCycles) break;
     if (options.signal?.aborted) break;
+    if (externalDirty) {
+      externalDirty = false;
+      continue;
+    }
     if (watchTrigger) {
-      await watchTrigger.waitForNext(nextWaitMs, options.signal);
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          externalDirty = false;
+          if (externalWake === finish) externalWake = undefined;
+          resolve();
+        };
+        externalWake = finish;
+        void watchTrigger.waitForNext(nextWaitMs, options.signal).then(finish, finish);
+      });
+    } else if (options.registerWakeTrigger && !options.sleepImpl) {
+      await new Promise<void>((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          externalDirty = false;
+          clearTimeout(timer);
+          if (onAbort && options.signal) options.signal.removeEventListener('abort', onAbort);
+          if (externalWake === finish) externalWake = undefined;
+          resolve();
+        };
+        const timer = setTimeout(finish, Math.max(0, nextWaitMs));
+        timer.unref?.();
+        const onAbort = options.signal ? () => finish() : undefined;
+        if (onAbort && options.signal) options.signal.addEventListener('abort', onAbort, { once: true });
+        externalWake = finish;
+      });
     } else {
       await sleepImpl(nextWaitMs, options.signal);
     }

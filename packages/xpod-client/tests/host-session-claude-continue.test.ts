@@ -22,10 +22,11 @@ describe('Claude Code continuation verbose flag and remote-control bridge detect
       '--resume',
       'cc-normal-1',
       '-p',
-      'continue work',
       '--output-format',
       'stream-json',
       '--verbose',
+      '--',
+      'continue work',
     ]);
 
     const takeover = adapter.buildCommand({
@@ -37,10 +38,11 @@ describe('Claude Code continuation verbose flag and remote-control bridge detect
       '--resume',
       'cc-normal-1',
       '-p',
-      'take over work',
       '--output-format',
       'stream-json',
       '--verbose',
+      '--',
+      'take over work',
     ]);
 
     const fork = adapter.buildCommand({
@@ -53,10 +55,11 @@ describe('Claude Code continuation verbose flag and remote-control bridge detect
       'cc-normal-1',
       '--fork-session',
       '-p',
-      'fork work',
       '--output-format',
       'stream-json',
       '--verbose',
+      '--',
+      'fork work',
     ]);
   });
 
@@ -77,16 +80,19 @@ describe('Claude Code continuation verbose flag and remote-control bridge detect
       resumable: true,
       canTakeover: true,
       canFork: true,
+      canQueueUntilIdle: true,
     });
     expect(adapter.resolveCapabilities({ sourcePath: bridgeUnderscore })).toEqual({
       resumable: true,
       canTakeover: false,
       canFork: true,
+      canQueueUntilIdle: true,
     });
     expect(adapter.resolveCapabilities({ sourcePath: bridgeSubdirDash })).toEqual({
       resumable: true,
       canTakeover: false,
       canFork: true,
+      canQueueUntilIdle: true,
     });
 
     const rejected = await executeContinuation({
