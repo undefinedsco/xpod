@@ -1,7 +1,7 @@
 import type { Argv, CommandModule } from 'yargs';
 import { writeFileSync } from 'fs';
-import { requireAuthContext } from '../lib/auth-context';
-import { handleCliError, writeJsonResult } from '../lib/output';
+import { authFetch, requireAuthContext } from '../lib/auth-context';
+import { CliCommandError, handleCliError, ok, writeJsonResult } from '../lib/output';
 import {
   ensureOk,
   fetchResource,
@@ -10,7 +10,9 @@ import {
   relativeToPodRoot,
   resolveResourceTarget,
   responseData,
+  watchPodResource,
 } from '../lib/resource';
+import type { PodWatchChangeEvent } from '../lib/resource';
 
 interface ResourceArgs {
   url?: string;
@@ -38,6 +40,14 @@ interface DeleteArgs extends ResourceArgs {
 interface ListArgs extends ResourceArgs {
   path: string;
   depth: number;
+}
+
+interface WatchArgs extends ResourceArgs {
+  path: string;
+  once: boolean;
+  'if-none-match'?: string;
+  timeout?: number;
+  interval: number;
 }
 
 function resourceOptions<T>(yargs: Argv): Argv<T> {
@@ -241,6 +251,80 @@ export const listCommand: CommandModule<object, ListArgs> = {
       }
     } catch (error) {
       handleCliError(error, argv.json);
+    }
+  },
+};
+
+function parsePositiveSeconds(value: number | undefined, flagName: string): number | undefined {
+  if (value === undefined) return undefined;
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new CliCommandError('invalid_argument', `${flagName} must be a positive number of seconds.`);
+  }
+  return value * 1_000;
+}
+
+export const watchCommand: CommandModule<object, WatchArgs> = {
+  command: 'watch <path>',
+  describe: 'Watch a Pod resource for real-time Solid notifications',
+  builder: (yargs) =>
+    resourceOptions<WatchArgs>(yargs)
+      .positional('path', { type: 'string', demandOption: true, description: 'Pod-root relative path or absolute URL' })
+      .option('once', { type: 'boolean', default: false, description: 'Exit 0 on the first observed change' })
+      .option('if-none-match', { type: 'string', description: 'Baseline ETag; emit immediately if current ETag differs' })
+      .option('timeout', { type: 'number', description: 'Maximum wait time in seconds before exiting with a timeout error' })
+      .option('interval', { type: 'number', default: 60, description: 'Fallback ETag reconciliation interval in seconds' }),
+  handler: async (argv) => {
+    const abortController = new AbortController();
+    const onSignal = (): void => abortController.abort();
+    process.on('SIGINT', onSignal);
+    process.on('SIGTERM', onSignal);
+    try {
+      const intervalMs = parsePositiveSeconds(argv.interval, '--interval')!;
+      const timeoutMs = parsePositiveSeconds(argv.timeout, '--timeout');
+      const context = await requireAuthContext(argv);
+      const target = resolveResourceTarget(context, argv.path);
+
+      const formatEventData = (event: PodWatchChangeEvent) => ({
+        webId: target.webId,
+        podRoot: target.podRoot,
+        baseIri: target.baseIri,
+        resourceUrl: event.resourceUrl,
+        etag: event.etag ?? null,
+        previousEtag: event.previousEtag ?? null,
+        lastModified: event.lastModified ?? null,
+        source: event.source,
+        observedAt: event.observedAt,
+      });
+
+      await watchPodResource({
+        topic: target.resourceUrl,
+        authenticatedFetch: (url, init) => authFetch(context, url, init),
+        ifNoneMatch: argv['if-none-match'],
+        intervalMs,
+        timeoutMs,
+        signal: abortController.signal,
+        onChange: (event) => {
+          const data = formatEventData(event);
+          if (argv.json) {
+            if (argv.once) {
+              writeJsonResult(data);
+            } else {
+              console.log(JSON.stringify(ok(data)));
+            }
+          } else {
+            const prev = event.previousEtag ? ` prev=${event.previousEtag}` : '';
+            console.log(`[${event.observedAt}] ${event.source} ${event.resourceUrl} etag=${event.etag ?? '(none)'}${prev}`);
+          }
+          if (argv.once) {
+            abortController.abort();
+          }
+        },
+      });
+    } catch (error) {
+      handleCliError(error, argv.json);
+    } finally {
+      process.off('SIGINT', onSignal);
+      process.off('SIGTERM', onSignal);
     }
   },
 };

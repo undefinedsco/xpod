@@ -12,4 +12,5 @@ export * from './sdk.js';
 export * from './agent-gateway.js';
 export * from './superagent-control-contract.js';
 export * from './local-setup.js';
+export * from './pod-watch.js';
 export * from './host-sessions/index.js';
