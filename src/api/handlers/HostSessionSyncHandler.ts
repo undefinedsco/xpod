@@ -12,7 +12,7 @@ import {
 } from '../service/HostSessionContinueBroker';
 import type { HostSessionContinueService } from '../service/HostSessionContinueService';
 import type { HostSessionSyncContext, HostSessionSyncService } from '../service/HostSessionSyncService';
-import type { HostSessionDataPlane } from '../service/host-sessions';
+import type { HostSessionDataPlane, HostSessionSuperAgentService } from '../service/host-sessions';
 import type { InMemoryDirectEndpointStore } from '../service/host-sessions/direct-endpoint';
 import {
   InMemoryWebRtcSignalingStore,
@@ -39,6 +39,8 @@ export interface HostSessionSyncHandlerOptions {
   service?: HostSessionSyncService;
   /** Orthogonal Zero-Pod data plane (preferred default for production). */
   dataPlane?: HostSessionDataPlane;
+  /** Pod-backed SuperAgent promotion service for resumable host sessions. */
+  superAgentService?: HostSessionSuperAgentService;
   continueService?: HostSessionContinueService;
   broker?: HostSessionContinueBroker;
   nodeAuth?: Pick<NodeTokenAuthenticator, 'canAuthenticate' | 'authenticate'>;
@@ -280,20 +282,22 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
       const broker = options.broker;
       const directEndpoints = options.directEndpoints;
       const ownerWebId = isSolidAuth(context.auth) ? context.auth.webId : undefined;
+      const decorated = result.sessions.map((session) => {
+        const directBaseUrl = directEndpoints?.getPublicBaseUrl(session.deviceId, ownerWebId);
+        return {
+          ...session,
+          ...(broker ? { webrtcSupported: broker.isDeviceWebRtcSupported(session.deviceId) } : {}),
+          ...(directBaseUrl ? { directBaseUrl } : {}),
+        };
+      });
+      const sessions = options.superAgentService
+        ? await options.superAgentService.enrichSessions(context, decorated)
+        : decorated;
       return {
-        payload: (broker || directEndpoints)
-          ? {
-            ...result,
-            sessions: result.sessions.map((session) => {
-              const directBaseUrl = directEndpoints?.getPublicBaseUrl(session.deviceId, ownerWebId);
-              return {
-                ...session,
-                ...(broker ? { webrtcSupported: broker.isDeviceWebRtcSupported(session.deviceId) } : {}),
-                ...(directBaseUrl ? { directBaseUrl } : {}),
-              };
-            }),
-          }
-          : result,
+        payload: {
+          ...result,
+          sessions,
+        },
       };
     }
     if (!options.service) {
@@ -754,6 +758,54 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
         payload: minted,
         headers: { 'Cache-Control': 'no-store' },
       };
+    }));
+  }
+
+  if (options.superAgentService) {
+    const superAgentService = options.superAgentService;
+    server.get('/api/host-sessions/superagents', guarded(async (request, context) => {
+      const url = new URL(request.url ?? '', 'http://localhost');
+      const includeDemoted = url.searchParams.get('includeDemoted') === 'true'
+        || url.searchParams.get('includeDemoted') === '1';
+      const bindings = await superAgentService.listBindings(context, { includeDemoted });
+      return { payload: { bindings } };
+    }));
+
+    server.post('/api/host-sessions/:sessionKey/promote', guarded(async (request, context, params) => {
+      const buffers = await readBoundedRequestBody(
+        request,
+        MAX_CONTINUE_BODY_BYTES,
+        'Host session promote payload exceeds maximum size',
+      );
+      const rawText = Buffer.concat(buffers).toString('utf8');
+      let parsed: Record<string, unknown> = {};
+      if (rawText.trim()) {
+        let candidate: unknown;
+        try {
+          candidate = JSON.parse(rawText);
+        } catch {
+          throw Object.assign(new Error('Request body must be valid JSON'), { statusCode: 400 });
+        }
+        if (!candidate || typeof candidate !== 'object' || Array.isArray(candidate)) {
+          throw Object.assign(new Error('Request body must be a JSON object'), { statusCode: 400 });
+        }
+        parsed = candidate as Record<string, unknown>;
+      }
+      const sessionKey = decodePathParam(params.sessionKey);
+      const mode = parsed.mode === 'resume' || parsed.mode === 'takeover' || parsed.mode === 'fork'
+        ? parsed.mode
+        : undefined;
+      return superAgentService.promoteSession(context, sessionKey, {
+        ...(typeof parsed.model === 'string' && parsed.model.trim() ? { model: parsed.model.trim() } : {}),
+        ...(typeof parsed.waitMs === 'number' && Number.isFinite(parsed.waitMs) ? { waitMs: parsed.waitMs } : {}),
+        ...(typeof parsed.align === 'boolean' ? { align: parsed.align } : {}),
+        ...(mode ? { mode } : {}),
+      });
+    }));
+
+    server.post('/api/host-sessions/:sessionKey/demote', guarded(async (_request, context, params) => {
+      const sessionKey = decodePathParam(params.sessionKey);
+      return superAgentService.demoteSession(context, sessionKey);
     }));
   }
 

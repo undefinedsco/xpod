@@ -32,11 +32,17 @@ export interface ExecutorHistorySource {
   readSessionHistory(runId: string, owner: Pick<RunProjectionScope, 'webId' | 'podIri'>, signal: AbortSignal): Promise<AcpSessionHistoryReadResult>;
 }
 
+const CLI_DEPRECATION_WARNING_BANNER_RE = /^Warning:\s+\[features\]\.[^\n]*(?:\n(?!\s*\n)[^\n]*)*\n*/gmu;
+
+function stripCliWarningBanners(text: string): string {
+  return text.replace(CLI_DEPRECATION_WARNING_BANNER_RE, '').trim();
+}
+
 /** The last non-blank thing the agent said, cut to what a Task note keeps. */
 export function lastAgentText(items: AcpSessionHistoryReadResult['items']): string | undefined {
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index];
-    const text = item.kind === 'agent_text' ? item.text.trim() : '';
+    const text = item.kind === 'agent_text' ? stripCliWarningBanners(item.text.trim()) : '';
     if (text) return text.length > RESULT_TEXT_LIMIT ? `${text.slice(0, RESULT_TEXT_LIMIT)}…` : text;
   }
   return undefined;
