@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -119,6 +119,10 @@ export interface HostHarnessSessionContinuationAdapter {
   readonly queueUntilIdleMaxWaitMs?: number;
   /** When true and continuing an active session, check for external owning CLI processes first and fail closed with 409 session_busy. */
   readonly requiresExternalOwnerCheckWhenActive?: boolean;
+  /** When true, always check for external owning processes on resume regardless of transcript mtime, and fail closed with 409 session_busy. */
+  readonly requiresExternalOwnerCheckOnResume?: boolean;
+  /** Optional adapter-specific external owner lookup (e.g. session registry + process table). */
+  findExternalOwners?(input: ExternalOwnerLookupInput): Promise<ExternalSessionOwner[]>;
   /** Alternate executable basenames matched during process ownership checks (e.g. wrapper target binaries). */
   readonly executableAliases?: readonly string[];
   /** Declarative UI/API capabilities resolved for a specific session source path. */
@@ -219,9 +223,31 @@ export type ContinueExecutionResult =
   | ContinueExecutionBusyConflict
   | ContinueExecutionError;
 
+export interface ExternalSessionOwner {
+  pid: number;
+  ownerKind: 'remote-control' | 'cli';
+  detail?: string;
+}
+
+export interface ExternalOwnerLookupInput {
+  nativeSessionId: string;
+  sourcePath?: string;
+  cwd?: string;
+  executable: string;
+  executableAliases?: readonly string[];
+  selfPid?: number;
+  parentPid?: number;
+  configDir?: string;
+  findProcesses?: (input: FindOwningProcessesInput) => Promise<number[]>;
+  isAlive?: (pid: number) => boolean;
+}
+
 export interface TakeoverProcessControl {
   findProcesses?: (input: FindOwningProcessesInput) => Promise<number[]>;
+  findExternalOwners?: (input: ExternalOwnerLookupInput) => Promise<ExternalSessionOwner[]>;
   killProcess?: (pid: number, signal: NodeJS.Signals | 0) => void;
+  isAlive?: (pid: number) => boolean;
+  configDir?: string;
   sleep?: (ms: number) => Promise<void>;
   sigtermWaitMs?: number;
   flushWaitMs?: number;
@@ -517,6 +543,103 @@ export function isClaudeRemoteControlBridgeSource(sourcePath?: string): boolean 
   return CLAUDE_REMOTE_CONTROL_BRIDGE_RE.test(sourcePath.trim());
 }
 
+export interface ClaudeSessionRegistryLookupOptions {
+  configDir?: string;
+  sourcePath?: string;
+  selfPid?: number;
+  parentPid?: number;
+  isAlive?: (pid: number) => boolean;
+}
+
+export function claudeBridgeIdMatchesSourcePath(bridgeSessionId: string, sourcePath?: string): boolean {
+  if (!sourcePath?.trim()) return false;
+  const suffix = bridgeSessionId.startsWith('session_')
+    ? bridgeSessionId.slice('session_'.length)
+    : bridgeSessionId;
+  if (!suffix) return false;
+  return sourcePath.includes(`cse_${suffix}`) || sourcePath.includes(`cse-${suffix}`);
+}
+
+/**
+ * Reads `<configDir>/sessions/*.json` written by live Claude Code CLI / Remote Control
+ * processes. Returns live owner records matching `nativeSessionId` (or `sourcePath` bridge ID).
+ * Returns `[]` only when the `sessions/` directory does not exist (`ENOENT`); other directory
+ * read errors propagate so callers can fail closed.
+ */
+export function readClaudeSessionRegistryEntries(
+  options: Pick<ClaudeSessionRegistryLookupOptions, 'configDir' | 'selfPid' | 'parentPid' | 'isAlive'> = {},
+): Array<{ pid: number; sessionId?: string; bridgeSessionId?: string; ownerKind: 'remote-control' | 'cli' }> {
+  const configDir = options.configDir?.trim()
+    || process.env.CLAUDE_CONFIG_DIR?.trim()
+    || path.join(os.homedir(), '.claude');
+  const sessionsDir = path.join(configDir, 'sessions');
+  const selfPid = options.selfPid ?? process.pid;
+  const parentPid = options.parentPid ?? process.ppid;
+  const isAlive = options.isAlive ?? ((pid: number) => defaultIsAlive(pid, (p, sig) => { process.kill(p, sig); }));
+
+  let names: string[];
+  try {
+    names = readdirSync(sessionsDir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return [];
+    }
+    throw error;
+  }
+
+  const entries: Array<{ pid: number; sessionId?: string; bridgeSessionId?: string; ownerKind: 'remote-control' | 'cli' }> = [];
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    let raw: string;
+    try {
+      raw = readFileSync(path.join(sessionsDir, name), 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (!isRecord(parsed)) continue;
+    const pid = typeof parsed.pid === 'number' && Number.isInteger(parsed.pid) ? parsed.pid : -1;
+    if (pid <= 1 || pid === selfPid || pid === parentPid) continue;
+    if (!isAlive(pid)) continue;
+    const sessionId = asNonEmptyString(parsed.sessionId);
+    const bridgeSessionId = asNonEmptyString(parsed.bridgeSessionId);
+    if (!sessionId && !bridgeSessionId) continue;
+    entries.push({
+      pid,
+      ...(sessionId ? { sessionId } : {}),
+      ...(bridgeSessionId ? { bridgeSessionId } : {}),
+      ownerKind: bridgeSessionId ? 'remote-control' : 'cli',
+    });
+  }
+  return entries;
+}
+
+export function findClaudeSessionRegistryOwners(
+  nativeSessionId: string,
+  options: ClaudeSessionRegistryLookupOptions = {},
+): ExternalSessionOwner[] {
+  const entries = readClaudeSessionRegistryEntries(options);
+  const owners: ExternalSessionOwner[] = [];
+  for (const entry of entries) {
+    const matchesSession = entry.sessionId === nativeSessionId;
+    const matchesBridge = entry.bridgeSessionId !== undefined
+      && claudeBridgeIdMatchesSourcePath(entry.bridgeSessionId, options.sourcePath);
+    if (!matchesSession && !matchesBridge) continue;
+    owners.push({
+      pid: entry.pid,
+      ownerKind: entry.ownerKind,
+      ...(entry.bridgeSessionId ? { detail: entry.bridgeSessionId } : {}),
+    });
+  }
+  return owners;
+}
+
 export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinuationAdapter {
   readonly harnessId: HostHarnessId = 'claude-code';
   readonly displayName = 'Claude Code';
@@ -524,14 +647,52 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
   readonly supportsTakeover = true;
   readonly supportsFork = true;
   readonly supportsCreate = true;
-  readonly supportsQueueUntilIdle = true;
+  readonly supportsQueueUntilIdle = false;
+  readonly requiresExternalOwnerCheckOnResume = true;
   readonly executorId = 'claude-acp';
 
   resolveCapabilities(input?: { sourcePath?: string }): HostSessionCapabilities {
     if (isClaudeRemoteControlBridgeSource(input?.sourcePath)) {
-      return { resumable: true, canTakeover: false, canFork: true, canQueueUntilIdle: true };
+      return { resumable: false, canTakeover: false, canFork: true, canQueueUntilIdle: false };
     }
-    return { resumable: true, canTakeover: true, canFork: true, canQueueUntilIdle: true };
+    return { resumable: true, canTakeover: true, canFork: true, canQueueUntilIdle: false };
+  }
+
+  async findExternalOwners(input: ExternalOwnerLookupInput): Promise<ExternalSessionOwner[]> {
+    const byPid = new Map<number, ExternalSessionOwner>();
+    const registryOwners = findClaudeSessionRegistryOwners(input.nativeSessionId, {
+      configDir: input.configDir,
+      sourcePath: input.sourcePath,
+      selfPid: input.selfPid,
+      parentPid: input.parentPid,
+      isAlive: input.isAlive,
+    });
+    for (const owner of registryOwners) {
+      byPid.set(owner.pid, owner);
+    }
+    const find = input.findProcesses ?? findOwningProcesses;
+    const pids = await find({
+      executable: input.executable,
+      executableAliases: input.executableAliases,
+      nativeSessionId: input.nativeSessionId,
+      sourcePath: input.sourcePath,
+      selfPid: input.selfPid,
+      parentPid: input.parentPid,
+      failClosedOnPsError: true,
+    });
+    const isBridge = isClaudeRemoteControlBridgeSource(input.sourcePath);
+    for (const pid of pids) {
+      const existing = byPid.get(pid);
+      if (!existing) {
+        byPid.set(pid, {
+          pid,
+          ownerKind: isBridge ? 'remote-control' : 'cli',
+        });
+      } else if (isBridge && existing.ownerKind !== 'remote-control') {
+        byPid.set(pid, { ...existing, ownerKind: 'remote-control' });
+      }
+    }
+    return [...byPid.values()];
   }
 
   buildCreateCommand(input: CreateSessionCommandInput): ContinueCommandSpec {
@@ -1620,6 +1781,35 @@ export async function executeContinuation(
   const queue = options.queue ?? defaultContinuationQueue;
   return queue.enqueue(`${harnessId}:${nativeSessionId}`, async () => {
     const capabilities = await resolveEffectiveHostSessionCapabilities(adapter, { sourcePath: options.sourcePath });
+    // Adapters enforcing single-owner resume refuse resume outright when non-resumable
+    // (instead of falling through to a pod-handoff strategy like Antigravity Desktop App).
+    if (mode === 'resume' && !capabilities.resumable && adapter.requiresExternalOwnerCheckOnResume === true) {
+      const message = harnessId === 'claude-code' && isClaudeRemoteControlBridgeSource(options.sourcePath)
+        ? '该会话由 Claude Remote Control 远程托管，无法原地续聊，请使用 FORK 模式基于当前上下文新开分支继续。'
+        : `Session "${nativeSessionId}" is not resumable in place for harness "${harnessId}".${capabilities.canFork ? ' Use --mode fork to continue on a new branch.' : ''}`;
+      return {
+        ok: false,
+        code: 'session_busy',
+        status: 409,
+        sessionStatus: 'active',
+        suggestion: 'fork_or_wait',
+        capabilities: {
+          canTakeover: capabilities.canTakeover,
+          canFork: capabilities.canFork,
+          canContinueWhileActive: false,
+          ...(capabilities.canQueueUntilIdle === false ? { canQueueUntilIdle: false } : {}),
+        },
+        message,
+        harnessId,
+        mode,
+        nativeSessionId,
+        activeCheck: {
+          busy: true,
+          ...(options.sourcePath ? { sourcePath: options.sourcePath } : {}),
+          activeWithinSeconds: options.activeWithinSeconds ?? DEFAULT_ACTIVE_WITHIN_SECONDS,
+        },
+      };
+    }
     if (mode === 'takeover' && !capabilities.canTakeover) {
       const message = harnessId === 'claude-code' && isClaudeRemoteControlBridgeSource(options.sourcePath)
         ? '该会话由 Claude Remote Control 远程托管，无法直接结束接管，请使用 FORK 模式基于当前上下文新开分支继续。'
@@ -1701,6 +1891,116 @@ export async function executeContinuation(
     }
 
     const sessionActive = mode === 'resume' && activeCheck.busy;
+    const shouldCheckOwnersOnResume = mode === 'resume'
+      && (adapter.requiresExternalOwnerCheckOnResume === true
+        || (sessionActive && adapter.requiresExternalOwnerCheckWhenActive === true));
+
+    let spec: ContinueCommandSpec | undefined;
+    const buildSpec = (): ContinueCommandSpec => adapter.buildCommand({
+      nativeSessionId,
+      prompt: options.prompt,
+      mode: mode === 'takeover' ? 'resume' : mode,
+      ...(options.model !== undefined ? { model: options.model } : {}),
+      sessionActive,
+      sourcePath: options.sourcePath,
+      cwd: validatedCwd,
+      allowedSessionRoots: options.allowedSessionRoots,
+      handoffContext: options.handoffContext,
+    });
+
+    if (shouldCheckOwnersOnResume) {
+      try {
+        spec = buildSpec();
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'invalid_continuation_request',
+          status: 400,
+          message: redactSecrets(error instanceof Error ? error.message : String(error)),
+          harnessId,
+          mode,
+          nativeSessionId,
+          activeCheck,
+        };
+      }
+      const lookupInput: ExternalOwnerLookupInput = {
+        nativeSessionId,
+        sourcePath: options.sourcePath,
+        cwd: validatedCwd,
+        executable: spec.executable,
+        executableAliases: adapter.executableAliases,
+        selfPid: options.takeover?.selfPid,
+        parentPid: options.takeover?.parentPid,
+        configDir: options.takeover?.configDir,
+        findProcesses: options.takeover?.findProcesses,
+        isAlive: options.takeover?.isAlive,
+      };
+      let owners: ExternalSessionOwner[];
+      try {
+        if (options.takeover?.findExternalOwners) {
+          owners = await options.takeover.findExternalOwners(lookupInput);
+        } else if (adapter.findExternalOwners) {
+          owners = await adapter.findExternalOwners(lookupInput);
+        } else {
+          const find = options.takeover?.findProcesses ?? findOwningProcesses;
+          const pids = await find({
+            executable: spec.executable,
+            executableAliases: adapter.executableAliases,
+            nativeSessionId,
+            sourcePath: options.sourcePath,
+            selfPid: options.takeover?.selfPid,
+            parentPid: options.takeover?.parentPid,
+            failClosedOnPsError: true,
+          });
+          owners = pids.map((pid) => ({ pid, ownerKind: 'cli' as const }));
+        }
+      } catch (error) {
+        const detail = redactSecrets(sanitizeSingleLine(error instanceof Error ? error.message : String(error), 200));
+        return {
+          ok: false,
+          code: 'session_busy',
+          status: 409,
+          sessionStatus: 'active',
+          suggestion: 'fork_or_wait',
+          capabilities: {
+            canTakeover: capabilities.canTakeover,
+            canFork: capabilities.canFork,
+            canContinueWhileActive: false,
+            ...(capabilities.canQueueUntilIdle === false ? { canQueueUntilIdle: false } : {}),
+          },
+          message: `Unable to verify external process ownership for session "${nativeSessionId}"${detail ? ` (${detail})` : ''}. Refusing concurrent resume; wait for it to exit or retry with --mode fork${capabilities.canTakeover ? ' or --mode takeover' : ''}.`,
+          harnessId,
+          mode,
+          nativeSessionId,
+          activeCheck,
+        };
+      }
+      if (owners.length > 0) {
+        const pids = owners.map((o) => o.pid);
+        const hasRemoteControl = owners.some((o) => o.ownerKind === 'remote-control');
+        return {
+          ok: false,
+          code: 'session_busy',
+          status: 409,
+          sessionStatus: 'active',
+          suggestion: 'fork_or_wait',
+          capabilities: {
+            canTakeover: hasRemoteControl ? false : capabilities.canTakeover,
+            canFork: capabilities.canFork,
+            canContinueWhileActive: false,
+            ...(capabilities.canQueueUntilIdle === false ? { canQueueUntilIdle: false } : {}),
+          },
+          message: hasRemoteControl
+            ? `该会话由 Claude Remote Control 远程托管（PID ${pids.join(', ')}），无法原地续聊，请使用 FORK 模式基于当前上下文新开分支继续。`
+            : `Session "${nativeSessionId}" is currently owned by an active external process (PID ${pids.join(', ')}). In-place resume is blocked; wait for it to exit or retry with --mode fork${capabilities.canTakeover ? ' or --mode takeover' : ''}.`,
+          harnessId,
+          mode,
+          nativeSessionId,
+          activeCheck,
+        };
+      }
+    }
+
     if (sessionActive && capabilities.canContinueWhileActive !== true) {
       return {
         ok: false,
@@ -1721,78 +2021,15 @@ export async function executeContinuation(
       };
     }
 
-    let spec: ContinueCommandSpec;
-    try {
-      spec = adapter.buildCommand({
-        nativeSessionId,
-        prompt: options.prompt,
-        mode: mode === 'takeover' ? 'resume' : mode,
-        ...(options.model !== undefined ? { model: options.model } : {}),
-        sessionActive,
-        sourcePath: options.sourcePath,
-        cwd: validatedCwd,
-        allowedSessionRoots: options.allowedSessionRoots,
-        handoffContext: options.handoffContext,
-      });
-    } catch (error) {
-      return {
-        ok: false,
-        code: 'invalid_continuation_request',
-        status: 400,
-        message: redactSecrets(error instanceof Error ? error.message : String(error)),
-        harnessId,
-        mode,
-        nativeSessionId,
-        activeCheck,
-      };
-    }
-
-    if (sessionActive && adapter.requiresExternalOwnerCheckWhenActive === true) {
-      const find = options.takeover?.findProcesses ?? findOwningProcesses;
-      let pids: number[];
+    if (!spec) {
       try {
-        pids = await find({
-          executable: spec.executable,
-          executableAliases: adapter.executableAliases,
-          nativeSessionId,
-          sourcePath: options.sourcePath,
-          selfPid: options.takeover?.selfPid,
-          parentPid: options.takeover?.parentPid,
-          failClosedOnPsError: true,
-        });
+        spec = buildSpec();
       } catch (error) {
-        const detail = redactSecrets(sanitizeSingleLine(error instanceof Error ? error.message : String(error), 200));
         return {
           ok: false,
-          code: 'session_busy',
-          status: 409,
-          sessionStatus: 'active',
-          suggestion: 'fork_or_wait',
-          capabilities: {
-            canTakeover: capabilities.canTakeover,
-            canFork: capabilities.canFork,
-            canContinueWhileActive: false,
-          },
-          message: `Unable to verify external process ownership for active session "${nativeSessionId}"${detail ? ` (${detail})` : ''}. Refusing concurrent resume; wait for it to finish or retry with --mode fork or --mode takeover.`,
-          harnessId,
-          mode,
-          nativeSessionId,
-          activeCheck,
-        };
-      }
-      if (pids.length > 0) {
-        return {
-          ok: false,
-          code: 'session_busy',
-          status: 409,
-          sessionStatus: 'active',
-          suggestion: 'fork_or_wait',
-          capabilities: {
-            canTakeover: capabilities.canTakeover,
-            canFork: capabilities.canFork,
-            canContinueWhileActive: false,
-          },
-          message: `Session "${nativeSessionId}" is currently owned by an active external process (PID ${pids.join(', ')}). Wait for it to finish or retry with --mode fork or --mode takeover.`,
+          code: 'invalid_continuation_request',
+          status: 400,
+          message: redactSecrets(error instanceof Error ? error.message : String(error)),
           harnessId,
           mode,
           nativeSessionId,
@@ -1824,15 +2061,46 @@ export async function executeContinuation(
     }
 
     if (mode === 'takeover') {
-      const find = options.takeover?.findProcesses ?? findOwningProcesses;
-      const pids = await find({
-        executable: spec.executable,
-        executableAliases: adapter.executableAliases,
+      const lookupInput: ExternalOwnerLookupInput = {
         nativeSessionId,
         sourcePath: options.sourcePath,
+        cwd: validatedCwd,
+        executable: spec.executable,
+        executableAliases: adapter.executableAliases,
         selfPid: options.takeover?.selfPid,
         parentPid: options.takeover?.parentPid,
-      });
+        configDir: options.takeover?.configDir,
+        findProcesses: options.takeover?.findProcesses,
+        isAlive: options.takeover?.isAlive,
+      };
+      let pids: number[];
+      if (options.takeover?.findExternalOwners || adapter.findExternalOwners) {
+        const owners = options.takeover?.findExternalOwners
+          ? await options.takeover.findExternalOwners(lookupInput)
+          : await adapter.findExternalOwners!(lookupInput);
+        if (owners.some((o) => o.ownerKind === 'remote-control')) {
+          return {
+            ok: false,
+            code: 'takeover_unsupported',
+            status: 400,
+            message: '该会话由 Claude Remote Control 远程托管，无法直接结束接管，请使用 FORK 模式基于当前上下文新开分支继续。',
+            harnessId,
+            mode,
+            nativeSessionId,
+          };
+        }
+        pids = owners.map((o) => o.pid);
+      } else {
+        const find = options.takeover?.findProcesses ?? findOwningProcesses;
+        pids = await find({
+          executable: spec.executable,
+          executableAliases: adapter.executableAliases,
+          nativeSessionId,
+          sourcePath: options.sourcePath,
+          selfPid: options.takeover?.selfPid,
+          parentPid: options.takeover?.parentPid,
+        });
+      }
       if (pids.length > 0) {
         await terminateOwningProcesses(pids, options.takeover);
       }
