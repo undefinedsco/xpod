@@ -2,6 +2,7 @@ import { open, readdir, readFile, stat } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { sanitizeSingleLine, sanitizeText } from './redaction.js';
+import { sanitizeMessageActivities, summarizeActivitiesForPreview } from './scanners/activity-utils.js';
 import {
   ACTIVE_SESSION_WINDOW_MS,
   DEFAULT_MAX_FILE_BYTES,
@@ -323,21 +324,37 @@ export function finalizeSession(
   const maxChars = resolveMaxMessageChars(options);
   const maxMessages = resolveMaxMessages(options);
   const cleanedMessages = input.messages
-    .map((message) => ({
-      ...message,
-      content: sanitizeText(message.content, maxChars).trim(),
-    }))
-    .filter((message) => message.content.length > 0);
+    .map((message) => {
+      const { activities: rawActivities, ...rest } = message;
+      const activities = sanitizeMessageActivities(rawActivities);
+      return {
+        ...rest,
+        content: sanitizeText(rest.content, maxChars).trim(),
+        ...(activities ? { activities } : {}),
+      };
+    })
+    .filter((message) => message.content.length > 0 || (message.activities !== undefined && message.activities.length > 0));
 
   const createdAt = input.createdAt ?? cleanedMessages[0]?.createdAt ?? mtimeIso;
   const updatedAt = input.updatedAt ?? cleanedMessages[cleanedMessages.length - 1]?.createdAt ?? mtimeIso;
   const title = input.title?.trim()
     ? sanitizeSingleLine(input.title, 160)
     : deriveSessionTitle(cleanedMessages, input.cwd, input.harnessName, input.nativeSessionId);
-  const lastMessage = cleanedMessages[cleanedMessages.length - 1];
-  const lastMessagePreview = lastMessage
-    ? sanitizeSingleLine(lastMessage.content, 240)
-    : undefined;
+  let lastTextMessage: HostHarnessSessionMessage | undefined;
+  let lastActivityMessage: HostHarnessSessionMessage | undefined;
+  for (let i = cleanedMessages.length - 1; i >= 0; i -= 1) {
+    const candidate = cleanedMessages[i]!;
+    if (!lastTextMessage && candidate.content.length > 0) {
+      lastTextMessage = candidate;
+    }
+    if (!lastActivityMessage && candidate.activities && candidate.activities.length > 0) {
+      lastActivityMessage = candidate;
+    }
+    if (lastTextMessage && lastActivityMessage) break;
+  }
+  const lastMessagePreview = lastTextMessage
+    ? sanitizeSingleLine(lastTextMessage.content, 240)
+    : summarizeActivitiesForPreview(lastActivityMessage?.activities, 240);
 
   const summary: HostHarnessSessionSummary = {
     harnessId: input.harnessId,

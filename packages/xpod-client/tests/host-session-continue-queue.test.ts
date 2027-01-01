@@ -111,7 +111,7 @@ describe('CodexContinuationAdapter native queue continuation', () => {
   it('uses codex queue with --message=<prompt> and redacts display args when daemon is running', async () => {
     const sourcePath = writeSessionFile('codex-active.jsonl', 2);
     const registry = new HostHarnessContinuationRegistry().register(
-      new CodexContinuationAdapter({ isAppServerRunning: () => true }),
+      new CodexContinuationAdapter({ isAppServerRunning: () => true, supportsQueueResume: () => false }),
     );
     const seenArgs: string[][] = [];
 
@@ -203,7 +203,7 @@ describe('CodexContinuationAdapter native queue continuation', () => {
       },
     });
 
-    expect(seenArgs).toEqual([['exec', 'resume', threadId, '--json', '--', '-not-a-flag']]);
+    expect(seenArgs).toEqual([['exec', 'resume', threadId, '--json', '--skip-git-repo-check', '--', '-not-a-flag']]);
     expect(result.ok).toBe(true);
     if (!result.ok) throw new Error(result.message);
     expect(result.strategy).toBe('native-resume');

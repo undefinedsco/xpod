@@ -631,10 +631,13 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
 export interface CodexContinuationAdapterOptions {
   isAppServerRunning?: () => Promise<boolean> | boolean;
   socketPath?: string;
+  supportsQueueResume?: () => Promise<boolean> | boolean;
 }
 
 const CODEX_QUEUED_OUTPUT_RE = /^Queued message\s+(\S+)\s+for thread\s+([^\s.]+)\.?$/iu;
 const CODEX_SOCKET_CACHE_TTL_MS = 2_000;
+const CODEX_QUEUE_HELP_TIMEOUT_MS = 3_000;
+const CODEX_QUEUE_RESUME_FLAG_RE = /(?:^|[\s,])--resume(?:\s|$)/mu;
 
 function defaultCodexAppServerSocketPath(): string {
   return path.join(os.homedir(), '.codex', 'app-server-control', 'app-server-control.sock');
@@ -643,6 +646,19 @@ function defaultCodexAppServerSocketPath(): string {
 function isLocalUnixSocket(socketPath: string): boolean {
   try {
     return existsSync(socketPath) && statSync(socketPath).isSocket();
+  } catch {
+    return false;
+  }
+}
+
+async function defaultProbeCodexQueueResume(): Promise<boolean> {
+  try {
+    const result = await execFileAsync('codex', ['queue', '--help'], {
+      encoding: 'utf8',
+      maxBuffer: 256 * 1024,
+      timeout: CODEX_QUEUE_HELP_TIMEOUT_MS,
+    });
+    return CODEX_QUEUE_RESUME_FLAG_RE.test(result.stdout);
   } catch {
     return false;
   }
@@ -661,7 +677,10 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
 
   private readonly socketPath: string;
   private readonly isAppServerRunningFn: () => Promise<boolean> | boolean;
+  private readonly supportsQueueResumeFn: () => Promise<boolean> | boolean;
   private socketCache?: { value: boolean; expiresAt: number };
+  private queueResumeSupported?: boolean;
+  private queueResumeProbePromise?: Promise<boolean>;
 
   constructor(options: CodexContinuationAdapterOptions = {}) {
     this.socketPath = options.socketPath ?? defaultCodexAppServerSocketPath();
@@ -674,6 +693,24 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
       this.socketCache = { value, expiresAt: now + CODEX_SOCKET_CACHE_TTL_MS };
       return value;
     });
+    this.supportsQueueResumeFn = options.supportsQueueResume ?? defaultProbeCodexQueueResume;
+  }
+
+  private async probeQueueResumeSupport(): Promise<boolean> {
+    if (this.queueResumeSupported !== undefined) {
+      return this.queueResumeSupported;
+    }
+    if (!this.queueResumeProbePromise) {
+      this.queueResumeProbePromise = Promise.resolve()
+        .then(() => this.supportsQueueResumeFn())
+        .then((value) => Boolean(value))
+        .catch(() => false)
+        .then((resolved) => {
+          this.queueResumeSupported = resolved;
+          return resolved;
+        });
+    }
+    return this.queueResumeProbePromise;
   }
 
   resolveCapabilities(): HostSessionCapabilities {
@@ -681,11 +718,11 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
   }
 
   async probeRuntimeCapabilities(): Promise<Partial<HostSessionCapabilities>> {
-    try {
-      return { canContinueWhileActive: Boolean(await this.isAppServerRunningFn()) };
-    } catch {
-      return { canContinueWhileActive: false };
-    }
+    const [appServerRunning] = await Promise.all([
+      Promise.resolve().then(() => this.isAppServerRunningFn()).then(Boolean).catch(() => false),
+      this.probeQueueResumeSupport(),
+    ]);
+    return { canContinueWhileActive: appServerRunning };
   }
 
   buildCreateCommand(input: CreateSessionCommandInput): ContinueCommandSpec {
@@ -722,17 +759,22 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
       };
     }
     if (input.mode === 'resume' && input.sessionActive === true) {
+      const args = ['queue', '--thread', sessionId];
+      if (this.queueResumeSupported === true) {
+        args.push('--resume');
+      }
+      args.push(`--message=${prompt}`);
       return {
         harnessId: this.harnessId,
         strategy: 'native-queue',
         executable: 'codex',
-        args: ['queue', '--thread', sessionId, `--message=${prompt}`],
+        args,
         prompt,
         usedHandoff: false,
       };
     }
     const model = validateModelName(input.model);
-    const args = ['exec', 'resume', sessionId, '--json'];
+    const args = ['exec', 'resume', sessionId, '--json', '--skip-git-repo-check'];
     if (model) args.push('--model', model);
     args.push('--', prompt);
     return {

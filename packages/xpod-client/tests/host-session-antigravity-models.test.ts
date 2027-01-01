@@ -170,7 +170,7 @@ describe('Claude/Codex model forwarding and executeContinuation/executeCreateSes
       mode: 'resume',
       model: 'gpt-5',
       sessionActive: false,
-    }).args).toEqual(['exec', 'resume', 'cx-1', '--json', '--model', 'gpt-5', '--', 'hi']);
+    }).args).toEqual(['exec', 'resume', 'cx-1', '--json', '--skip-git-repo-check', '--model', 'gpt-5', '--', 'hi']);
 
     const queued = codex.buildCommand({
       nativeSessionId: 'cx-1',

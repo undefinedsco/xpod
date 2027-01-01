@@ -4,12 +4,24 @@ export type HostHarnessMessageRole = 'user' | 'assistant' | 'system';
 
 export type HostHarnessSessionStatus = 'active' | 'waiting_input' | 'completed';
 
+export type HostHarnessActivityKind = 'command' | 'read' | 'edit' | 'search' | 'tool' | 'subagent';
+
+export interface HostHarnessMessageActivity {
+  id: string;
+  kind: HostHarnessActivityKind;
+  toolName: string;
+  label: string;
+  detail?: string;
+  status?: 'running' | 'completed' | 'failed';
+}
+
 export interface HostHarnessSessionMessage {
   key: string;
   role: HostHarnessMessageRole;
   content: string;
   createdAt: string;
   senderName?: string;
+  activities?: HostHarnessMessageActivity[];
 }
 
 export interface HostHarnessSessionSummary {
