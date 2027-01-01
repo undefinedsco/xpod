@@ -2888,7 +2888,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       fetch: fetchDocument, columns: evidenceResource.columns,
       serialize: fields => db.insert(evidenceResource).values({ id, ...fields }).toSPARQL().query,
       update: quads => quads.some(quad => quad.subject.value === iri) ? { result: undefined } : { result: undefined, values: {
-        evidenceKind: 'decision_material', about: input.approval, run: input.runId, source, createdAt: input.createdAt,
+        evidenceKind: EvidenceKind.DECISION_MATERIAL, about: input.approval, run: input.runId, source, createdAt: input.createdAt,
         ...(input.thread && { thread: input.thread }),
       } },
     });
