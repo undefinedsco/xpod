@@ -779,4 +779,126 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       broker.close();
     }
   });
+
+  it('aggregates synced harnesses[].models per owner/device on GET /api/host-sessions and validates/forwards model on /continue', async () => {
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 5_000 });
+    try {
+      const router = new HostTransportRouter([
+        new CloudBrokerRelayTransport({ broker, defaultWaitMs: 5_000 }),
+      ]);
+      const dataPlane = new HostSessionDataPlane({ catalog, router });
+      const { server, routes } = makeMockServer();
+      registerHostSessionRoutes(server, { dataPlane, broker });
+      const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+      const bobAuth = { type: 'solid' as const, webId: BOB_WEB_ID, requestedPodUrl: 'https://pods.example/bob/' };
+
+      const syncRes = await invokeRoute(routes.get('POST /api/host-sessions/sync')!, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          hostId: 'mac-mini',
+          deviceId: 'dev_agy_1',
+          harnesses: [
+            {
+              harnessId: 'antigravity',
+              harnessName: 'Antigravity',
+              supportsCreate: true,
+              models: [
+                { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+                { id: '--injected', name: 'Should Be Dropped' },
+              ],
+            },
+          ],
+          sessions: [
+            {
+              harnessId: 'antigravity',
+              harnessName: 'Antigravity',
+              nativeSessionId: 'agy-cli-model-1',
+              title: 'Model forwarding test',
+              sourcePath: '/Users/alice/.gemini/antigravity-cli/brain/agy-cli-model-1/.system_generated/logs/transcript.jsonl',
+              status: 'completed',
+              resumable: true,
+              canTakeover: true,
+              canFork: true,
+              messageCount: 1,
+              updatedAt: '2026-12-26T00:00:00.000Z',
+            },
+          ],
+        },
+      });
+      expect(syncRes.status).toBe(200);
+      const sessionKey = syncRes.json.items[0].sessionKey;
+
+      // Alice sees merged models for dev_agy_1 (and invalid model IDs were stripped).
+      const listAlice = await invokeRoute(routes.get('GET /api/host-sessions')!, {
+        method: 'GET',
+        url: '/api/host-sessions?device=dev_agy_1',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+      });
+      expect(listAlice.status).toBe(200);
+      expect(listAlice.json.harnesses).toEqual(expect.arrayContaining([
+        {
+          harnessId: 'antigravity',
+          harnessName: 'Antigravity',
+          supportsCreate: true,
+          models: [{ id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }],
+        },
+      ]));
+
+      // Bob is strictly isolated and does not see Alice's discovered models.
+      const listBob = await invokeRoute(routes.get('GET /api/host-sessions')!, {
+        method: 'GET',
+        url: '/api/host-sessions',
+        auth: bobAuth,
+      });
+      expect(listBob.status).toBe(200);
+      const bobAgy = listBob.json.harnesses.find((h: any) => h.harnessId === 'antigravity');
+      expect(bobAgy?.models).toBeUndefined();
+
+      // Invalid model on /continue returns 400 invalid_request.
+      const badModel = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${sessionKey}/continue`,
+        params: { threadId: sessionKey },
+        auth: aliceAuth,
+        body: { prompt: 'hi', mode: 'resume', model: '--dangerously-skip-permissions' },
+      });
+      expect(badModel.status).toBe(400);
+      expect(badModel.json.error).toBe('invalid_request');
+
+      // Valid model on /continue is forwarded to the broker RPC request payload.
+      const waiter = broker.waitForNextJob({ deviceId: 'dev_agy_1', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const contPromise = invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${sessionKey}/continue`,
+        params: { threadId: sessionKey },
+        auth: aliceAuth,
+        body: { prompt: 'Reply ORCH_T2', mode: 'resume', model: 'gemini-pro-orchestrator-neon' },
+      });
+      const job = (await waiter)!;
+      expect((job.request as any).model).toBe('gemini-pro-orchestrator-neon');
+
+      await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${job.jobId}/complete`,
+        params: { jobId: job.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_agy_1',
+          claimToken: job.claimToken,
+          outcome: { ok: true, replyText: 'ORCH_T2', model: 'gemini-pro-orchestrator-neon' },
+        },
+      });
+      const contRes = await contPromise;
+      expect(contRes.status).toBe(200);
+      expect(contRes.json.replyText).toBe('ORCH_T2');
+      expect(contRes.json.model).toBe('gemini-pro-orchestrator-neon');
+    } finally {
+      broker.close();
+    }
+  });
 });

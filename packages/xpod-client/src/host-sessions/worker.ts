@@ -121,6 +121,7 @@ export interface HostSessionContinueWorkerOptions {
   queue?: PerSessionContinuationQueue;
   scannerRegistry?: HostHarnessScannerRegistry;
   homeDir?: string;
+  cwd?: string;
   allowedSessionRoots?: readonly string[];
   runner?: ContinueCommandRunner;
   timeoutMs?: number;
@@ -482,7 +483,8 @@ export async function runHostSessionContinueWorkerLoop(
         const execResult = await executeCreateSession({
           harnessId: req.harnessId,
           prompt: req.prompt ?? '',
-          cwd: req.cwd ?? '',
+          ...(req.cwd !== undefined ? { cwd: req.cwd } : {}),
+          defaultCwd: options.cwd ?? process.cwd(),
           ...(req.model !== undefined ? { model: req.model } : {}),
           timeoutMs: options.timeoutMs,
           registry,
@@ -534,6 +536,7 @@ export async function runHostSessionContinueWorkerLoop(
           nativeSessionId: req.nativeSessionId,
           prompt: req.prompt ?? '',
           mode,
+          ...(typeof req.model === 'string' ? { model: req.model } : {}),
           sourcePath: req.sourcePath,
           cwd: req.cwd,
           handoffContext: req.handoffContext,
