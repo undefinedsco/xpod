@@ -2,6 +2,8 @@
 
 `xpod` CLI scans local AI coding harness session logs on the user's host machine and synchronizes secret-redacted summaries, durable searchable metadata, and bounded message history into the user's Solid Pod via `POST /api/host-sessions/sync`. Persisted records use the standard `@undefineds.co/models` schema so LinX renders them natively without any LinX code changes.
 
+For Claude Code, who may write to a session, multi-device conversation and SuperAgent promotion are designed in [`claude-session-continuity.md`](claude-session-continuity.md) (draft).
+
 ## Unified Scanner Architecture
 
 Location: `packages/xpod-cli/src/lib/host-sessions/`
