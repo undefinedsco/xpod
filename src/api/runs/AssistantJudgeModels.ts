@@ -8,10 +8,16 @@ import {
   type JudgeModels,
   type JudgeProblem,
 } from './ApprovalJudge';
+import type { GatewayProtocol } from '../ai-gateway/types';
 import type { AgentWorkerLogin } from './AgentWorkerPodAccess';
 
 const ANSWER_TOKENS = 2_000;
 const BUILTIN_DECISION_MODEL_ID = 'linx-decision';
+const ASSISTANT_CHAT_PROTOCOLS: ReadonlySet<string> = new Set<GatewayProtocol>([
+  'responses',
+  'anthropic',
+  'chatCompletions',
+]);
 
 /** The agent resource of the owner's assistant (LinX). Its name and model are the owner's to change. */
 export function assistantAgentIri(podIri: string): string {
@@ -227,7 +233,7 @@ function isBuiltinDecisionModel(model: ListedGatewayModel): boolean {
 function isChatCapableForAssistant(model: ListedGatewayModel): boolean {
   if (isBuiltinDecisionModel(model)) return false;
   if (Array.isArray(model.protocols) && model.protocols.length > 0) {
-    return model.protocols.some((p) => p === 'chatCompletions' || p === 'responses' || p === 'messages');
+    return model.protocols.some((p) => ASSISTANT_CHAT_PROTOCOLS.has(p));
   }
   return true;
 }

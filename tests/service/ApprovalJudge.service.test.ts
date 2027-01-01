@@ -119,6 +119,7 @@ describe('the owner\'s models', () => {
         return Response.json({
           data: [
             { id: 'other-chat', owned_by: 'openai', protocols: ['chatCompletions'] },
+            { id: 'claude-only', owned_by: 'anthropic', protocols: ['anthropic'] },
             { id: 'linx-decision', owned_by: 'xpod-builtin', protocols: ['decisions'], capabilities: { decision: true } },
             { id: 'decision-byok', owned_by: 'bailian', protocols: ['decisions'] },
             { id: 'my-chat', owned_by: 'openai', protocols: ['chatCompletions'] },
@@ -127,7 +128,7 @@ describe('the owner\'s models', () => {
         });
       }) as typeof fetch,
     });
-    expect(await chatModels.list(signal())).toEqual(['my-chat', 'other-chat']);
+    expect(await chatModels.list(signal())).toEqual(['my-chat', 'other-chat', 'claude-only']);
     expect(urls).toEqual(['https://pod.example/v1/models']);
   });
 
