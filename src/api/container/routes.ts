@@ -91,7 +91,6 @@ import { HostSessionSyncService } from '../service/HostSessionSyncService';
 import {
   CloudBrokerRelayTransport,
   HostSessionDataPlane,
-  HostSessionSuperAgentService,
   HostTransportRouter,
   InMemoryDirectEndpointStore,
   InMemoryHostSessionCatalogStore,
@@ -543,16 +542,11 @@ function registerSharedRoutes(
     router: hostSessionRouter,
     ownedDeviceIds: hostSessionOwnedDeviceIds,
   });
-  const hostSessionSuperAgentService = new HostSessionSuperAgentService({
-    syncService: hostSessionSyncService,
-    dataPlane: hostSessionDataPlane,
-  });
   const hostSessionWebRtcSignaling = new InMemoryWebRtcSignalingStore();
   const hostSessionDirectEndpoints = new InMemoryDirectEndpointStore();
   registerHostSessionRoutes(server, {
     service: hostSessionSyncService,
     dataPlane: hostSessionDataPlane,
-    superAgentService: hostSessionSuperAgentService,
     continueService: new HostSessionContinueService({
       syncService: hostSessionSyncService,
       broker: hostSessionContinueBroker,
