@@ -21,6 +21,7 @@ import { InstalledAcpDevices, nativeAcpDeviceStorageRoot, type LocalAcpInstallat
 import { LocalStorageLock, LocalStorageLockBusyError } from './PiDurableStorageLock';
 import { extractAcpWorkerTaskPolicy } from './LocalAcpRunDevice';
 import { PodDocumentChanges } from './PodDocumentChanges';
+import { SuperAgentUpdates } from './SuperAgentUpdates';
 import {
   isCopyWorkspace, RepositoryWork, type FinalizeOutcome, type PrepareOutcome, type RepositoryWorkStep,
 } from './RepositoryWork';
@@ -126,6 +127,7 @@ export class AgentWorker {
   private lastMaintenance = 0;
   private readonly assistantModels: JudgeModels;
   private readonly groupAssistant: GroupAssistant;
+  private superAgentUpdates?: SuperAgentUpdates;
 
   private constructor(private readonly options: AgentWorkerOptions, private readonly lock: LocalStorageLock) {
     const { login } = options;
@@ -163,6 +165,7 @@ export class AgentWorker {
     try {
       await worker.openDevices();
       worker.groupAssistant.start();
+      worker.startSuperAgentUpdates();
       return worker;
     } catch (error) {
       await worker.close();
@@ -173,12 +176,22 @@ export class AgentWorker {
   public async close(): Promise<void> {
     try {
       await this.groupAssistant.close();
+      await this.superAgentUpdates?.close();
       await this.taskChanges.close();
       await this.opened?.devices.close();
       await (await this.repositoryWork?.catch(() => undefined))?.close();
     } finally {
       await this.lock.release();
     }
+  }
+
+  private startSuperAgentUpdates(): void {
+    const { root, login, report } = this.options;
+    this.superAgentUpdates = new SuperAgentUpdates({
+      login, root: path.join(root, 'superagent-updates'), deviceId: this.opened!.scope.deviceId, podFetch: this.podFetch,
+      report: message => report(message),
+    });
+    this.superAgentUpdates.start();
   }
 
   /** Pauses between two polls, and ends early when the owner's Tasks change. */
