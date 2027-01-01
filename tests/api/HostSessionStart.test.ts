@@ -171,9 +171,9 @@ describe('Host session start RPC (Track C1)', () => {
       ]);
     }
 
-    // Missing / relative / non-existent / file / control-char cwd -> 400 invalid_request.
+    // Relative / non-existent / file / control-char explicit cwd -> 400 invalid_request.
     const neverRun = vi.fn(async () => ({ exitCode: 0, timedOut: false, stdout: '', stderr: '' }));
-    for (const badCwd of ['', 'relative/dir', path.join(workDir, 'missing'), notADir, `${workDir}\n`, `${workDir}\x00x`]) {
+    for (const badCwd of ['relative/dir', path.join(workDir, 'missing'), notADir, `${workDir}\n`, `${workDir}\x00x`]) {
       const res = await executeCreateSession({
         harnessId: 'claude-code',
         prompt: 'hi',
@@ -187,6 +187,27 @@ describe('Host session start RPC (Track C1)', () => {
       }
     }
     expect(neverRun).not.toHaveBeenCalled();
+
+    // Omitted/blank cwd falls back to defaultCwd.
+    const fallbackResult = await executeCreateSession({
+      harnessId: 'claude-code',
+      prompt: 'hi',
+      cwd: '',
+      defaultCwd: workDir,
+      runner: async (input) => {
+        expect(input.cwd).toBe(workDir);
+        return {
+          exitCode: 0,
+          timedOut: false,
+          stderr: '',
+          stdout: JSON.stringify({ type: 'result', session_id: 'cc_default_cwd', result: 'ok' }) + '\n',
+        };
+      },
+    });
+    expect(fallbackResult.ok).toBe(true);
+    if (fallbackResult.ok) {
+      expect(fallbackResult.cwd).toBe(workDir);
+    }
 
     // Invalid model flag injection -> 400 invalid_request.
     const badModel = await executeCreateSession({
@@ -202,7 +223,7 @@ describe('Host session start RPC (Track C1)', () => {
     }
 
     // Non-creatable / unknown harnesses -> 400 create_unsupported.
-    for (const harnessId of ['pi', 'opencode', 'antigravity', 'unknown']) {
+    for (const harnessId of ['pi', 'opencode', 'unknown']) {
       const res = await executeCreateSession({
         harnessId,
         prompt: 'hi',
@@ -218,6 +239,7 @@ describe('Host session start RPC (Track C1)', () => {
     // Declarative flags match adapters directly.
     expect(new ClaudeCodeContinuationAdapter().supportsCreate).toBe(true);
     expect(new CodexContinuationAdapter().supportsCreate).toBe(true);
+    expect(createDefaultContinuationRegistry().get('antigravity')?.supportsCreate).toBe(true);
     expect(createDefaultContinuationRegistry().get('pi')?.supportsCreate).toBe(false);
   });
 
@@ -297,8 +319,26 @@ describe('Host session start RPC (Track C1)', () => {
     expect(listBefore.body().harnesses).toEqual(expect.arrayContaining([
       { harnessId: 'claude-code', harnessName: 'Claude Code', supportsCreate: true },
       { harnessId: 'codex', harnessName: 'Codex', supportsCreate: true },
+      { harnessId: 'antigravity', harnessName: 'Antigravity', supportsCreate: true },
       { harnessId: 'pi', harnessName: 'Pi', supportsCreate: false },
     ]));
+
+    // Omitted cwd on POST /api/host-sessions/start is accepted (falls back on host) and returns 202 when offline.
+    const omittedCwdRes = createResponse();
+    await routes.get('POST /api/host-sessions/start')!(
+      createRequest('/api/host-sessions/start', {
+        deviceId,
+        harnessId: 'antigravity',
+        model: 'gemini-pro-orchestrator-neon',
+        prompt: 'start without explicit cwd',
+        waitMs: 0,
+      }, { type: 'solid', webId: alice }),
+      omittedCwdRes.response,
+      {},
+    );
+    expect(omittedCwdRes.response.statusCode).toBe(202);
+    expect(omittedCwdRes.body().harnessId).toBe('antigravity');
+    broker.cancelJob(omittedCwdRes.body().jobId);
 
     // Cross-owner -> 403 even when device has zero catalog sessions.
     const bobDenied = createResponse();

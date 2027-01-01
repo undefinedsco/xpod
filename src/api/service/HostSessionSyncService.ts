@@ -11,6 +11,10 @@ import {
   threadResource,
 } from '@undefineds.co/models';
 import { and, drizzle, eq } from '@undefineds.co/drizzle-solid';
+import {
+  sanitizeHarnessModelOptions,
+  type HostHarnessModelOption,
+} from '@undefineds.co/xpod-client';
 import { getLoggerFor } from 'global-logger-factory';
 import type { AuthContext } from '../auth/AuthContext';
 import { isSolidAuth } from '../auth/AuthContext';
@@ -23,6 +27,8 @@ export const HOST_SESSION_MAX_BATCH = 100;
 export const HOST_SESSION_MAX_MESSAGES = 50;
 export const HOST_SESSION_MAX_MESSAGE_CHARS = 4_000;
 export const HOST_SESSION_MAX_LIST_LIMIT = 200;
+export const HOST_SESSION_MAX_HARNESSES = 32;
+export const HOST_SESSION_MAX_MODELS_PER_HARNESS = 128;
 export const HOST_SESSION_PROTOCOL_NAMESPACE = 'hostHarness';
 export const HOST_HARNESS_SOURCE = 'host-harness';
 export const HOST_HARNESS_SURFACE_ROLE = 'worker';
@@ -85,11 +91,26 @@ export type HostSessionInput = {
   messages?: HostSessionMessageInput[];
 };
 
+export interface HostHarnessCapabilityInput {
+  harnessId: string;
+  harnessName?: string;
+  supportsCreate?: boolean;
+  models?: HostHarnessModelOption[];
+}
+
+export interface SanitizedHostHarnessCapability {
+  harnessId: string;
+  harnessName: string;
+  supportsCreate: boolean;
+  models?: HostHarnessModelOption[];
+}
+
 export type HostSessionSyncBatchInput = {
   hostId: string;
   hostName?: string;
   deviceId?: string;
   syncedAt?: string;
+  harnesses?: HostHarnessCapabilityInput[];
   sessions: HostSessionInput[];
 };
 
@@ -407,11 +428,45 @@ async function patchResourceUriArrays(
   }
 }
 
+function sanitizeBatchHarnesses(raw: unknown): SanitizedHostHarnessCapability[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const byId = new Map<string, SanitizedHostHarnessCapability>();
+  for (const item of raw.slice(0, HOST_SESSION_MAX_HARNESSES)) {
+    if (!isObjectRecord(item)) continue;
+    let harnessId: string;
+    try {
+      harnessId = normalizeHarnessId(requireNonEmptyString(item.harnessId, 'harnesses[].harnessId', 64));
+    } catch {
+      continue;
+    }
+    const harnessName = sanitizeSingleLine(optionalString(item.harnessName, 80) ?? harnessId, 80);
+    const supportsCreate = item.supportsCreate === true;
+    let models: HostHarnessModelOption[] | undefined;
+    if (Array.isArray(item.models)) {
+      const candidateModels = item.models
+        .slice(0, HOST_SESSION_MAX_MODELS_PER_HARNESS)
+        .filter((entry): entry is HostHarnessModelOption => isObjectRecord(entry) && typeof entry.id === 'string');
+      const sanitized = sanitizeHarnessModelOptions(candidateModels);
+      if (sanitized.length > 0) {
+        models = sanitized;
+      }
+    }
+    byId.set(harnessId, {
+      harnessId,
+      harnessName,
+      supportsCreate,
+      ...(models ? { models } : {}),
+    });
+  }
+  return byId.size > 0 ? [...byId.values()] : undefined;
+}
+
 export function validateAndSanitizeBatch(raw: unknown): {
   hostId: string;
   hostName: string;
   deviceId: string;
   syncedAt: string;
+  harnesses?: SanitizedHostHarnessCapability[];
   sessions: Array<{
     harnessId: string;
     harnessName: string;
@@ -549,7 +604,15 @@ export function validateAndSanitizeBatch(raw: unknown): {
     };
   });
 
-  return { hostId, hostName, deviceId, syncedAt, sessions };
+  const harnesses = sanitizeBatchHarnesses(raw.harnesses);
+  return {
+    hostId,
+    hostName,
+    deviceId,
+    syncedAt,
+    ...(harnesses ? { harnesses } : {}),
+    sessions,
+  };
 }
 
 const MAX_INITIALIZED_PODS_CACHE = 500;
