@@ -12,18 +12,26 @@ import {
 } from '@undefineds.co/models';
 import type { ContinueMode } from '@undefineds.co/xpod-client';
 import { getLoggerFor } from 'global-logger-factory';
+import { isSolidAuth } from '../../auth/AuthContext';
 import type { HostSessionSyncContext, HostSessionSyncService } from '../HostSessionSyncService';
-import type { HostSessionCatalogEntry } from './catalog';
+import { deriveHostSessionCatalogKey, type HostSessionCatalogEntry } from './catalog';
 import type { HostSessionDataPlane } from './data-plane';
 
 const logger = getLoggerFor('HostSessionSuperAgentService');
 
 export const SUPERAGENT_ENVELOPE_MAX_CHARS = 4_000;
-export const SUPERAGENT_ROADMAP_REL_PATH = 'projects/linx-pod/ROADMAP.md';
-export const SUPERAGENT_META_RULES_REL_PATH = 'projects/linx-pod/wiki/symphony-meta-rules.md';
+export const SUPERAGENT_DEFAULT_CONTROL_FILE = 'ROADMAP.md';
+export const SUPERAGENT_DEFAULT_META_RULES_FILE = 'wiki/symphony-meta-rules.md';
 export const SUPERAGENT_AGENTS_DOC_REL_PATH = 'agents/__secretary__/AGENTS.md';
 export const SUPERAGENT_SYMPHONY_SKILL_REL_PATH = 'agents/__secretary__/skills/symphony/SKILL.md';
 export const SUPERAGENT_XPOD_CLI_SKILL_REL_PATH = 'agents/__secretary__/skills/xpod-cli/SKILL.md';
+
+export const DEFAULT_SUPERAGENT_BINDINGS_CACHE_TTL_MS = 60_000;
+export const DEFAULT_SUPERAGENT_BINDINGS_CACHE_MAX_ENTRIES = 500;
+export const DEFAULT_SUPERAGENT_BINDINGS_READ_TIMEOUT_MS = 3_000;
+
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
+const URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/iu;
 
 export interface HostSessionSuperAgentSummary {
   resourceId: string;
@@ -61,13 +69,15 @@ export interface PodAuthorityAlignmentEnvelopeInput {
   deviceId: string;
   title?: string;
   cwd?: string;
+  controlRecordPath?: string;
+  projectPath?: string;
 }
 
 export interface PodAuthorityAlignmentEnvelope {
   prompt: string;
   authorityRoot: string;
-  roadmapUrl: string;
-  metaRulesUrl: string;
+  roadmapUrl?: string;
+  metaRulesUrl?: string;
   agentsDocUrl: string;
   symphonySkillUrl: string;
   xpodCliSkillUrl: string;
@@ -80,6 +90,45 @@ function normalizePodRoot(rawPodUrl: string): string {
     throw new Error('podUrl is required to build a SuperAgent authority envelope');
   }
   return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
+}
+
+/**
+ * Validates and normalizes an optional Pod-relative path.
+ * Rejects absolute paths, URL schemes, backslashes, query/hash fragments,
+ * control characters, and `.` / `..` / empty segments.
+ */
+export function normalizeSafePodRelativePath(
+  raw: string | undefined,
+  label: string,
+  options: { isContainer?: boolean } = {},
+): string | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (CONTROL_CHAR_RE.test(trimmed)) {
+    throw Object.assign(new Error(`${label} must not contain control characters`), { statusCode: 400 });
+  }
+  if (URL_SCHEME_RE.test(trimmed) || trimmed.startsWith('/') || trimmed.includes('\\')) {
+    throw Object.assign(new Error(`${label} must be a safe Pod-relative path`), { statusCode: 400 });
+  }
+  if (trimmed.includes('?') || trimmed.includes('#')) {
+    throw Object.assign(new Error(`${label} must not include query strings or fragments`), { statusCode: 400 });
+  }
+  if (!options.isContainer && trimmed.endsWith('/')) {
+    throw Object.assign(new Error(`${label} must point to a resource, not a container`), { statusCode: 400 });
+  }
+  const withoutTrailingSlash = options.isContainer ? trimmed.replace(/\/+$/u, '') : trimmed;
+  if (!withoutTrailingSlash) {
+    throw Object.assign(new Error(`${label} must be a non-empty Pod-relative path`), { statusCode: 400 });
+  }
+  const segments = withoutTrailingSlash.split('/');
+  for (const segment of segments) {
+    if (!segment || segment === '.' || segment === '..') {
+      throw Object.assign(new Error(`${label} contains an invalid path segment`), { statusCode: 400 });
+    }
+  }
+  const normalized = segments.join('/');
+  return options.isContainer ? `${normalized}/` : normalized;
 }
 
 function toIsoString(value: Date | string | null | undefined): string | undefined {
@@ -102,17 +151,34 @@ function redactShortError(raw: unknown): string {
 /**
  * Builds the canonical, runtime-adapted Pod Authority Alignment Envelope injected
  * into promoted host CLI SuperAgent sessions. Strictly bounded to <= 4,000 chars.
- * Uses `xpod` CLI commands for Pod access (never `pod_read_file`).
+ * References only real `xpod` CLI commands (never `pod_read_file` or `xpod obj`).
  */
 export function buildPodAuthorityAlignmentEnvelope(
   input: PodAuthorityAlignmentEnvelopeInput,
 ): PodAuthorityAlignmentEnvelope {
   const authorityRoot = normalizePodRoot(input.podUrl);
-  const roadmapUrl = new URL(SUPERAGENT_ROADMAP_REL_PATH, authorityRoot).toString();
-  const metaRulesUrl = new URL(SUPERAGENT_META_RULES_REL_PATH, authorityRoot).toString();
+  const safeProjectPath = normalizeSafePodRelativePath(input.projectPath, 'projectPath', { isContainer: true });
+  const safeControlRecordPath = normalizeSafePodRelativePath(input.controlRecordPath, 'controlRecordPath');
+
+  const projectRootUrl = safeProjectPath ? new URL(safeProjectPath, authorityRoot).toString() : undefined;
+  const roadmapUrl = safeControlRecordPath
+    ? new URL(safeControlRecordPath, authorityRoot).toString()
+    : (projectRootUrl ? new URL(SUPERAGENT_DEFAULT_CONTROL_FILE, projectRootUrl).toString() : undefined);
+  const metaRulesUrl = projectRootUrl
+    ? new URL(SUPERAGENT_DEFAULT_META_RULES_FILE, projectRootUrl).toString()
+    : undefined;
   const agentsDocUrl = new URL(SUPERAGENT_AGENTS_DOC_REL_PATH, authorityRoot).toString();
   const symphonySkillUrl = new URL(SUPERAGENT_SYMPHONY_SKILL_REL_PATH, authorityRoot).toString();
   const xpodCliSkillUrl = new URL(SUPERAGENT_XPOD_CLI_SKILL_REL_PATH, authorityRoot).toString();
+
+  const controlPlaneLines = [
+    ...(roadmapUrl
+      ? [`- Control Record: ${roadmapUrl}`]
+      : ['- Project Control Record: discover via `xpod list projects/` (locate your project\'s `ROADMAP.md`)']),
+    ...(metaRulesUrl ? [`- Meta Rules: ${metaRulesUrl}`] : []),
+    `- Secretary Agents Guide: ${agentsDocUrl}`,
+    `- Progressive Skills: ${symphonySkillUrl} | ${xpodCliSkillUrl}`,
+  ];
 
   const headerLines = [
     '# SuperAgent Promotion — Pod Authority Alignment',
@@ -127,21 +193,23 @@ export function buildPodAuthorityAlignmentEnvelope(
     ...(input.cwd ? [`- Workspace: ${input.cwd}`] : []),
     '',
     '## Authoritative Control Plane (Read via `xpod` CLI)',
-    `- Roadmap: ${roadmapUrl}`,
-    `- Meta Rules: ${metaRulesUrl}`,
-    `- Secretary Agents Guide: ${agentsDocUrl}`,
-    `- Progressive Skills: ${symphonySkillUrl} | ${xpodCliSkillUrl}`,
+    ...controlPlaneLines,
     '',
     '## Pod Tool Surface (Host CLI)',
     '- Verify identity: `xpod auth status --json`',
-    '- Read resource & ETag: `xpod get <url>`',
-    '- Conditional write-back: `xpod put <url> --from <file> --if-match <etag>`',
-    '- Structured Pod objects: `xpod obj ...`',
+    '- Discover containers: `xpod list projects/`',
+    '- Read resource: `xpod get <path>`',
+    '- Read ETag: `xpod head <path> --json`',
+    '- Conditional write-back: `xpod put <path> --from <file> --if-match <etag>`',
+    '- Structured Pod data (RDF/SPARQL): `xpod rdf sparql <query>`',
+    '- Task orchestration: `xpod task ...`',
     '- Never assume private in-session tool names exist; operate on Pod via `xpod` CLI.',
     '',
     '## Symphony Operating Discipline',
-    '1. Pre-flight alignment scan: read Pod ROADMAP.md + open PRs/RCs/workers before modifying code or dispatching work.',
-    '2. Zero private per-session ledgers: all durable status, blockers, and decisions go back into Pod ROADMAP.md with ETag (`--if-match`).',
+    roadmapUrl
+      ? '1. Pre-flight alignment scan: read the bound control record + open PRs/RCs/workers before modifying code or dispatching work.'
+      : '1. Pre-flight alignment scan: discover the active project via `xpod list projects/`, read its control record + open PRs/RCs/workers before modifying code or dispatching work.',
+    '2. Zero private per-session ledgers: all durable status, blockers, and decisions go back into the Pod control record with ETag (`--if-match`).',
     '3. Single release lock: never interrupt or hijack an active staging/RC release run.',
     '4. Independent verification: require deterministic checks and an independent reviewer verdict before merging PRs.',
     '5. Cost discipline: never use top-tier flagship models (e.g. astra) for smoke tests or alignment pings; use the cheapest available model.',
@@ -150,7 +218,9 @@ export function buildPodAuthorityAlignmentEnvelope(
     '## Required Confirmation',
     'Confirm promotion by briefly replying with:',
     '1. Your bound Pod Root and Session Key.',
-    '2. Whether `xpod auth status --json` succeeds and the current headline/status of `ROADMAP.md` (if reachable in this turn).',
+    roadmapUrl
+      ? `2. Whether \`xpod auth status --json\` succeeds and the current headline/status of \`${roadmapUrl}\` (if reachable in this turn).`
+      : '2. Whether `xpod auth status --json` succeeds and the current headline/status of the discovered project control record (if reachable in this turn).',
     '3. Confirmation that future work will align against Pod as the sole authority.',
   ];
 
@@ -169,14 +239,14 @@ export function buildPodAuthorityAlignmentEnvelope(
     symphonySkillUrl,
     xpodCliSkillUrl,
     prompt,
-  ].join('\n');
+  ].filter(Boolean).join('\n');
   const skillsChecksum = `sha256-${createHash('sha256').update(checksumSource).digest('hex').slice(0, 16)}`;
 
   return {
     prompt,
     authorityRoot,
-    roadmapUrl,
-    metaRulesUrl,
+    ...(roadmapUrl ? { roadmapUrl } : {}),
+    ...(metaRulesUrl ? { metaRulesUrl } : {}),
     agentsDocUrl,
     symphonySkillUrl,
     xpodCliSkillUrl,
@@ -252,6 +322,9 @@ export interface HostSessionSuperAgentServiceOptions {
   syncService: Pick<HostSessionSyncService, 'openPodDb' | 'ensureInitialized'>;
   dataPlane: Pick<HostSessionDataPlane, 'listSessions' | 'continueSession'>;
   now?: () => Date;
+  bindingsCacheTtlMs?: number;
+  bindingsCacheMaxEntries?: number;
+  bindingsReadTimeoutMs?: number;
 }
 
 export interface PromoteHostSessionOptions {
@@ -259,11 +332,56 @@ export interface PromoteHostSessionOptions {
   waitMs?: number;
   align?: boolean;
   mode?: ContinueMode;
+  controlRecordPath?: string;
+  projectPath?: string;
 }
 
 export interface HostSessionSuperAgentHttpResult {
   statusCode: number;
   payload: Record<string, unknown>;
+}
+
+interface CachedBindingsEntry {
+  ownerKey: string;
+  podKey: string;
+  records: HostSessionSuperAgentRecord[];
+  expiresAtMs: number;
+}
+
+function normalizeCachePart(raw: string | undefined): string {
+  if (!raw) return '';
+  const trimmed = raw.trim();
+  return trimmed ? trimmed.replace(/\/+$/u, '') : '';
+}
+
+function extractContextCacheParts(context: HostSessionSyncContext): {
+  ownerKey: string;
+  podKey: string;
+  cacheKey: string;
+} {
+  const ownerKey = isSolidAuth(context.auth) ? normalizeCachePart(context.auth.webId) : '';
+  const podKey = normalizeCachePart(
+    context.podUrl ?? (isSolidAuth(context.auth) ? (context.auth.requestedPodUrl ?? context.auth.authorizedPodUrl) : undefined),
+  );
+  return {
+    ownerKey,
+    podKey,
+    cacheKey: `${ownerKey}\0${podKey}`,
+  };
+}
+
+function cloneRecords(records: readonly HostSessionSuperAgentRecord[]): HostSessionSuperAgentRecord[] {
+  return records.map((record) => ({ ...record }));
+}
+
+function filterBindings(
+  records: readonly HostSessionSuperAgentRecord[],
+  includeDemoted: boolean,
+): HostSessionSuperAgentRecord[] {
+  const filtered = includeDemoted
+    ? records
+    : records.filter((item) => item.status === SuperAgentBindingStatus.PROMOTED);
+  return cloneRecords(filtered);
 }
 
 /**
@@ -276,11 +394,84 @@ export class HostSessionSuperAgentService {
   private readonly syncService: Pick<HostSessionSyncService, 'openPodDb' | 'ensureInitialized'>;
   private readonly dataPlane: Pick<HostSessionDataPlane, 'listSessions' | 'continueSession'>;
   private readonly now: () => Date;
+  private readonly bindingsCacheTtlMs: number;
+  private readonly bindingsCacheMaxEntries: number;
+  private readonly bindingsReadTimeoutMs: number;
+  private readonly bindingsCache = new Map<string, CachedBindingsEntry>();
+  private readonly inFlightReads = new Map<string, Promise<HostSessionSuperAgentRecord[]>>();
+  private cacheEpoch = 0;
 
   public constructor(options: HostSessionSuperAgentServiceOptions) {
     this.syncService = options.syncService;
     this.dataPlane = options.dataPlane;
     this.now = options.now ?? (() => new Date());
+    this.bindingsCacheTtlMs = Math.max(0, options.bindingsCacheTtlMs ?? DEFAULT_SUPERAGENT_BINDINGS_CACHE_TTL_MS);
+    this.bindingsCacheMaxEntries = Math.max(1, options.bindingsCacheMaxEntries ?? DEFAULT_SUPERAGENT_BINDINGS_CACHE_MAX_ENTRIES);
+    this.bindingsReadTimeoutMs = Math.max(0, options.bindingsReadTimeoutMs ?? DEFAULT_SUPERAGENT_BINDINGS_READ_TIMEOUT_MS);
+  }
+
+  public invalidateBindingsCache(
+    context: HostSessionSyncContext,
+    resolved?: { webId?: string; podUrl?: string },
+  ): void {
+    this.cacheEpoch += 1;
+    const { ownerKey, podKey } = extractContextCacheParts(context);
+    const ownerKeys = new Set([ownerKey, normalizeCachePart(resolved?.webId)].filter(Boolean));
+    const podKeys = new Set([podKey, normalizeCachePart(resolved?.podUrl)].filter(Boolean));
+
+    for (const [key, entry] of this.bindingsCache.entries()) {
+      if (
+        (entry.ownerKey && ownerKeys.has(entry.ownerKey))
+        || (entry.podKey && podKeys.has(entry.podKey))
+      ) {
+        this.bindingsCache.delete(key);
+      }
+    }
+    for (const key of this.inFlightReads.keys()) {
+      const [inFlightOwner = '', inFlightPod = ''] = key.split('\0');
+      if (
+        (inFlightOwner && ownerKeys.has(inFlightOwner))
+        || (inFlightPod && podKeys.has(inFlightPod))
+      ) {
+        this.inFlightReads.delete(key);
+      }
+    }
+  }
+
+  private getCachedBindings(cacheKey: string): HostSessionSuperAgentRecord[] | undefined {
+    if (this.bindingsCacheTtlMs <= 0) return undefined;
+    const entry = this.bindingsCache.get(cacheKey);
+    if (!entry) return undefined;
+    if (entry.expiresAtMs <= this.now().getTime()) {
+      this.bindingsCache.delete(cacheKey);
+      return undefined;
+    }
+    // Refresh insertion order for LRU-like eviction.
+    this.bindingsCache.delete(cacheKey);
+    this.bindingsCache.set(cacheKey, entry);
+    return entry.records;
+  }
+
+  private setCachedBindings(
+    cacheKey: string,
+    ownerKey: string,
+    podKey: string,
+    records: HostSessionSuperAgentRecord[],
+  ): void {
+    if (this.bindingsCacheTtlMs <= 0) return;
+    this.bindingsCache.delete(cacheKey);
+    const nowMs = this.now().getTime();
+    while (this.bindingsCache.size >= this.bindingsCacheMaxEntries) {
+      const oldestKey = this.bindingsCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.bindingsCache.delete(oldestKey);
+    }
+    this.bindingsCache.set(cacheKey, {
+      ownerKey,
+      podKey,
+      records,
+      expiresAtMs: nowMs + this.bindingsCacheTtlMs,
+    });
   }
 
   private async openInitializedDb(context: HostSessionSyncContext): Promise<{
@@ -293,19 +484,70 @@ export class HostSessionSuperAgentService {
     return { db, podUrl, webId };
   }
 
-  public async listBindings(
-    context: HostSessionSyncContext,
-    options: { includeDemoted?: boolean; failOpen?: boolean } = {},
-  ): Promise<HostSessionSuperAgentRecord[]> {
-    try {
-      const { db } = await this.openInitializedDb(context);
+  private async fetchBindingsWithCache(context: HostSessionSyncContext): Promise<HostSessionSuperAgentRecord[]> {
+    const { ownerKey, podKey, cacheKey } = extractContextCacheParts(context);
+    const cached = this.getCachedBindings(cacheKey);
+    if (cached) return cached;
+
+    if (this.bindingsCacheTtlMs > 0) {
+      const existingInFlight = this.inFlightReads.get(cacheKey);
+      if (existingInFlight) return existingInFlight;
+    }
+
+    const startEpoch = this.cacheEpoch;
+    const readPromise = (async () => {
+      const { db, podUrl, webId } = await this.openInitializedDb(context);
       const rows = await db.select().from(superAgentBindingResource).execute();
       const records = (Array.isArray(rows) ? rows : [])
         .map((row) => rowToRecord(row as Partial<SuperAgentBindingRow> & { id?: string }))
         .filter((item): item is HostSessionSuperAgentRecord => item !== null)
-        .filter((item) => options.includeDemoted === true || item.status === SuperAgentBindingStatus.PROMOTED)
         .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+      if (this.bindingsCacheTtlMs > 0 && this.cacheEpoch === startEpoch) {
+        const resolvedOwnerKey = normalizeCachePart(webId) || ownerKey;
+        const resolvedPodKey = normalizeCachePart(podUrl) || podKey;
+        this.setCachedBindings(cacheKey, resolvedOwnerKey, resolvedPodKey, records);
+      }
       return records;
+    })();
+
+    if (this.bindingsCacheTtlMs > 0) {
+      this.inFlightReads.set(cacheKey, readPromise);
+      readPromise.finally(() => {
+        if (this.inFlightReads.get(cacheKey) === readPromise) {
+          this.inFlightReads.delete(cacheKey);
+        }
+      }).catch(() => undefined);
+    }
+
+    return readPromise;
+  }
+
+  public async listBindings(
+    context: HostSessionSyncContext,
+    options: { includeDemoted?: boolean; failOpen?: boolean } = {},
+  ): Promise<HostSessionSuperAgentRecord[]> {
+    const includeDemoted = options.includeDemoted === true;
+    try {
+      const readPromise = this.fetchBindingsWithCache(context);
+      let records: HostSessionSuperAgentRecord[];
+      if (options.failOpen && this.bindingsReadTimeoutMs > 0) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const timeoutPromise = new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              reject(new Error(`SuperAgent binding list timed out after ${this.bindingsReadTimeoutMs}ms`));
+            }, this.bindingsReadTimeoutMs);
+            timer.unref?.();
+          });
+          readPromise.catch(() => undefined);
+          records = await Promise.race([readPromise, timeoutPromise]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } else {
+        records = await readPromise;
+      }
+      return filterBindings(records, includeDemoted);
     } catch (error) {
       if (options.failOpen) {
         logger.debug(`SuperAgent binding list failed open: ${redactShortError(error)}`);
@@ -384,6 +626,21 @@ export class HostSessionSuperAgentService {
       };
     }
 
+    let safeControlRecordPath: string | undefined;
+    let safeProjectPath: string | undefined;
+    try {
+      safeControlRecordPath = normalizeSafePodRelativePath(options.controlRecordPath, 'controlRecordPath');
+      safeProjectPath = normalizeSafePodRelativePath(options.projectPath, 'projectPath', { isContainer: true });
+    } catch (error) {
+      return {
+        statusCode: 400,
+        payload: {
+          error: 'invalid_control_path',
+          message: error instanceof Error ? error.message : 'Invalid Pod-relative path',
+        },
+      };
+    }
+
     const entry = await this.findCatalogEntry(context, sessionKey);
     if (!entry) {
       return {
@@ -405,7 +662,6 @@ export class HostSessionSuperAgentService {
     }
 
     const { db, podUrl, webId } = await this.openInitializedDb(context);
-    const resourceId = superAgentBindingResourceId(entry.sessionKey);
     const now = this.now();
     const envelope = buildPodAuthorityAlignmentEnvelope({
       podUrl,
@@ -416,20 +672,26 @@ export class HostSessionSuperAgentService {
       deviceId: entry.deviceId,
       title: entry.title,
       cwd: entry.cwd,
+      ...(safeControlRecordPath ? { controlRecordPath: safeControlRecordPath } : {}),
+      ...(safeProjectPath ? { projectPath: safeProjectPath } : {}),
     });
 
-    const baseValues: Record<string, unknown> = {
+    const buildBindingValues = (target: {
+      sessionKey: string;
+      nativeSessionId: string;
+      title?: string;
+    }): Record<string, unknown> => ({
       owner: webId,
-      sessionKey: entry.sessionKey,
+      sessionKey: target.sessionKey,
       harnessId: entry.harnessId,
       deviceId: entry.deviceId,
-      nativeSessionId: entry.nativeSessionId,
-      ...(entry.title ? { title: entry.title } : {}),
+      nativeSessionId: target.nativeSessionId,
+      ...(target.title ? { title: target.title } : {}),
       ...(entry.cwd ? { cwd: entry.cwd } : {}),
       role: SuperAgentBindingRole.SUPERAGENT,
       status: SuperAgentBindingStatus.PROMOTED,
       authorityRoot: envelope.authorityRoot,
-      roadmapUrl: envelope.roadmapUrl,
+      ...(envelope.roadmapUrl ? { roadmapUrl: envelope.roadmapUrl } : {}),
       agentsDocUrl: envelope.agentsDocUrl,
       skillsChecksum: envelope.skillsChecksum,
       alignmentStatus: SuperAgentAlignmentStatus.PENDING,
@@ -438,11 +700,16 @@ export class HostSessionSuperAgentService {
       demotedAt: null,
       createdAt: now,
       updatedAt: now,
-    };
-
-    let binding = await this.upsertBinding(db, resourceId, baseValues);
+    });
 
     if (options.align === false) {
+      const resourceId = superAgentBindingResourceId(entry.sessionKey);
+      const binding = await this.upsertBinding(db, resourceId, buildBindingValues({
+        sessionKey: entry.sessionKey,
+        nativeSessionId: entry.nativeSessionId,
+        title: entry.title,
+      }));
+      this.invalidateBindingsCache(context, { webId, podUrl });
       return {
         statusCode: 200,
         payload: {
@@ -462,6 +729,12 @@ export class HostSessionSuperAgentService {
     let alignmentError: string | undefined;
     let lastAlignedAt: Date | undefined;
     let alignmentPayload: Record<string, unknown>;
+    let targetSessionKey = entry.sessionKey;
+    let targetNativeSessionId = entry.nativeSessionId;
+    let targetTitle = entry.title;
+    let didFork = false;
+    let isQueued = false;
+    let continueHttpStatus = 500;
 
     try {
       const result = await this.dataPlane.continueSession(context, entry.sessionKey, {
@@ -470,10 +743,31 @@ export class HostSessionSuperAgentService {
         ...(options.model ? { model: options.model } : {}),
         ...(typeof options.waitMs === 'number' && Number.isFinite(options.waitMs) ? { waitMs: options.waitMs } : {}),
       });
-      const isQueued = result.statusCode === 202 || result.payload.queued === true || result.payload.delivery === 'queued';
+      continueHttpStatus = result.statusCode;
+      isQueued = result.statusCode === 202 || result.payload.queued === true || result.payload.delivery === 'queued';
       if (result.statusCode >= 200 && result.statusCode < 300) {
         alignmentStatus = isQueued ? SuperAgentAlignmentStatus.QUEUED : SuperAgentAlignmentStatus.ALIGNED;
         lastAlignedAt = this.now();
+
+        const rawNewNativeId = typeof result.payload.newNativeSessionId === 'string' && result.payload.newNativeSessionId.trim()
+          ? result.payload.newNativeSessionId.trim()
+          : undefined;
+        const rawForkedSessionKey = typeof result.payload.forkedThreadId === 'string' && result.payload.forkedThreadId.trim()
+          ? result.payload.forkedThreadId.trim()
+          : (typeof result.payload.threadId === 'string' && result.payload.threadId.trim() && result.payload.threadId.trim() !== entry.sessionKey
+            ? result.payload.threadId.trim()
+            : undefined);
+        const nativeChanged = Boolean(rawNewNativeId && rawNewNativeId !== entry.nativeSessionId);
+        const sessionKeyChanged = Boolean(rawForkedSessionKey && rawForkedSessionKey !== entry.sessionKey);
+        if (nativeChanged || sessionKeyChanged) {
+          didFork = true;
+          targetNativeSessionId = nativeChanged ? rawNewNativeId! : entry.nativeSessionId;
+          targetSessionKey = sessionKeyChanged
+            ? rawForkedSessionKey!
+            : deriveHostSessionCatalogKey(entry.deviceId, entry.harnessId, targetNativeSessionId);
+          targetTitle = entry.title.startsWith('[分支] ') ? entry.title : `[分支] ${entry.title}`;
+        }
+
         alignmentPayload = {
           status: alignmentStatus,
           httpStatus: result.statusCode,
@@ -503,14 +797,57 @@ export class HostSessionSuperAgentService {
       };
     }
 
+    // Never register a binding on the original session when mode === 'fork'.
+    if (mode === 'fork' && !didFork) {
+      if (isQueued && alignmentStatus === SuperAgentAlignmentStatus.QUEUED) {
+        return {
+          statusCode: continueHttpStatus === 202 ? 202 : 200,
+          payload: {
+            ok: true,
+            forkPending: true,
+            sourceSessionKey: entry.sessionKey,
+            alignment: alignmentPayload,
+          },
+        };
+      }
+      if (alignmentStatus === SuperAgentAlignmentStatus.FAILED) {
+        return {
+          statusCode: continueHttpStatus >= 400 && continueHttpStatus < 600 ? continueHttpStatus : 502,
+          payload: {
+            ok: false,
+            error: alignmentPayload.error ?? 'alignment_failed',
+            message: alignmentPayload.message ?? alignmentError ?? 'Fork promotion failed',
+            sourceSessionKey: entry.sessionKey,
+            alignment: alignmentPayload,
+          },
+        };
+      }
+      return {
+        statusCode: 502,
+        payload: {
+          ok: false,
+          error: 'fork_session_missing',
+          message: 'Fork promotion did not return a distinct forked session identifier.',
+          sourceSessionKey: entry.sessionKey,
+          alignment: alignmentPayload,
+        },
+      };
+    }
+
     const updatedAt = this.now();
-    binding = await this.upsertBinding(db, resourceId, {
-      ...baseValues,
+    const targetResourceId = superAgentBindingResourceId(targetSessionKey);
+    const binding = await this.upsertBinding(db, targetResourceId, {
+      ...buildBindingValues({
+        sessionKey: targetSessionKey,
+        nativeSessionId: targetNativeSessionId,
+        title: targetTitle,
+      }),
       alignmentStatus,
       alignmentError: alignmentError ?? null,
       ...(lastAlignedAt ? { lastAlignedAt } : {}),
       updatedAt,
     });
+    this.invalidateBindingsCache(context, { webId, podUrl });
 
     return {
       statusCode: 200,
@@ -518,6 +855,7 @@ export class HostSessionSuperAgentService {
         ok: alignmentStatus !== SuperAgentAlignmentStatus.FAILED,
         binding,
         superagent: toSuperAgentSummary(binding),
+        ...(didFork ? { sourceSessionKey: entry.sessionKey, forked: true } : {}),
         alignment: alignmentPayload,
       },
     };
@@ -535,7 +873,7 @@ export class HostSessionSuperAgentService {
       };
     }
 
-    const { db } = await this.openInitializedDb(context);
+    const { db, podUrl, webId } = await this.openInitializedDb(context);
     const resourceId = superAgentBindingResourceId(sessionKey);
     const existing = await db.findById(superAgentBindingResource, resourceId);
     if (!existing) {
@@ -552,6 +890,7 @@ export class HostSessionSuperAgentService {
       updatedAt: now,
     };
     await db.updateById(superAgentBindingResource, resourceId, updates);
+    this.invalidateBindingsCache(context, { webId, podUrl });
 
     const binding = rowToRecord({ ...existing, ...updates, id: resourceId });
     if (!binding) {

@@ -800,6 +800,12 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
         ...(typeof parsed.waitMs === 'number' && Number.isFinite(parsed.waitMs) ? { waitMs: parsed.waitMs } : {}),
         ...(typeof parsed.align === 'boolean' ? { align: parsed.align } : {}),
         ...(mode ? { mode } : {}),
+        ...(typeof parsed.controlRecordPath === 'string' && parsed.controlRecordPath.trim()
+          ? { controlRecordPath: parsed.controlRecordPath.trim() }
+          : {}),
+        ...(typeof parsed.projectPath === 'string' && parsed.projectPath.trim()
+          ? { projectPath: parsed.projectPath.trim() }
+          : {}),
       });
     }));
 
