@@ -1,9 +1,10 @@
 import { test, expect } from 'vitest';
 import { mkdtemp, mkdir, writeFile as writeRaw, appendFile, rename } from 'node:fs/promises';
 import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 import { readCodexHistoryPage } from '../src/host-sessions/scanners/codex-history.js';
 const writeFile = (path: string, data: string) => writeRaw(path, JSON.stringify({ type: 'session_meta', payload: { id: 's' } }) + '\n' + data);
-const base = process.env.TMPDIR!;
+const base = tmpdir();
 const line = (i: number) => JSON.stringify({ timestamp: '2027-01-01T00:00:00Z', type: 'response_item', payload: { type: 'message', role: i % 2 ? 'assistant' : 'user', content: [{ type: i % 2 ? 'output_text' : 'input_text', text: `消息 ${i}` }] } }) + '\n';
 test('pages 260 messages and appends without duplicates', async () => {
   const d = await mkdtemp(join(base, 'history-')), f = join(d, 'rollout.jsonl');
