@@ -378,6 +378,19 @@ describe('MatrixInviteHandler', () => {
       `join:${bob}:${expectedBinding.roomContainer}`,
     ]);
 
+    // Coming back with an assistant: the link allows it and only Bob can wake it, so nobody approves it again.
+    const brought = createResponse();
+    await routes['POST /api/matrix/invites/:token/redeem'].handler(
+      createRequest(`/api/matrix/invites/${encodeURIComponent(mintedBody.token)}/redeem`,
+        { bringSuperAgent: { agentUri: 'https://pods.example/bob/agents/linx#this', displayName: 'Bob LinX' } }, bob),
+      brought.response,
+      { token: encodeURIComponent(mintedBody.token) },
+    );
+    expect(brought.body()).toMatchObject({ status: 'joined', superAgent: { status: 'joined' } });
+    expect(store.setState).toHaveBeenCalledWith(roomId, 'co.undefineds.agents', bobMxid,
+      { agents: [{ agent: 'https://pods.example/bob/agents/linx#this', displayName: 'Bob LinX' }] },
+      expect.objectContaining({ webId: bob, podUrl: bobPod, roomStorage: alicePod }));
+
     // Idempotent retry does not consume another slot or re-invoke grantRoomMemberAccess.
     const retry = createResponse();
     await routes['POST /api/matrix/invites/:token/redeem'].handler(

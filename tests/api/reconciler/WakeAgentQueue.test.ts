@@ -8,6 +8,18 @@ function leaseRef(job: SharedWakeAgentJob) {
   return { thread: job.thread, agent: job.agent, id: job.id, owner: job.leaseOwner!, fencingToken: job.fencingToken! };
 }
 function contracts(make: () => WakeAgentQueue) {
+  it('keeps what a runtime should look at until it is withdrawn, and only for its executor', async () => {
+    const queue = make();
+    const work = { roomId: '!a:example', agent: 'https://pod/agent', thread: 'https://pod/room#thread' };
+    await queue.announce('https://id/bob#me', work);
+    await queue.announce('https://id/bob#me', { ...work });
+    await queue.announce('https://id/bob#me', { ...work, roomId: '!b:example' });
+    expect(await queue.announced('https://id/alice#me')).toEqual([]);
+    expect(await queue.announced('https://id/bob#me')).toHaveLength(2);
+    await queue.withdraw('https://id/bob#me', work);
+    expect(await queue.announced('https://id/bob#me')).toEqual([{ ...work, roomId: '!b:example' }]);
+    await queue.close?.();
+  });
   it('atomically deduplicates parallel enqueue and serializes lane claims', async () => {
     const queue = make();
     try {
