@@ -451,6 +451,9 @@ export class CloudBrokerRelayTransport implements HostRpcTransport {
     }
 
     if (settled.status === 'completed') {
+      if (op === 'read_messages' && reqObj.page !== undefined) {
+        this.broker.clearReadMessagesResult(queued.jobId);
+      }
       return {
         ...(settled.result ?? {}),
         jobId: settled.jobId,
@@ -470,11 +473,11 @@ export class CloudBrokerRelayTransport implements HostRpcTransport {
 
     if (settled.status === 'failed') {
       const errorCode = typeof settled.result?.error === 'string' && (
-        settled.result.error === 'invalid_request' || settled.result.error === 'create_unsupported'
+        ['invalid_request','create_unsupported','unsupported_pagination','cursor_invalid','history_unavailable','scan_limit_exceeded'].includes(settled.result.error)
       )
         ? settled.result.error
         : 'execution_failed';
-      const statusCode = errorCode === 'invalid_request' || errorCode === 'create_unsupported' ? 400 : 502;
+      const statusCode = errorCode === 'invalid_request' || errorCode === 'create_unsupported' ? 400 : errorCode === 'execution_failed' ? 502 : 409;
       throw new HostRpcDomainError(
         statusCode,
         errorCode,

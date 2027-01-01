@@ -1,6 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import {
   createDefaultContinuationRegistry,
+  HistoryPageError,
+  parsePageObject,
+  requirePageInfo,
+  validatePageResult,
+  type HistoryPage,
+  type HistoryPageInfo,
   sanitizeMessageActivities,
   validateModelName,
   type ContinueMode,
@@ -37,6 +43,7 @@ export interface HostSessionMessagePageItem {
 }
 
 export interface HostSessionReadMessagesResult {
+  pageInfo?: HistoryPageInfo;
   sessionKey: string;
   harnessId: string;
   harnessName: string;
@@ -299,7 +306,7 @@ export class HostSessionDataPlane {
   public async readMessages(
     context: HostSessionSyncContext,
     sessionKey: string,
-    query: { afterCursor?: string; limit?: number } = {},
+    query: { afterCursor?: string; page?: HistoryPage; limit?: number } = {},
   ): Promise<HostSessionDataPlaneHttpResult> {
     const { ownerWebId } = requireOwner(context);
     const cleanKey = sessionKey.trim();
@@ -316,6 +323,7 @@ export class HostSessionDataPlane {
       ? Math.max(1, Math.min(MAX_READ_MESSAGES_LIMIT, Math.floor(rawLimit)))
       : DEFAULT_READ_MESSAGES_LIMIT;
     const afterCursor = query.afterCursor?.trim() || undefined;
+    const page = query.page !== undefined ? parsePageObject(query.page, query.afterCursor) : undefined;
 
     try {
       const routed = await this.router.invoke<Record<string, unknown>, {
@@ -323,6 +331,7 @@ export class HostSessionDataPlane {
         nextCursor?: string | null;
         hasMore?: boolean;
         deviceOnline?: boolean;
+        pageInfo?: HistoryPageInfo;
       }>(
         {
           ownerWebId,
@@ -342,12 +351,24 @@ export class HostSessionDataPlane {
           hostId: entry.hostId,
           ...(entry.sourcePath ? { sourcePath: entry.sourcePath } : {}),
           ...(afterCursor ? { afterCursor } : {}),
+          ...(page ? { page } : {}),
           limit,
         },
         { timeoutMs: this.defaultReadTimeoutMs },
       );
 
+      if (page && (!routed.result || typeof routed.result !== 'object')) {
+        throw new HistoryPageError('unsupported_pagination');
+      }
+      const pageInfo = page ? requirePageInfo(routed.result.pageInfo) : undefined;
+      if (page && !Array.isArray(routed.result.messages)) {
+        throw new HistoryPageError('unsupported_pagination');
+      }
       const rawMessages = Array.isArray(routed.result.messages) ? routed.result.messages : [];
+      if (page && pageInfo) {
+        if (rawMessages.length > limit) throw new HistoryPageError('history_unavailable');
+        validatePageResult(page, pageInfo, rawMessages.length);
+      }
       const messages: HostSessionMessagePageItem[] = rawMessages.map((msg) => {
         const { activities: rawActivities, ...rest } = msg;
         const activities = sanitizeMessageActivities(rawActivities);
@@ -367,9 +388,11 @@ export class HostSessionDataPlane {
         hasMore: Boolean(routed.result.hasMore),
         deviceOnline: routed.result.deviceOnline ?? this.router.isDeviceOnline(entry.deviceId),
         transportId: routed.transportId,
+        ...(pageInfo ? { pageInfo } : {}),
       };
       return { statusCode: 200, payload: result as unknown as Record<string, unknown> };
     } catch (error) {
+      if (error instanceof HistoryPageError) return { statusCode: 409, payload: { error: error.code } };
       if (error instanceof HostRpcUnreachableError) {
         return {
           statusCode: 503,

@@ -193,6 +193,7 @@ export class HostDirectHttpServer {
     this.now = options.now ?? (() => Date.now());
     this.onLog = options.onLog;
     this.executorOptions = {
+      deviceId: this.deviceId,
       scannerRegistry: options.scannerRegistry,
       continuationRegistry: options.continuationRegistry,
       queue: options.queue,

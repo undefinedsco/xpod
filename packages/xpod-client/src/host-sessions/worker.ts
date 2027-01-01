@@ -15,6 +15,7 @@ import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
 import { sanitizeMessageActivities } from './scanners/activity-utils.js';
 import type { HostHarnessSessionMessage } from './types.js';
+import { HistoryPageError, historyErrorCode, parsePageObject, requirePageInfo, validatePageResult, type HistoryPage, type HistoryPageInfo } from './history-protocol.js';
 import { HostDirectHttpServer } from './direct-http-server.js';
 import {
   HostWebRtcPeerManager,
@@ -53,6 +54,7 @@ export interface ReadMessagesJobRequest {
   hostId: string;
   sourcePath?: string;
   afterCursor?: string;
+  page?: HistoryPage;
   limit?: number;
 }
 
@@ -81,6 +83,7 @@ export interface ClaimedContinuationJob {
     model?: string;
     sourcePath?: string;
     afterCursor?: string;
+    page?: HistoryPage;
     limit?: number;
     signalId?: string;
     offer?: WebRtcSessionDescriptionPayload;
@@ -238,6 +241,7 @@ export interface ExecuteReadMessagesJobResult {
   messages: HostHarnessSessionMessage[];
   nextCursor: string | null;
   hasMore: boolean;
+  pageInfo?: HistoryPageInfo;
 }
 
 /**
@@ -245,11 +249,46 @@ export interface ExecuteReadMessagesJobResult {
  * logs, slicing by cursor and redacting secrets locally before bytes leave the host.
  */
 export async function executeReadMessagesJob(
-  request: Pick<ReadMessagesJobRequest, 'harnessId' | 'nativeSessionId' | 'afterCursor' | 'limit'>,
+  request: Pick<ReadMessagesJobRequest, 'harnessId' | 'nativeSessionId' | 'afterCursor' | 'page' | 'limit'> & { deviceId?: string },
   options: { scannerRegistry?: HostHarnessScannerRegistry; homeDir?: string } = {},
 ): Promise<ExecuteReadMessagesJobResult> {
   const scannerRegistry = options.scannerRegistry ?? createDefaultScannerRegistry();
   const limit = Math.max(1, Math.min(200, Math.floor(request.limit ?? 50)));
+  if (request.page !== undefined) {
+    if (request.limit !== undefined && (!Number.isInteger(request.limit) || request.limit < 1 || request.limit > 200)) {
+      throw new HistoryPageError('invalid_request');
+    }
+    const page = parsePageObject(request.page, request.afterCursor);
+    if (typeof request.deviceId !== 'string' || !request.deviceId.trim()) {
+      throw new HistoryPageError('invalid_request');
+    }
+    const scanner = scannerRegistry.get(request.harnessId);
+    if (!scanner?.readMessagePage) throw new HistoryPageError('unsupported_pagination');
+    const result = await scanner.readMessagePage({
+      deviceId: request.deviceId,
+      nativeSessionId: request.nativeSessionId,
+      homeDir: options.homeDir,
+      page,
+      limit,
+    });
+    const pageInfo = requirePageInfo(result.pageInfo);
+    if (!Array.isArray(result.messages) || result.messages.length > limit) {
+      throw new HistoryPageError('history_unavailable');
+    }
+    validatePageResult(page, pageInfo, result.messages.length);
+    const messages = result.messages.map((msg) => {
+      const activities = sanitizeMessageActivities(msg.activities);
+      return {
+        key: msg.key,
+        role: msg.role,
+        content: redactSecrets(msg.content),
+        createdAt: msg.createdAt,
+        ...(msg.senderName ? { senderName: redactSecrets(msg.senderName) } : {}),
+        ...(activities ? { activities } : {}),
+      };
+    });
+    return { messages, nextCursor: null, hasMore: false, pageInfo };
+  }
   const sessions = await scannerRegistry.scan({
     homeDir: options.homeDir,
     harnessIds: [ request.harnessId ],
@@ -369,6 +408,7 @@ export async function runHostSessionContinueWorkerLoop(
   const ensurePeerManager = (): HostWebRtcPeerManager => {
     if (!peerManager) {
       peerManager = new HostWebRtcPeerManager({
+        deviceId,
         scannerRegistry: options.scannerRegistry,
         continuationRegistry: registry,
         queue: continuationQueue,
@@ -457,7 +497,7 @@ export async function runHostSessionContinueWorkerLoop(
 
     let outcome:
       | { ok: true; replyText: string; cwd?: string; newNativeSessionId?: string; model?: string; queued?: boolean; queuedMessageId?: string }
-      | { ok: true; messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
+      | { ok: true; messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean; pageInfo?: HistoryPageInfo }
       | { ok: true; answer: WebRtcSessionDescriptionPayload }
       | {
         ok: false;
@@ -467,7 +507,7 @@ export async function runHostSessionContinueWorkerLoop(
         suggestion: 'fork_or_wait';
         capabilities: HostSessionActionCapabilities;
       }
-      | { ok: false; code: 'execution_failed' | 'invalid_request' | 'create_unsupported'; message: string };
+      | { ok: false; code: 'execution_failed' | 'invalid_request' | 'create_unsupported' | 'unsupported_pagination' | 'cursor_invalid' | 'history_unavailable' | 'scan_limit_exceeded'; message: string };
 
     try {
       if (op === 'webrtc_offer') {
@@ -521,11 +561,14 @@ export async function runHostSessionContinueWorkerLoop(
           };
         }
       } else if (op === 'read_messages') {
+        if (req.page !== undefined && req.deviceId !== deviceId) throw new HistoryPageError('invalid_request');
         const page = await executeReadMessagesJob(
           {
             harnessId: req.harnessId,
             nativeSessionId: req.nativeSessionId,
+            deviceId,
             afterCursor: req.afterCursor,
+            page: req.page,
             limit: req.limit,
           },
           { scannerRegistry: options.scannerRegistry, homeDir: options.homeDir },
@@ -535,6 +578,7 @@ export async function runHostSessionContinueWorkerLoop(
           messages: page.messages,
           nextCursor: page.nextCursor,
           hasMore: page.hasMore,
+          ...(page.pageInfo ? { pageInfo: page.pageInfo } : {}),
         };
       } else {
         const execResult = await executeContinuation({
@@ -592,8 +636,8 @@ export async function runHostSessionContinueWorkerLoop(
     } catch (error) {
       outcome = {
         ok: false,
-        code: 'execution_failed',
-        message: redactSecrets(error instanceof Error ? error.message : String(error)),
+        code: historyErrorCode(error) ?? 'execution_failed',
+        message: historyErrorCode(error) ?? 'execution_failed',
       };
     }
 

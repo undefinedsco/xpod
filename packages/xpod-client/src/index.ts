@@ -13,3 +13,14 @@ export * from './agent-gateway.js';
 export * from './superagent-control-contract.js';
 export * from './local-setup.js';
 export * from './host-sessions/index.js';
+
+export {
+  HistoryPageError,
+  historyErrorCode,
+  parsePage,
+  parsePageObject,
+  requirePageInfo,
+  validatePageResult,
+  type HistoryPage,
+  type HistoryPageInfo,
+} from './host-sessions/history-protocol.js';
