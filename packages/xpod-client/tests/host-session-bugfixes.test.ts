@@ -123,7 +123,7 @@ describe('host-session mobile handoff bug fixes', () => {
   it('falls back from native-resume to native-queue when an idle-looking session hits a thread-store conflict', async () => {
     const adapter = new CodexContinuationAdapter({
       isAppServerRunning: () => true,
-      probeQueueResume: () => true,
+      supportsQueueResume: () => true,
     });
     const registry = new HostHarnessContinuationRegistry();
     registry.register(adapter);
@@ -171,7 +171,7 @@ describe('host-session mobile handoff bug fixes', () => {
   it('preserves the original native-resume error and command when the queue fallback throws', async () => {
     const adapter = new CodexContinuationAdapter({
       isAppServerRunning: () => true,
-      probeQueueResume: () => true,
+      supportsQueueResume: () => true,
     });
     const registry = new HostHarnessContinuationRegistry();
     registry.register(adapter);
