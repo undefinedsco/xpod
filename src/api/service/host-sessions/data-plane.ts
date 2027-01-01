@@ -26,6 +26,7 @@ import {
   type HostSessionCatalogFilter,
   type HostSessionCatalogHarnessEntry,
   type HostSessionCatalogStore,
+  type HostSessionCatalogPageRequest,
 } from './catalog';
 import {
   HostRpcDomainError,
@@ -281,22 +282,26 @@ export class HostSessionDataPlane {
   public async listSessions(
     context: HostSessionSyncContext,
     filter?: HostSessionCatalogFilter,
+    page?: Omit<HostSessionCatalogPageRequest, 'podUrl'>,
   ): Promise<{
     podUrl: string;
+    catalogPage?: { version: 1; nextCursor: string | null; hasOlder: boolean };
     storage: 'catalog';
     harnesses: HostSessionHarnessCapability[];
     sessions: Array<HostSessionCatalogEntry & { deviceOnline: boolean }>;
   }> {
     const { ownerWebId, podUrl } = requireOwner(context);
-    const [entries, discoveredHarnesses] = await Promise.all([
-      this.catalog.list(ownerWebId, filter),
+    if (page && !this.catalog.listPage) throw Object.assign(new Error('unsupported_pagination'), { statusCode: 400 });
+    const [catalogResult, discoveredHarnesses] = await Promise.all([
+      page ? this.catalog.listPage!(ownerWebId, filter ?? {}, { ...page, podUrl }) : this.catalog.list(ownerWebId, filter),
       this.catalog.listHarnesses ? this.catalog.listHarnesses(ownerWebId, filter?.device) : Promise.resolve([]),
     ]);
     return {
       podUrl,
       storage: 'catalog',
+      ...(Array.isArray(catalogResult) ? {} : { catalogPage: catalogResult.pageInfo }),
       harnesses: this.mergeHarnessCapabilities(discoveredHarnesses),
-      sessions: entries.map((entry) => ({
+      sessions: (Array.isArray(catalogResult) ? catalogResult : catalogResult.sessions).map((entry) => ({
         ...entry,
         deviceOnline: this.router.isDeviceOnline(entry.deviceId),
       })),

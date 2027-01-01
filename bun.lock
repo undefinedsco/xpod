@@ -362,7 +362,7 @@
     },
     "packages/xpod-cli": {
       "name": "@undefineds.co/xpod-cli",
-      "version": "0.1.0-preview.25",
+      "version": "0.1.0-preview.26",
       "bin": {
         "xpod": "./dist/bin/xpod",
       },
@@ -392,7 +392,7 @@
     },
     "packages/xpod-client": {
       "name": "@undefineds.co/xpod-client",
-      "version": "0.1.0-preview.17",
+      "version": "0.1.0-preview.18",
       "devDependencies": {
         "@inrupt/solid-client-authn-node": "^3.1.1",
         "@types/node": "^24.10.1",

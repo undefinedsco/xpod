@@ -278,8 +278,20 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
     const device = url.searchParams.get('device') ?? undefined;
     const rawLimit = url.searchParams.get('limit');
     const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+    const mode = url.searchParams.get('page');
+    const cursor = url.searchParams.get('cursor');
+    if (url.searchParams.getAll('page').length > 1 || url.searchParams.getAll('cursor').length > 1 ||
+        (mode !== null && mode !== 'latest' && mode !== 'before') ||
+        (mode === null && cursor !== null) || (mode === 'latest' && cursor !== null) ||
+        (mode === 'before' && !cursor) ||
+        (mode !== null && rawLimit !== null && (!/^[1-9]\d*$/.test(rawLimit) || Number(rawLimit) > 200))) {
+      throw Object.assign(new Error('invalid_pagination'), { statusCode: 400 });
+    }
     if (options.dataPlane) {
-      const result = await options.dataPlane.listSessions(context, { harness, host, device, limit });
+      const page: { mode: 'latest' | 'before'; cursor?: string; limit?: number } | undefined = mode === 'latest' || mode === 'before'
+        ? { mode, ...(cursor ? { cursor } : {}), limit }
+        : undefined;
+      const result = await options.dataPlane.listSessions(context, { harness, host, device, limit }, page);
       const broker = options.broker;
       const directEndpoints = options.directEndpoints;
       const ownerWebId = isSolidAuth(context.auth) ? context.auth.webId : undefined;
@@ -301,6 +313,7 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
         },
       };
     }
+    if (mode) throw Object.assign(new Error('unsupported_pagination'), { statusCode: 400 });
     if (!options.service) {
       throw Object.assign(new Error('Host session sync service is not configured'), { statusCode: 503 });
     }
