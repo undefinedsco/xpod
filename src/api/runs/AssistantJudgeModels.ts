@@ -3,11 +3,12 @@ import {
   JudgeModelError,
   type DecisionJudgeModels,
   type JudgeCandidate,
-  type JudgeDecisionResponse,
   type JudgeMessage,
   type JudgeModels,
   type JudgeProblem,
 } from './ApprovalJudge';
+import { parseDecisionUpstreamResponse, serializeDecisionUpstreamBody } from '../ai-gateway/decisions/DecisionsWireAdapter';
+import type { DecisionRequest } from '../ai-gateway/decisions/types';
 import type { GatewayProtocol } from '../ai-gateway/types';
 import type { AgentWorkerLogin } from './AgentWorkerPodAccess';
 
@@ -108,16 +109,10 @@ export function createAssistantJudgeModels({
 }
 
 /**
- * Resolves judge candidates through the Pod's own Gateway with this device's login.
- *
- * Strict priority order:
- * 1. Owner's explicit BYOK `decisionModel` (via `POST /v1/decisions`)
- * 2. Platform free default `linx-decision` (via `POST /v1/decisions`)
- * 3. Any other connected BYOK model advertising `decisions` protocol (via `POST /v1/decisions`)
- * 4. ONLY when zero real decision models exist AND the owner explicitly selected an
- *    assistant model -> fall back to `/v1/chat/completions` (`substitute: true`).
- *
- * Never substitutes an arbitrary or Flash generative model.
+ * What approvals are judged with, through the Pod's own Gateway: the decision
+ * model the owner chose, the one the platform offers, and any other the owner
+ * connected. After them come the chat models of `createAssistantJudgeModels`, so
+ * that a decision model that is unsure or down never hands everything to the owner.
  */
 export function createDecisionJudgeModels({
   login,
@@ -137,8 +132,9 @@ export function createDecisionJudgeModels({
       const candidates: JudgeCandidate[] = [];
       const seen = new Set<string>();
       const push = (wireId: string, kind: JudgeCandidate['kind']): void => {
-        if (!wireId || seen.has(wireId)) return;
-        seen.add(wireId);
+        // A model that decides and chats is asked both ways.
+        if (!wireId || seen.has(`${kind}:${wireId}`)) return;
+        seen.add(`${kind}:${wireId}`);
         candidates.push({ model: wireId, kind });
       };
 
@@ -165,27 +161,24 @@ export function createDecisionJudgeModels({
         }
       }
 
-      // 4. Only when zero real decision models exist AND owner explicitly selected an assistant model.
-      if (candidates.length === 0 && chosenAssistant) {
-        const matchedAssistant = findListedModel(models, chosenAssistant);
-        if (matchedAssistant) {
-          push(wireIdOf(matchedAssistant), 'chat');
-        }
+      // 4. The chat models, the assistant's own first.
+      const chat = models.filter(isChatCapableForAssistant);
+      const own = chosenAssistant && findListedModel(chat, chosenAssistant);
+      for (const entry of [ ...(own ? [ own ] : []), ...chat ]) {
+        push(entry.id, 'chat');
       }
 
       if (candidates.length === 0) throw new JudgeModelError('unreachable');
       return candidates;
     },
     async decide(model, input, signal) {
-      const body = await call('decisions', {
-        method: 'POST',
-        signal,
-        body: JSON.stringify({ model, input: input.input, questions: input.questions }),
-      }) as JudgeDecisionResponse;
-      if (!body || !Array.isArray(body.answers) || body.answers.length === 0) {
+      const request: DecisionRequest = { model, input: input.input, questions: [ ...input.questions ] };
+      const body = await call('decisions', { method: 'POST', signal, body: JSON.stringify(serializeDecisionUpstreamBody(request, 'decisions')) });
+      try {
+        return parseDecisionUpstreamResponse(body, request);
+      } catch {
         throw new JudgeModelError('unusable-answer');
       }
-      return body;
     },
     ask: createChatAsk(call),
   };

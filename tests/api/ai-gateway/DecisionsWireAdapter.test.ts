@@ -5,6 +5,7 @@ import {
   MAX_DECISION_QUESTIONS,
   parseDecisionRequest,
   parseDecisionUpstreamResponse,
+  serializeDecisionResponse,
   serializeDecisionUpstreamBody,
 } from '../../../src/api/ai-gateway/decisions';
 
@@ -32,147 +33,126 @@ describe('DecisionsWireAdapter', () => {
       .toBe('https://api.openai.com/v1/DECISIONS');
   });
 
-  it('parses and normalizes canonical requests accepting state and predicate aliases', () => {
-    const req = parseDecisionRequest({
-      model: 'linx-decision',
-      state: { action: 'install' },
-      questions: [
-        { id: 'esc', type: 'predicate', instructions: 'Escalate?' },
-        { id: 'lean', type: 'choice', instructions: 'Lean?', options: ['approved', 'rejected'] },
-        { id: 'risk', type: 'score', instructions: 'Risk?', min: 0, max: 10 },
-      ],
+  /** The example of the OpenAI and LiteLLM documentation: https://docs.litellm.ai/docs/decisions */
+  const openAiRequest = {
+    model: 'luna',
+    input: [ { type: 'message', role: 'user', content: [ { type: 'input_text', text: 'I was charged twice and want a refund today.' } ] } ],
+    questions: [
+      { type: 'predicate', name: 'is_refund_request', instructions: 'Is the customer asking for a refund?' },
+      { type: 'choice', name: 'needs_human', instructions: 'Should a human agent take over?',
+        choices: [ { value: true, description: 'billing dispute that needs a person' }, { value: false } ] },
+      { type: 'score', name: 'frustration', instructions: 'How frustrated is the customer?',
+        levels: [ { label: 'calm' }, { label: 'mildly annoyed' }, { label: 'angry', description: 'uses hostile language' } ] },
+    ],
+  };
+  const openAiAnswers = [
+    { type: 'predicate', name: 'is_refund_request', probability: 1 },
+    { type: 'choice', name: 'needs_human', choice: true, confidence: 0.98,
+      probabilities: [ { value: true, probability: 0.99 }, { value: false, probability: 0.01 } ] },
+    { type: 'score', name: 'frustration', score: 0.74, confidence: 0.61,
+      probabilities: [ { value: 0, label: 'calm', probability: 0.26 }, { value: 1, label: 'mildly annoyed', probability: 0.74 }, { value: 2, label: 'angry', probability: 0 } ] },
+  ];
+
+  it('passes an OpenAI request and its answers through unchanged', () => {
+    const request = parseDecisionRequest(openAiRequest);
+    expect(serializeDecisionUpstreamBody(request, 'decisions', 'gpt-6-luna')).toEqual({ ...openAiRequest, model: 'gpt-6-luna' });
+    const response = parseDecisionUpstreamResponse({
+      model: 'gpt-6-luna', answers: openAiAnswers, usage: { input_tokens: 401, output_tokens: 0, total_tokens: 401 },
+    }, request, { model: 'luna', responseId: 'dec_1' });
+    expect(serializeDecisionResponse(response)).toEqual({
+      id: 'dec_1', model: 'luna', answers: openAiAnswers, usage: { input_tokens: 401, output_tokens: 0, total_tokens: 401 },
     });
-    expect(req.model).toBe('linx-decision');
-    expect(req.input).toEqual({ action: 'install' });
-    expect(req.questions[0].type).toBe('noul');
-    expect(req.questions[1].type).toBe('choice');
-    expect(req.questions[2].type).toBe('score');
   });
 
-  it('rejects invalid requests cleanly with 400 invalid_request', () => {
-    const badPayloads: unknown[] = [
+  it('asks a System One model the same and answers in the OpenAI format', () => {
+    const request = parseDecisionRequest(openAiRequest);
+    expect(serializeDecisionUpstreamBody(request, 'systemone', 'decision-model')).toEqual({
+      model: 'decision-model',
+      state: 'I was charged twice and want a refund today.',
+      questions: {
+        is_refund_request: { type: 'noul', instructions: 'Is the customer asking for a refund?' },
+        needs_human: { type: 'choice', instructions: 'Should a human agent take over?', criteria: { true: 'billing dispute that needs a person', false: 'false' } },
+        frustration: { type: 'score', instructions: 'How frustrated is the customer?', criteria: [ 'calm', 'mildly annoyed', 'angry: uses hostile language' ] },
+      },
+    });
+    const response = parseDecisionUpstreamResponse({
+      model: 'jev-1.13.0',
+      answers: {
+        is_refund_request: { type: 'noul', noul: 1 },
+        needs_human: { type: 'choice', choice: 'true', confidence: 0.98, probabilities: { true: 0.99, false: 0.01 } },
+        frustration: { type: 'score', score: 0.74, confidence: 0.61, legend: { 0: 'calm', 1: 'mildly annoyed', 2: 'angry' }, probabilities: { 0: 0.26, 1: 0.74, 2: 0 } },
+      },
+      usage: { input_tokens: 391, output_tokens: 67 },
+    }, request);
+    expect(serializeDecisionResponse(response)).toMatchObject({ answers: openAiAnswers, usage: { input_tokens: 391, output_tokens: 67, total_tokens: 458 } });
+  });
+
+  it('sends structured evidence and what yes and no mean in the form each format has for them', () => {
+    const request = {
+      model: 'm', input: { goal: 'ship' },
+      questions: [ { id: 'ask', type: 'predicate' as const, instructions: 'Ask the owner?', criteria: { yes: 'They should decide.', no: 'Go on.' } } ],
+    };
+    expect(serializeDecisionUpstreamBody(request, 'decisions')).toEqual({
+      model: 'm', input: '{"goal":"ship"}',
+      questions: [ { type: 'predicate', name: 'ask', instructions: 'Ask the owner?\nYes: They should decide.\nNo: Go on.' } ],
+    });
+    expect(serializeDecisionUpstreamBody(request, 'systemone')).toEqual({
+      model: 'm', state: { goal: 'ship' },
+      questions: { ask: { type: 'noul', instructions: 'Ask the owner?', criteria: { true: 'They should decide.', false: 'Go on.' } } },
+    });
+  });
+
+  it('finds the answer of a question without a name by its position, and passes a refusal on', () => {
+    const request = parseDecisionRequest({ model: 'm', input: 'x', questions: [
+      { type: 'predicate', instructions: 'a?' }, { type: 'predicate', instructions: 'b?' },
+    ] });
+    const { answers } = parseDecisionUpstreamResponse({ answers: [ { type: 'refusal' }, { type: 'predicate', probability: 0.2 } ] }, request);
+    expect(answers).toEqual([ { id: 'question_1', type: 'refusal' }, { id: 'question_2', type: 'predicate', probability: 0.2 } ]);
+  });
+
+  it('refuses images for a model that reads text only', () => {
+    const request = parseDecisionRequest({ ...openAiRequest, input: [ { type: 'message', role: 'user', content: [ { type: 'input_image', image_url: 'https://x.example/a.png' } ] } ] });
+    expect(() => serializeDecisionUpstreamBody(request, 'systemone')).toThrow('text input only');
+  });
+
+  it('rejects invalid requests with 400 invalid_request', () => {
+    const ok = { type: 'predicate', name: 'q', instructions: 'ok?' };
+    for (const payload of [
       null,
-      { input: 'x', questions: [{ id: 'q', type: 'noul', instructions: 'ok?' }] },
-      { model: 'm', questions: [{ id: 'q', type: 'noul', instructions: 'ok?' }] },
-      { model: 'm', input: '   ', questions: [{ id: 'q', type: 'noul', instructions: 'ok?' }] },
+      { input: 'x', questions: [ ok ] },
+      { model: 'm', questions: [ ok ] },
+      { model: 'm', input: '   ', questions: [ ok ] },
+      { model: 'm', input: { any: 'object' }, questions: [ ok ] },
       { model: 'm', input: 'x', questions: [] },
-      {
-        model: 'm',
-        input: 'x',
-        questions: Array.from({ length: MAX_DECISION_QUESTIONS + 1 }, (_, i) => ({
-          id: `q${i}`,
-          type: 'noul',
-          instructions: 'ok?',
-        })),
-      },
-      { model: 'm', input: 'x', questions: [{ id: 'q', type: 'choice', instructions: 'pick', options: ['only-one'] }] },
-      { model: 'm', input: 'x', questions: [{ id: 'q', type: 'score', instructions: 'rate' }] },
-      { model: 'm', input: 'x', questions: [{ id: 'q', type: 'score', instructions: 'rate', min: 5, max: 5 }] },
-      {
-        model: 'm',
-        input: 'x',
-        questions: [
-          { id: 'dup', type: 'noul', instructions: 'a?' },
-          { id: 'dup', type: 'noul', instructions: 'b?' },
-        ],
-      },
-    ];
-    for (const payload of badPayloads) {
+      { model: 'm', input: 'x', questions: Array.from({ length: MAX_DECISION_QUESTIONS + 1 }, (_, i) => ({ ...ok, name: `q${i}` })) },
+      { model: 'm', input: 'x', questions: [ { ...ok, type: 'noul' } ] },
+      { model: 'm', input: 'x', questions: [ { ...ok, type: 'choice', choices: [ { value: 'only-one' } ] } ] },
+      { model: 'm', input: 'x', questions: [ { ...ok, type: 'choice', choices: [ { value: 'same' }, { value: 'same' } ] } ] },
+      { model: 'm', input: 'x', questions: [ { ...ok, type: 'score' } ] },
+      { model: 'm', input: 'x', questions: [ ok, ok ] },
+    ]) {
       let caught: unknown;
-      try {
-        parseDecisionRequest(payload);
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).toMatchObject({ code: 'invalid_request', status: 400 });
+      try { parseDecisionRequest(payload); } catch (error) { caught = error; }
+      expect(caught, JSON.stringify(payload)?.slice(0, 200)).toMatchObject({ code: 'invalid_request', status: 400 });
     }
   });
 
-  it('serializes decisions (input) and systemone (state) dialects accurately', () => {
-    const req = parseDecisionRequest({
-      model: 'linx-decision',
-      input: { goal: 'ship' },
-      questions: [{ id: 'ok', type: 'noul', instructions: 'Proceed?' }],
-    });
-    expect(serializeDecisionUpstreamBody(req, 'decisions', 'gpt-6-luna')).toEqual({
-      model: 'gpt-6-luna',
-      input: { goal: 'ship' },
-      questions: [{ id: 'ok', type: 'noul', instructions: 'Proceed?' }],
-    });
-    expect(serializeDecisionUpstreamBody(req, 'systemone', 'decision-model-stable')).toEqual({
-      model: 'decision-model-stable',
-      state: { goal: 'ship' },
-      questions: [{ id: 'ok', type: 'noul', instructions: 'Proceed?' }],
-    });
-  });
-
-  it('normalizes array and record answers and enforces output_tokens: 0', () => {
-    const req = parseDecisionRequest({
-      model: 'linx-decision',
-      input: 'evidence',
-      questions: [
-        { id: 'esc', type: 'noul', instructions: 'Escalate?' },
-        { id: 'lean', type: 'choice', instructions: 'Lean?', options: ['approved', 'rejected'] },
-        { id: 'score', type: 'score', instructions: 'Score?', min: 1, max: 5 },
-      ],
-    });
-    const arrayParsed = parseDecisionUpstreamResponse({
-      id: 'dec_1',
-      model: 'decision-model-stable',
-      answers: [
-        { id: 'esc', probability: 0.15 },
-        { id: 'lean', probabilities: { approved: 9, rejected: 1 } },
-        { id: 'score', probabilities: { '1': 0.2, '5': 0.8 } },
-      ],
-      usage: { input_tokens: 42, output_tokens: 99 },
-    }, req, { model: 'linx-decision' });
-
-    expect(arrayParsed).toEqual({
-      id: 'dec_1',
-      model: 'linx-decision',
-      answers: [
-        { id: 'esc', type: 'noul', answer: false, probability: 0.15, confidence: 0.85 },
-        { id: 'lean', type: 'choice', answer: 'approved', probabilities: { approved: 0.9, rejected: 0.1 }, confidence: 0.9 },
-        { id: 'score', type: 'score', answer: 4.2, probabilities: { '1': 0.2, '5': 0.8 }, confidence: 0.8 },
-      ],
-      usage: { input_tokens: 42, output_tokens: 0, total_tokens: 42 },
-    });
-
-    const recordParsed = parseDecisionUpstreamResponse({
-      answers: {
-        esc: { answer: true, probability: 0.9, confidence: 1.5 },
-        lean: { answer: 'rejected', confidence: 0.8 },
-        score: { score: 2 },
-      },
-      usage: { prompt_tokens: 10 },
-    }, req);
-    expect(recordParsed.answers[0]).toEqual({ id: 'esc', type: 'noul', answer: true, probability: 0.9, confidence: 1 });
-    expect(recordParsed.answers[1]).toEqual({ id: 'lean', type: 'choice', answer: 'rejected', probabilities: { rejected: 1 }, confidence: 0.8 });
-    expect(recordParsed.answers[2]).toEqual({ id: 'score', type: 'score', answer: 2, probabilities: {}, confidence: 1 });
-    expect(recordParsed.usage).toEqual({ input_tokens: 10, output_tokens: 0, total_tokens: 10 });
-  });
-
-  it('throws 502 GatewayProtocolError on empty or malformed answers without echoing secrets', () => {
-    const req = parseDecisionRequest({
-      model: 'linx-decision',
-      input: 'evidence',
-      questions: [{ id: 'lean', type: 'choice', instructions: 'Lean?', options: ['approved', 'rejected'] }],
-    });
+  it('answers 502 to anything that is not an answer, without repeating it', () => {
+    const request = parseDecisionRequest({ model: 'm', input: 'x', questions: [
+      { type: 'choice', name: 'lean', instructions: 'Lean?', choices: [ { value: 'approved' }, { value: 'rejected' } ] },
+    ] });
     const secret = 'sk-super-secret';
     for (const payload of [
       null,
       { answers: [] },
-      { answers: [{ id: 'wrong', answer: 'approved' }] },
-      { answers: [{ id: 'lean', answer: 'undeclared', secret }] },
-      { answers: [{ id: 'lean', probabilities: { approved: -1 }, secret }] },
+      { answers: [ { name: 'wrong', choice: 'approved', confidence: 1 } ] },
+      { answers: [ { name: 'lean', choice: 'undeclared', confidence: 1, secret } ] },
+      { answers: [ { name: 'lean', choice: 'approved', confidence: 1, probabilities: [ { value: 'approved', probability: -1 } ], secret } ] },
+      { answers: { lean: { choice: 'approved', secret } } },
     ]) {
       let caught: unknown;
-      try {
-        parseDecisionUpstreamResponse(payload, req);
-      } catch (error) {
-        caught = error;
-      }
-      expect(caught).toMatchObject({ code: 'provider_error', status: 502 });
+      try { parseDecisionUpstreamResponse(payload, request); } catch (error) { caught = error; }
+      expect(caught, JSON.stringify(payload)).toMatchObject({ code: 'provider_error', status: 502 });
       expect(String((caught as Error).message)).not.toContain(secret);
     }
   });

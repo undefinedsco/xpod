@@ -1603,7 +1603,7 @@ describe('AiGatewayHandler Retry-After wire boundary', () => {
     const decisionResponse = {
       id: 'dec_1',
       model: 'linx-decision',
-      answers: [{ id: 'safe', type: 'noul', answer: true, probability: 0.91, confidence: 0.91 }],
+      answers: [{ id: 'safe', type: 'predicate', probability: 0.91 }],
       usage: { input_tokens: 15, output_tokens: 0, total_tokens: 15 },
     };
     const service = {
@@ -1626,13 +1626,13 @@ describe('AiGatewayHandler Retry-After wire boundary', () => {
 
     const okReq = request('/v1/decisions', {
       model: 'linx-decision',
-      input: { op: 'test' },
-      questions: [{ id: 'safe', type: 'noul', instructions: 'Safe?' }],
+      input: 'evidence',
+      questions: [{ name: 'safe', type: 'predicate', instructions: 'Safe?' }],
     });
     okReq.headers['x-xpod-routing-policy'] = 'cost-free';
     const okRes = await callRoute(routes, 'POST /v1/decisions', okReq);
     expect(okRes.statusCode).toBe(200);
-    expect(JSON.parse(okRes.body)).toEqual(decisionResponse);
+    expect(JSON.parse(okRes.body)).toEqual({ ...decisionResponse, answers: [{ name: 'safe', type: 'predicate', probability: 0.91 }] });
     expect(service.executeDecision).toHaveBeenCalledWith(expect.objectContaining({
       routing: { policy: 'cost-free', privacy: 'default' },
       request: expect.objectContaining({ model: 'linx-decision' }),

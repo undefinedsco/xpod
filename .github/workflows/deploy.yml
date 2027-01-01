@@ -142,6 +142,11 @@ jobs:
       - name: Set up kubeconfig
         run: |
           set -euo pipefail
+          # A slow cluster API drops connections now and then; see scripts/kubectl-retry.sh.
+          mkdir -p "$RUNNER_TEMP/bin"
+          echo "KUBECTL_REAL=$(command -v kubectl)" >> "$GITHUB_ENV"
+          install -m 755 scripts/kubectl-retry.sh "$RUNNER_TEMP/bin/kubectl"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           mkdir -p ~/.kube
           printf '%s' "$KUBE_CONFIG_DATA" | base64 -d > ~/.kube/config
 
@@ -359,6 +364,11 @@ jobs:
       - name: Set up kubeconfig
         run: |
           set -euo pipefail
+          # A slow cluster API drops connections now and then; see scripts/kubectl-retry.sh.
+          mkdir -p "$RUNNER_TEMP/bin"
+          echo "KUBECTL_REAL=$(command -v kubectl)" >> "$GITHUB_ENV"
+          install -m 755 scripts/kubectl-retry.sh "$RUNNER_TEMP/bin/kubectl"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           mkdir -p ~/.kube
           printf '%s' "$KUBE_CONFIG_DATA" | base64 -d > ~/.kube/config
 

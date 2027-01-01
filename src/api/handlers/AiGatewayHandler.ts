@@ -17,6 +17,7 @@ import {
 import {
   DEFAULT_DECISION_BODY_LIMIT_BYTES,
   parseDecisionRequest,
+  serializeDecisionResponse,
 } from '../ai-gateway/decisions';
 import { LOCAL_EXECUTION_PROOF_HEADER } from '../ai-gateway/auth/LocalExecutionProof';
 import { readGatewayInvocationMetadata } from '../ai-gateway/InvocationMetadata';
@@ -251,7 +252,7 @@ export class AiGatewayHandler {
         invocationMetadata,
         ...(routing ? { routing } : {}),
       });
-      sendJson(response, 200, result);
+      sendJson(response, 200, serializeDecisionResponse(result));
       this.logger.info(
         `AI Gateway decision model=${result.model} questions=${decisionRequest.questions.length} outcome=completed inputTokens=${result.usage.input_tokens} durationMs=${Date.now() - startedAt}${routing ? ` routingPolicy=${routing.policy}` : ''}`,
       );
