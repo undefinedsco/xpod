@@ -160,6 +160,10 @@ export interface ProviderCapabilities {
   fast?: boolean;
   audioTranscriptions?: boolean;
   audioSpeech?: boolean;
+  /**
+   * Catalog marker for decision/systemone models served via `POST /v1/decisions`.
+   */
+  decision?: boolean;
 }
 
 /**
@@ -791,6 +795,24 @@ function defaultUpstreamCapabilities(
 // own declared protocol and endpoint) is used instead, so no bespoke client
 // endpoint or protocol handler is attached to a registration this build lacks.
 const PROVIDER_UPSTREAM_OVERRIDES: Partial<Record<string, Record<string, ProviderUpstreamCapabilityDescriptor[]>>> = {
+  openai: {
+    'api-platform': [
+      { capability: 'models', protocol: 'openai-models', options: { path: '/models', endpointProtocol: 'responses' } },
+      { capability: 'inference', protocol: 'responses', options: { baseUrl: 'https://api.openai.com/v1' } },
+      { capability: 'inference', protocol: 'chatCompletions', options: { baseUrl: 'https://api.openai.com/v1' } },
+      { capability: 'inference', protocol: 'decisions', options: { baseUrl: 'https://api.openai.com/v1/decisions', wireFormat: 'decisions' } },
+      { capability: 'balance', protocol: 'unsupported-quota' },
+    ],
+  },
+  bailian: {
+    'pay-as-you-go': [
+      { capability: 'models', protocol: 'openai-models', options: { path: '/models', endpointProtocol: 'chatCompletions' } },
+      { capability: 'inference', protocol: 'chatCompletions', options: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1' } },
+      { capability: 'inference', protocol: 'anthropic', options: { baseUrl: 'https://dashscope.aliyuncs.com/apps/anthropic' } },
+      { capability: 'inference', protocol: 'decisions', options: { baseUrl: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone', wireFormat: 'systemone' } },
+      { capability: 'balance', protocol: 'unsupported-quota' },
+    ],
+  },
   custom: {
     'opencode-go': [
       { capability: 'models', protocol: 'openai-models' },
@@ -1051,6 +1073,7 @@ export const DEFAULT_PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
       promptCaching: true,
     },
     models: [
+      { id: 'gpt-6-luna', capabilities: { toolCalls: true, reasoningEffort: true, imageInput: true, decision: true }, protocols: ['responses', 'chatCompletions', 'decisions'] },
       { id: 'gpt-5', contextWindow: 400_000, capabilities: { toolCalls: true, reasoningEffort: true, imageInput: true } },
       { id: 'gpt-4.1', capabilities: { toolCalls: true, imageInput: true } },
       embeddingModel('text-embedding-3-small', 1536),
@@ -1136,6 +1159,7 @@ export const DEFAULT_PROVIDER_DESCRIPTORS: ProviderDescriptor[] = [
     models: [
       { id: 'qwen-max', capabilities: { toolCalls: true, imageInput: true } },
       { id: 'qwen-coder-plus', capabilities: { toolCalls: true } },
+      { id: 'decision-model-stable', capabilities: { decision: true }, protocols: ['decisions'], metadata: { modelType: 'decision' } },
       // The DashScope-compatible endpoint the default embedding profile uses.
       embeddingModel(DEFAULT_EMBEDDING_MODEL_ID, 1024),
     ],

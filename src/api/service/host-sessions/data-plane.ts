@@ -463,6 +463,21 @@ export class HostSessionDataPlane {
       };
     }
 
+    if (mode === 'resume' && adapter?.requiresExternalOwnerCheckOnResume === true && (!entry.resumable || !adapterCaps.resumable)) {
+      return {
+        statusCode: 409,
+        payload: {
+          error: 'session_busy',
+          sessionStatus: 'active',
+          suggestion: 'fork_or_wait',
+          capabilities: { ...actionCapabilities, canTakeover: false },
+          sessionKey: entry.sessionKey,
+          nativeSessionId: entry.nativeSessionId,
+          message: '该会话由外部进程或 Remote Control 托管，无法原地续聊，请使用 FORK 模式基于当前上下文新开分支继续。',
+        },
+      };
+    }
+
     const updatedMs = Date.parse(entry.updatedAt);
     const recentlyActive = Number.isFinite(updatedMs)
       && this.now().getTime() - updatedMs < this.activeWithinSeconds * 1_000;

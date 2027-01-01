@@ -16,24 +16,32 @@
  * `POST …/models/refresh` (同步模型) and the per-provider discovery adapters
  * behind the selection service - so the rule lives here once and both import it.
  */
-export type DiscoveredProviderModelType = 'chat' | 'embedding';
+export type DiscoveredProviderModelType = 'chat' | 'embedding' | 'decision';
+
+const DECISION_MODEL_ID_PATTERN = /decision-model|microsoft-decision|gemini-decision|jev-|laya/iu;
 
 /**
  * Model type for one upstream entry.
  *
  * An explicit field the provider sends wins; otherwise the id is the only
- * evidence available, and embeddings are the one kind that must never be missed:
- * the embedding allowlist filters on this value, so a missed embedding model
- * disappears from model management.
+ * evidence available, and embeddings and decision models must never be missed.
  */
 export function inferProviderModelType(
   record: Record<string, unknown>,
   id: string,
 ): DiscoveredProviderModelType {
-  if (explicitProviderModelType(record) === 'embedding') {
+  const explicit = explicitProviderModelType(record);
+  if (explicit === 'embedding' || explicit === 'decision') {
+    return explicit;
+  }
+  const normalizedId = id.toLowerCase();
+  if (/(?:embedding|embed)/u.test(normalizedId)) {
     return 'embedding';
   }
-  return /(?:embedding|embed)/u.test(id.toLowerCase()) ? 'embedding' : 'chat';
+  if (DECISION_MODEL_ID_PATTERN.test(id)) {
+    return 'decision';
+  }
+  return 'chat';
 }
 
 /** The kind the provider payload itself declares, when it declares one. */
@@ -50,6 +58,9 @@ function explicitProviderModelType(
     }
     if (/(?:embedding|embed)/u.test(normalized)) {
       return 'embedding';
+    }
+    if (normalized === 'decision') {
+      return 'decision';
     }
   }
   return undefined;

@@ -29,6 +29,7 @@ export async function runCli(args: string[], store = new ModuleStore(moduleStore
     .command(rdf.rdfCommand).command(task.taskCommand).command(report.reportCommand).command(mesh.meshCommand).command(sessions.sessionsCommand)
     .command(resources.getCommand).command(resources.putCommand).command(resources.patchCommand)
     .command(resources.deleteCommand).command(resources.headCommand).command(resources.listCommand)
+    .command(resources.watchCommand)
     .command('module <operation> [id]', 'Manage optional Xpod modules', parser => parser
       .version(false)
       .positional('operation', { choices: ['list', 'install', 'remove'] as const, demandOption: true })

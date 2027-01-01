@@ -15,6 +15,20 @@ bun pm pack
 
 `xpod worker` 在本机执行 Pod 派来的任务，不需要本机 Xpod 服务，见 [模块分发规范](../../docs/module-distribution.md#不运行本机服务只接任务xpod-worker)。
 
+## 监听资源变更（`xpod watch`）
+
+`xpod watch <path>` 使用标准 Solid Notifications 监听 Pod 资源变更：优先订阅 `WebSocketChannel2023`，服务端返回 `404`/`405`/`501` 或当前运行时无全局 `WebSocket` 时自动回退到 `StreamingHTTPChannel2023`（`Link` 头的 `updatesViaStreamingHttp2023`），并始终保留周期性 `HEAD` ETag 对账兜底。
+
+```sh
+# 持续监听（--json 输出 NDJSON 行）
+xpod watch .data/status.json --json
+
+# 仅等待一次变更后退出 0（--json 输出单个 JSON envelope）
+xpod watch .data/status.json --once --if-none-match '"etag-v1"' --timeout 30 --interval 60 --json
+```
+
+常用参数：`--once`、`--if-none-match <etag>`、`--timeout <seconds>`、`--interval <seconds>`（默认 `60`）、`--json`、`--url / -u <baseUrl>`。收到 `SIGINT`/`SIGTERM` 时会以 close code `1000` 优雅关闭 WebSocket。
+
 ## 旧预览产物（迁移期）
 
 默认 `test` 和 `verify` 只检查独立 CLI；`test:preview` 与 `verify:preview` 保留旧预览兼容门禁。下文只描述显式 `build:preview` 的旧客户端/helper 预览。新 npm 入口为 `src/npm-entry.ts`；旧 `src/entry.ts` 不在默认发行构建中。

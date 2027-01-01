@@ -4,6 +4,7 @@ import type { AiGatewayCatalogModel } from './types'
 export const PLATFORM_MODEL_ROLES = {
   smart: { id: 'linx' },
   fast: { id: 'linx-lite' },
+  decision: { id: 'linx-decision' },
 } as const
 
 /** Match only the Gateway's published bare IDs or its existing protocol namespace. */
