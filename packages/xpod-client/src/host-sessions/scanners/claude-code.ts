@@ -1,5 +1,9 @@
 import * as path from 'node:path';
-import { isClaudeRemoteControlBridgeSource } from '../continue.js';
+import {
+  claudeBridgeIdMatchesSourcePath,
+  isClaudeRemoteControlBridgeSource,
+  readClaudeSessionRegistryEntries,
+} from '../continue.js';
 import {
   asNonEmptyString,
   extractTextFromContent,
@@ -58,7 +62,9 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
   readonly executorId = 'claude-acp';
 
   async scan(options: HostHarnessScanOptions): Promise<HostHarnessSessionSummary[]> {
-    const projectsDir = path.join(resolveHomeDir(options), '.claude', 'projects');
+    const homeDir = resolveHomeDir(options);
+    const configDir = path.join(homeDir, '.claude');
+    const projectsDir = path.join(configDir, 'projects');
     const files = await listFilesByMtime(
       projectsDir,
       (filePath, fileName) =>
@@ -67,6 +73,29 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
         && path.dirname(path.dirname(filePath)) === projectsDir,
       { maxDepth: 2, maxResults: resolveDiscoveryCap(options) },
     );
+    let registryEntries: ReturnType<typeof readClaudeSessionRegistryEntries> = [];
+    try {
+      registryEntries = readClaudeSessionRegistryEntries({ configDir });
+    } catch {
+      registryEntries = [];
+    }
+    const remoteControlSessionIds = new Set<string>();
+    const remoteControlBridgeIds = new Set<string>();
+    for (const entry of registryEntries) {
+      if (entry.ownerKind !== 'remote-control') continue;
+      if (entry.sessionId) remoteControlSessionIds.add(entry.sessionId);
+      if (entry.bridgeSessionId) remoteControlBridgeIds.add(entry.bridgeSessionId);
+    }
+    const isOwnedByRemoteControl = (sessionId: string, filePath: string): boolean => {
+      if (isClaudeRemoteControlBridgeSource(filePath)) return true;
+      if (remoteControlSessionIds.has(sessionId)) return true;
+      for (const bridgeId of remoteControlBridgeIds) {
+        if (claudeBridgeIdMatchesSourcePath(bridgeId, filePath)) {
+          return true;
+        }
+      }
+      return false;
+    };
 
     const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);
@@ -77,14 +106,14 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       const targetFileName = `${targetSessionId}.jsonl`;
       const exactMatch = files.find((file) => path.basename(file.path) === targetFileName);
       if (exactMatch) {
-        const summary = await this.parseFile(exactMatch.path, exactMatch.mtimeMs, maxBytes, options);
+        const summary = await this.parseFile(exactMatch.path, exactMatch.mtimeMs, maxBytes, options, isOwnedByRemoteControl);
         if (summary && summary.nativeSessionId === targetSessionId && matchesCwdFilter(summary.cwd, options.cwd)) {
           return [summary];
         }
       }
       for (const file of files) {
         if (file === exactMatch) continue;
-        const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options);
+        const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options, isOwnedByRemoteControl);
         if (!summary || summary.nativeSessionId !== targetSessionId) continue;
         if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
         return [summary];
@@ -94,7 +123,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
 
     for (const file of files) {
       if (results.length >= limit) break;
-      const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options);
+      const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options, isOwnedByRemoteControl);
       if (!summary) continue;
       if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
       results.push(summary);
@@ -108,6 +137,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
     fileMtimeMs: number,
     maxBytes: number,
     options: HostHarnessScanOptions,
+    isOwnedByRemoteControl: (sessionId: string, filePath: string) => boolean,
   ): Promise<HostHarnessSessionSummary | null> {
     const { headText, tailText } = await readBoundedJsonl(filePath, maxBytes);
     const records = [...parseJsonLines(headText), ...parseJsonLines(tailText)];
@@ -224,6 +254,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
 
     if (!messages.some((message) => message.role === 'user')) return null;
 
+    const ownedByRemoteControl = isOwnedByRemoteControl(nativeSessionId, filePath);
     return finalizeSession({
       harnessId: this.id,
       harnessName: this.displayName,
@@ -233,8 +264,8 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       gitBranch,
       model,
       sourcePath: filePath,
-      resumable: this.resumable,
-      canTakeover: !isClaudeRemoteControlBridgeSource(filePath),
+      resumable: this.resumable && !ownedByRemoteControl,
+      canTakeover: !ownedByRemoteControl,
       canFork: true,
       executorId: this.executorId,
       createdAt,

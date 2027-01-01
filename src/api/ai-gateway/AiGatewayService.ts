@@ -31,6 +31,16 @@ import {
   serializeMultipartFormData,
   type SpeechRequest,
 } from './audio';
+import {
+  buildDecisionEndpointUrl,
+  deriveDecisionWireFormat,
+  MAX_DECISION_RESPONSE_BYTES,
+  parseDecisionUpstreamResponse,
+  serializeDecisionUpstreamBody,
+  type DecisionRequest,
+  type DecisionResponse,
+  type DecisionWireFormat,
+} from './decisions';
 import type { ProviderDescriptor, ProviderRegistry } from './providers/ProviderRegistry';
 import { normalizeProviderId } from './providers/ProviderRegistry';
 import {
@@ -68,6 +78,7 @@ import {
 import type { AccessRoute } from '../../edge/reachability/types';
 import { GATEWAY_CREDENTIAL_SELECTION_FIELDS } from './types';
 import type {
+  GatewayDecisionProtocol,
   GatewayEvent,
   GatewayModelProtocol,
   GatewayProtocol,
@@ -953,6 +964,212 @@ export class AiGatewayService {
     return aggregateEvents(input.protocol, request.model, events, this.now());
   }
 
+  public async executeDecision(input: {
+    auth: AuthContext;
+    request: DecisionRequest;
+    signal?: AbortSignal;
+    invocationMetadata?: GatewayInvocationMetadata;
+    routing?: TieredRoutingContext;
+  }): Promise<DecisionResponse> {
+    this.requireScope(input.auth, 'inference:write');
+    const principal = this.requirePrincipal(input.auth);
+
+    if (input.routing?.privacy === 'local-only') {
+      throw privacyBoundaryError('decision');
+    }
+
+    if (!input.request.explicitCredentialId && this.builtin?.ownsDecision(input.request.model)) {
+      return this.builtin.executeDecision({
+        auth: input.auth,
+        request: input.request,
+        signal: input.signal,
+        invocationMetadata: input.invocationMetadata,
+      });
+    }
+
+    if (input.routing?.policy === 'cost-free') {
+      throw costFreeBlockedError('decision');
+    }
+
+    let route = await this.router.route({
+      webId: principal.webId,
+      deployment: this.deployment,
+      auth: input.auth,
+      model: input.request.model,
+      explicitCredentialId: input.request.explicitCredentialId,
+      protocol: 'decisions',
+      signal: input.signal,
+    });
+    const attempted = new Set<string>();
+    const renewalAttempted = new Set<string>();
+
+    for (;;) {
+      if (input.signal?.aborted) throw abortError();
+      attempted.add(route.credential.id);
+      let credential = route.credential as StoredGatewayCredential;
+      try {
+        const executionGrant = await this.assertCredentialAdmitted(route, credential, input.auth);
+        if (!credential.executionHostConnection
+          && await this.renewCredentialIfExpired(principal, credential, input.auth, renewalAttempted, input.signal)) {
+          route = await this.applyRenewedCredential(principal, input.auth, route, credential);
+          credential = route.credential as StoredGatewayCredential;
+        }
+        if (input.signal?.aborted) throw abortError();
+        if (credential.executionHostConnection) {
+          throw new GatewayProtocolError('The selected execution-host connection is unavailable for decision endpoints', {
+            code: 'credential_unavailable',
+            status: 403,
+          });
+        }
+        const { endpointUrl, wireFormat, proxy, allowPrivateNetwork } = this.resolveDecisionEndpoint(route, credential);
+        const apiKey = await this.openApiKey(principal, route, credential, input.auth);
+        const invocationMetadata = this.dispatchInvocationMetadata(route, credential, executionGrant) ?? input.invocationMetadata;
+        const headers: Record<string, string> = {
+          ...gatewayInvocationHeaders(invocationMetadata),
+          accept: 'application/json',
+          'content-type': 'application/json',
+          ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}),
+        };
+        const upstreamBody = serializeDecisionUpstreamBody(input.request, wireFormat, route.model);
+        const response = await this.transport.request({
+          url: endpointUrl,
+          method: 'POST',
+          headers,
+          body: JSON.stringify(upstreamBody),
+          proxy,
+          allowPrivateNetwork,
+          signal: input.signal,
+          redirect: 'manual',
+        });
+        if (!response.ok) {
+          throw await safeAudioUpstreamError(response, apiKey, route.provider.id);
+        }
+        const rawBytes = await readBoundedResponseBytes(response, MAX_DECISION_RESPONSE_BYTES, {
+          failOnTruncate: true,
+          errorMessage: 'Decision provider response exceeded maximum allowed size',
+        });
+        let payload: unknown;
+        try {
+          payload = JSON.parse(new TextDecoder().decode(rawBytes));
+        } catch {
+          throw new GatewayProtocolError('Decision provider returned invalid JSON', {
+            code: 'provider_error',
+            status: 502,
+            details: { provider: route.provider.id },
+          });
+        }
+        const decision = parseDecisionUpstreamResponse(payload, input.request, { model: route.model });
+        if (!credential.executionHostConnection) {
+          await this.credentials.recordSuccess?.({
+            ...healthRecord(principal.webId, this.deployment, route),
+            auth: input.auth,
+            occurredAt: this.now(),
+          }).catch(() => this.logger.warn('Could not persist credential health after a successful decision request.'));
+        }
+        await this.recordUsage(principal.webId, input.auth, route, {
+          inputTokens: decision.usage.input_tokens,
+          outputTokens: decision.usage.output_tokens,
+          totalTokens: decision.usage.total_tokens,
+        });
+        return decision;
+      } catch (error) {
+        if (input.signal?.aborted) throw abortError();
+        const renewed = !credential.executionHostConnection
+          && isCredentialAuthenticationFailure(error)
+          && await this.tryRenewCredential(
+            principal,
+            credential,
+            input.auth,
+            'authentication_failed',
+            renewalAttempted,
+            input.signal,
+          );
+        if (renewed) {
+          const fresh = await this.reloadCredential(principal, input.auth, credential);
+          if (input.signal?.aborted) throw abortError();
+          if (fresh) {
+            route = { ...route, credential: fresh };
+            continue;
+          }
+        }
+        await this.recordRouteFailure(principal.webId, route, error, input.auth);
+        if (this.router.canFailOver(route) && isCredentialFailoverError(error)) {
+          const nextRoute = await this.findFailoverRoute(
+            principal.webId,
+            input.auth,
+            'decisions',
+            { explicitCredentialId: input.request.explicitCredentialId },
+            route,
+            attempted,
+          );
+          if (nextRoute) {
+            route = nextRoute;
+            continue;
+          }
+        }
+        throw error;
+      }
+    }
+  }
+
+  private resolveDecisionEndpoint(
+    route: ModelRouteResult,
+    credential: StoredGatewayCredential,
+  ): {
+    endpointUrl: string;
+    wireFormat: DecisionWireFormat;
+    proxy?: string;
+    allowPrivateNetwork: boolean;
+  } {
+    const offering = this.offeringFor(route, credential);
+    const offeringDecision = offeringRuntimeCredential(offering, 'decisions');
+    const merged = mergeRuntimeCredential({
+      metadata: credential.metadata,
+      stored: credential.runtimeCredential,
+      offering: offeringDecision,
+    });
+    const declaredWireFormat = offeringDecision?.metadata?.wireFormat === 'decisions'
+      || offeringDecision?.metadata?.wireFormat === 'systemone'
+      ? offeringDecision.metadata.wireFormat
+      : undefined;
+    const allowCredentialBaseUrl = this.deployment === 'local';
+    // Prefer the catalog offering's declared decisions endpoint so a stored
+    // chat/anthropic baseUrl on the same credential cannot redirect decisions.
+    const configuredBaseUrl = offeringDecision?.baseUrl ?? merged?.baseUrl;
+    let baseUrl: string;
+    if (allowCredentialBaseUrl && configuredBaseUrl) {
+      baseUrl = normalizeRuntimeBaseUrl(configuredBaseUrl);
+    } else {
+      const candidate = normalizeRuntimeBaseUrl(configuredBaseUrl ?? route.provider.defaultBaseUrl);
+      const allowedUrls = new Set<string>();
+      for (const safe of [
+        ...route.provider.safeBaseUrls,
+        ...(offeringDecision?.baseUrl ? [offeringDecision.baseUrl] : []),
+      ]) {
+        try {
+          allowedUrls.add(normalizeRuntimeBaseUrl(safe));
+        } catch {
+          // Ignore malformed catalog entries.
+        }
+      }
+      if (!allowedUrls.has(candidate)) {
+        throw new GatewayProtocolError('Configured provider endpoint is not allowed', {
+          code: 'invalid_request',
+          status: 400,
+          details: { provider: route.provider.id },
+        });
+      }
+      baseUrl = candidate;
+    }
+    const wireFormat = deriveDecisionWireFormat(baseUrl, declaredWireFormat);
+    return {
+      endpointUrl: buildDecisionEndpointUrl(baseUrl, wireFormat),
+      wireFormat,
+      proxy: merged?.proxy,
+      allowPrivateNetwork: allowCredentialBaseUrl,
+    };
+  }
+
   public async transcribeAudio(input: {
     auth: AuthContext;
     model: string;
@@ -1495,12 +1712,14 @@ export class AiGatewayService {
       // An existing opaque model ID or alias retains precedence over a qualified route.
       if (names.has(routeId) || this.registry.resolveAlias(routeId)) return model;
       const key = gatewayModelIdentity(model);
-      if (builtinIds.has(key) && this.builtin?.canonicalModel(routeId) === model.id) {
+      const canonicalBuiltin = this.builtin?.canonicalModel(routeId) ?? this.builtin?.canonicalDecisionModel(routeId);
+      if (builtinIds.has(key) && canonicalBuiltin === model.id) {
         return { ...model, xpod_route_id: routeId };
       }
+      const ownsBuiltin = Boolean(this.builtin?.owns(routeId) || this.builtin?.ownsDecision(routeId));
       return localIds.has(key)
         && this.registry.getProvider(model.owned_by)?.id === model.owned_by
-        && !this.builtin?.owns(routeId)
+        && !ownsBuiltin
         ? { ...model, xpod_route_id: routeId }
         : model;
     });
@@ -1724,8 +1943,8 @@ export class AiGatewayService {
   private async findFailoverRoute(
     webId: string,
     auth: AuthContext,
-    protocol: GatewayProtocol,
-    request: GatewayRequest,
+    protocol: GatewayProtocol | GatewayDecisionProtocol,
+    request: Partial<Pick<GatewayRequest, 'previousResponseId' | 'protocolExtensions'>> & { explicitCredentialId?: string },
     failedRoute: ModelRouteResult,
     attempted: Set<string>,
   ): Promise<ModelRouteResult | undefined> {
@@ -1735,7 +1954,7 @@ export class AiGatewayService {
         deployment: this.deployment,
         auth,
         model: `${failedRoute.provider.id}/${failedRoute.model}`,
-        conversationId: conversationIdFor(request),
+        conversationId: protocol === 'decisions' ? undefined : conversationIdFor(request as GatewayRequest),
         // The replacement is part of the same request, so it dispatches with the
         // same protocol: the endpoint scope is the endpoint this request would
         // actually reach, not another protocol's endpoint on the same offering.

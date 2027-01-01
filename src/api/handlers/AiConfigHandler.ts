@@ -18,7 +18,8 @@ export type AiConfigModelAssignment =
   | 'readerModel'
   | 'embeddingModel'
   | 'indexerModel'
-  | 'rerankerModel';
+  | 'rerankerModel'
+  | 'decisionModel';
 
 export interface AiConfigPolicy {
   schemaVersion: '1.0';
@@ -343,6 +344,7 @@ const modelAssignmentKeys: AiConfigModelAssignment[] = [
   'embeddingModel',
   'indexerModel',
   'rerankerModel',
+  'decisionModel',
 ];
 
 function sendJson(response: ServerResponse, status: number, data: unknown): void {

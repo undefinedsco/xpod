@@ -4,7 +4,8 @@ export const GATEWAY_CREDENTIAL_SELECTION_FIELDS = ['credential', 'credential_id
 
 export type GatewayProtocol = 'responses' | 'anthropic' | 'chatCompletions';
 export type GatewayAudioProtocol = 'audioTranscriptions' | 'audioSpeech';
-export type GatewayModelProtocol = GatewayProtocol | GatewayAudioProtocol;
+export type GatewayDecisionProtocol = 'decisions';
+export type GatewayModelProtocol = GatewayProtocol | GatewayAudioProtocol | GatewayDecisionProtocol;
 
 export type GatewayMessageRole = 'system' | 'developer' | 'user' | 'assistant' | 'tool';
 

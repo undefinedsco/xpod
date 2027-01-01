@@ -12,7 +12,7 @@ import {
 import { createApprovalJudge, type ApprovalJudge, type JudgeModels } from './ApprovalJudge';
 import { GroupAssistant } from './GroupAssistant';
 import { createGroupQuestions } from './GroupQuestions';
-import { createAssistantJudgeModels } from './AssistantJudgeModels';
+import { createAssistantJudgeModels, createDecisionJudgeModels } from './AssistantJudgeModels';
 import { AgentProcessSupervisor } from './AgentProcessSupervisor';
 import { parseRunnerReference } from './AgentRuntimeTypes';
 import { readExecutorReply, type ReplyUnavailable } from './AgentWorkerReply';
@@ -319,7 +319,17 @@ export class AgentWorker {
       ownsRemoteTaskScope: async (webId, podIri) => webId === scope.webId && normalizeVerifiedPodRoot(podIri) === scope.podIri,
       authorizeScheduledTask: async (task, context) => Boolean(task.authBinding &&
         await this.bindings.resolveRunContext(task.authBinding.id, context)),
-      approvalJudge: this.options.approvalJudge ?? createApprovalJudge({ models: this.assistantModels }),
+      approvalJudge: this.options.approvalJudge ?? createApprovalJudge({ models: createDecisionJudgeModels({
+        login,
+        decisionModel: async signal => {
+          const context = await installation.resolveContext(scope, signal);
+          return context && this.store.readDecisionModel(context);
+        },
+        assistantModel: async signal => {
+          const context = await installation.resolveContext(scope, signal);
+          return context && this.store.readAssistantModel(context);
+        },
+      }) }),
       resolveTaskPolicy: async ({ taskId, context }) => {
         const task = await this.store.loadCommittedTask(taskId, context);
         return extractAcpWorkerTaskPolicy(task?.metadata);

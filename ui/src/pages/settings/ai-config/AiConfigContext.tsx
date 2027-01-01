@@ -376,6 +376,7 @@ export function modelsForAssignment(models: AiConfigModelOption[], assignment: i
     chatModel: ['chat'],
     ocrModel: ['ocr'], readerModel: ['document-understanding', 'documentunderstanding'],
     embeddingModel: ['embedding'], indexerModel: ['indexing'], rerankerModel: ['reranking', 'reranker'],
+    decisionModel: ['decision'],
   };
   const accepted = required[assignment];
   if (!accepted) return models;

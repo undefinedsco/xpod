@@ -625,6 +625,81 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
     }
   });
 
+  it('short-circuits idle non-resumable Claude Remote Control sessions to 409 session_busy on resume while keeping fork', async () => {
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 50 });
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const router = new HostTransportRouter([
+      new CloudBrokerRelayTransport({ broker, defaultWaitMs: 50 }),
+    ]);
+    const dataPlane = new HostSessionDataPlane({
+      catalog,
+      router,
+      defaultContinueTimeoutMs: 50,
+      now: () => new Date('2026-12-30T02:00:00.000Z'),
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { dataPlane, broker });
+    const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+
+    try {
+      const syncRes = await invokeRoute(routes.get('POST /api/host-sessions/sync')!, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          hostId: 'host_mac',
+          hostName: 'Mac mini',
+          deviceId: 'dev_rc_block',
+          syncedAt: '2026-12-30T02:00:00.000Z',
+          sessions: [{
+            harnessId: 'claude-code',
+            harnessName: 'Claude Code',
+            nativeSessionId: 'cc-rc-idle-1',
+            title: 'Idle Remote Control Claude session',
+            status: 'completed',
+            resumable: false,
+            canTakeover: false,
+            canFork: true,
+            updatedAt: '2026-12-29T00:00:00.000Z',
+            messageCount: 2,
+          }],
+        },
+      });
+      expect(syncRes.status).toBe(200);
+      const rcKey = syncRes.json.items[0].sessionKey;
+
+      const resumeRes = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${rcKey}/continue`,
+        params: { threadId: rcKey },
+        auth: aliceAuth,
+        body: { prompt: 'should not dispatch', mode: 'resume' },
+      });
+      expect(resumeRes.status).toBe(409);
+      expect(resumeRes.json.error).toBe('session_busy');
+      expect(resumeRes.json.capabilities?.canTakeover).toBe(false);
+      expect(resumeRes.json.capabilities?.canFork).toBe(true);
+      expect(resumeRes.json.message).toContain('Remote Control');
+
+      const noJob = await broker.waitForNextJob({ deviceId: 'dev_rc_block', ownerWebId: ALICE_WEB_ID, waitMs: 50 });
+      expect(noJob).toBeNull();
+
+      const forkRes = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${rcKey}/continue`,
+        params: { threadId: rcKey },
+        auth: aliceAuth,
+        body: { prompt: 'fork branch', mode: 'fork' },
+      });
+      expect(forkRes.status).toBe(202);
+      const forkJob = await broker.waitForNextJob({ deviceId: 'dev_rc_block', ownerWebId: ALICE_WEB_ID, waitMs: 200 });
+      expect(forkJob?.op).toBe('continue');
+    } finally {
+      broker.close();
+    }
+  });
+
   it('forwards active resume when canContinueWhileActive is true and returns HTTP 200 delivery=queued, while keeping 409 when false', async () => {
     const broker = new HostSessionContinueBroker({ defaultWaitMs: 2_000 });
     const catalog = new InMemoryHostSessionCatalogStore();
