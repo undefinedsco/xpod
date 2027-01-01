@@ -1,262 +1,216 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiServer } from '../../src/api/ApiServer';
+import { registerHostSessionRoutes } from '../../src/api/handlers/HostSessionSyncHandler';
+import type { AuthMiddleware } from '../../src/api/middleware/AuthMiddleware';
 import {
-  SuperAgentAlignmentStatus,
-  SuperAgentBindingStatus,
-  superAgentBindingResource,
-  superAgentBindingResourceId,
-} from '@undefineds.co/models';
-import {
+  buildDemotionNotice,
   buildPodAuthorityAlignmentEnvelope,
-  HostSessionSuperAgentService,
+  CloudBrokerRelayTransport,
+  computeSuperAgentSkillsHash,
+  HostSessionDataPlane,
+  HostTransportRouter,
+  InMemoryHostSessionCatalogStore,
+  redactShortError,
   SUPERAGENT_ENVELOPE_MAX_CHARS,
-  type HostSessionCatalogEntry,
+  validateSameOriginPodUrl,
 } from '../../src/api/service/host-sessions';
-import type { HostSessionSyncContext } from '../../src/api/service/HostSessionSyncService';
+import { HostSessionContinueBroker } from '../../src/api/service/HostSessionContinueBroker';
 
-function createFakePodDb() {
-  const store = new Map<string, Record<string, unknown>>();
-  let initCalls = 0;
+const ALICE_WEB_ID = 'https://id.example/alice/profile/card#me';
+const ALICE_POD = 'https://id.example/alice/';
 
-  const db = {
-    async init() {
-      initCalls += 1;
-    },
-    async findById(table: unknown, id: string) {
-      expect(table).toBe(superAgentBindingResource);
-      const row = store.get(id);
-      return row ? { ...row } : null;
-    },
-    async updateById(table: unknown, id: string, updates: Record<string, unknown>) {
-      expect(table).toBe(superAgentBindingResource);
-      const existing = store.get(id) ?? { id };
-      store.set(id, { ...existing, ...updates });
-    },
-    select() {
-      return {
-        from(table: unknown) {
-          expect(table).toBe(superAgentBindingResource);
-          return {
-            async execute() {
-              return Array.from(store.values(), (row) => ({ ...row }));
-            },
-          };
-        },
-      };
-    },
-    insert(table: unknown) {
-      expect(table).toBe(superAgentBindingResource);
-      return {
-        values(row: Record<string, unknown>) {
-          for (const [k, v] of Object.entries(row)) {
-            expect(v, `insert key ${k} must not be null/undefined`).not.toBeNull();
-            expect(v, `insert key ${k} must not be null/undefined`).not.toBeUndefined();
-          }
-          return {
-            async execute() {
-              store.set(String(row.id), { ...row });
-            },
-          };
-        },
-      };
-    },
-  };
+describe('Pod-native SuperAgent promotion compliance (xpod#562)', () => {
+  const servers: Array<{ close: () => Promise<void> }> = [];
 
-  return {
-    db,
-    store,
-    getInitCalls: () => initCalls,
-  };
-}
+  afterEach(async () => {
+    await Promise.all(servers.splice(0).map((entry) => entry.close()));
+  });
 
-function makeCatalogEntry(overrides: Partial<HostSessionCatalogEntry> = {}): HostSessionCatalogEntry {
-  return {
-    sessionKey: 'hs_codex_sa_1',
-    ownerWebId: 'https://id.undefineds.cn/gbb-cloud/profile/card#me',
-    podUrl: 'https://id.undefineds.cn/gbb-cloud/',
-    harnessId: 'codex',
-    harnessName: 'Codex',
-    nativeSessionId: '01a27d70-8a63-7ca1-ad5e-5d73af831658',
-    title: 'SuperAgent 运维 · mini',
-    deviceId: 'dev_mini',
-    hostId: 'dev_mini',
-    hostName: 'Mac-mini.local',
-    cwd: '/Users/gbb/develop/xpod',
-    status: 'completed',
-    sessionStatus: 'completed',
-    resumable: true,
-    canTakeover: true,
-    canFork: false,
-    messageCount: 10,
-    createdAt: '2026-12-28T00:00:00.000Z',
-    updatedAt: '2026-12-28T16:47:59.000Z',
-    syncedAt: '2027-01-01T09:00:00.000Z',
-    surfaceRole: 'worker',
-    hideableAsWorker: true,
-    source: 'host-harness',
-    ...overrides,
-  };
-}
+  async function startServer() {
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 500 });
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const dataPlane = new HostSessionDataPlane({
+      catalog,
+      router: new HostTransportRouter([new CloudBrokerRelayTransport({ broker, defaultWaitMs: 500 })]),
+    });
 
-const CONTEXT: HostSessionSyncContext = {
-  auth: {
-    type: 'solid',
-    webId: 'https://id.undefineds.cn/gbb-cloud/profile/card#me',
-    authorizedPodUrl: 'https://id.undefineds.cn/gbb-cloud/',
-  },
-  podUrl: 'https://id.undefineds.cn/gbb-cloud/',
-};
+    const authMiddleware = {
+      process: async (req: any) => {
+        req.auth = { type: 'solid', webId: ALICE_WEB_ID, authorizedPodUrl: ALICE_POD };
+        return true;
+      },
+    } as unknown as AuthMiddleware;
 
-describe('HostSessionSuperAgentService', () => {
-  it('builds a bounded Pod authority alignment envelope using xpod CLI (never pod_read_file)', () => {
-    const envelope = buildPodAuthorityAlignmentEnvelope({
-      podUrl: 'https://id.undefineds.cn/gbb-cloud',
-      webId: 'https://id.undefineds.cn/gbb-cloud/profile/card#me',
-      sessionKey: 'hs_codex_sa_1',
+    const apiServer = new ApiServer({
+      host: '127.0.0.1',
+      port: 0,
+      authMiddleware,
+    });
+    registerHostSessionRoutes(apiServer, { dataPlane, broker });
+    await apiServer.start();
+    const addr = apiServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    servers.push({
+      close: async () => {
+        broker.close();
+        await apiServer.stop();
+      },
+    });
+    return { baseUrl, catalog };
+  }
+
+  it('does not register /superagents, /promote, or /demote server APIs (returns 404)', async () => {
+    const { baseUrl } = await startServer();
+
+    const listRes = await fetch(`${baseUrl}/api/host-sessions/superagents`);
+    expect(listRes.status).toBe(404);
+
+    const promoteRes = await fetch(`${baseUrl}/api/host-sessions/hs_1/promote`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({}),
+    });
+    expect(promoteRes.status).toBe(404);
+
+    const demoteRes = await fetch(`${baseUrl}/api/host-sessions/hs_1/demote`, {
+      method: 'POST',
+    });
+    expect(demoteRes.status).toBe(404);
+  });
+
+  it('keeps GET /api/host-sessions pure Zero-Pod with zero Pod fetch calls', async () => {
+    const { baseUrl, catalog } = await startServer();
+    await catalog.upsertBatch(ALICE_WEB_ID, [{
+      sessionKey: 'hs_zero_pod_1',
+      ownerWebId: ALICE_WEB_ID,
+      podUrl: ALICE_POD,
       harnessId: 'codex',
-      nativeSessionId: '01a27d70-8a63-7ca1-ad5e-5d73af831658',
+      harnessName: 'Codex',
+      nativeSessionId: 'native-1',
+      title: 'Zero Pod Session',
       deviceId: 'dev_mini',
-      cwd: '/Users/gbb/develop/xpod',
-    });
+      hostId: 'dev_mini',
+      hostName: 'Mac mini',
+      status: 'completed',
+      sessionStatus: 'completed',
+      resumable: true,
+      canTakeover: true,
+      canFork: true,
+      messageCount: 2,
+      createdAt: '2027-01-01T00:00:00.000Z',
+      updatedAt: '2027-01-01T01:00:00.000Z',
+      syncedAt: '2027-01-01T01:00:00.000Z',
+      surfaceRole: 'worker',
+      hideableAsWorker: true,
+      source: 'host-harness',
+    }]);
 
-    expect(envelope.prompt.length).toBeLessThanOrEqual(SUPERAGENT_ENVELOPE_MAX_CHARS);
-    expect(envelope.authorityRoot).toBe('https://id.undefineds.cn/gbb-cloud/');
-    expect(envelope.roadmapUrl).toBe('https://id.undefineds.cn/gbb-cloud/projects/linx-pod/ROADMAP.md');
-    expect(envelope.agentsDocUrl).toBe('https://id.undefineds.cn/gbb-cloud/agents/__secretary__/AGENTS.md');
-    expect(envelope.prompt).toContain('xpod auth status --json');
-    expect(envelope.prompt).toContain('xpod get <url>');
-    expect(envelope.prompt).toContain('xpod put <url> --from <file> --if-match <etag>');
-    expect(envelope.prompt).not.toContain('pod_read_file');
-    expect(envelope.skillsChecksum).toMatch(/^sha256-[a-f0-9]{16}$/);
+    const realFetch = globalThis.fetch;
+    const podFetchSpy = vi.fn(async (input: URL | RequestInfo, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+      if (url.startsWith(ALICE_POD)) {
+        throw new Error(`Unexpected Pod fetch during GET /api/host-sessions: ${url}`);
+      }
+      return realFetch(input, init);
+    });
+    vi.stubGlobal('fetch', podFetchSpy);
+    try {
+      const res = await realFetch(`${baseUrl}/api/host-sessions`);
+      expect(res.status).toBe(200);
+      const body = await res.json() as { storage: string; sessions: Array<{ sessionKey: string; superagent?: unknown }> };
+      expect(body.storage).toBe('catalog');
+      expect(body.sessions).toHaveLength(1);
+      expect(body.sessions[0]!.sessionKey).toBe('hs_zero_pod_1');
+      expect(body.sessions[0]!.superagent).toBeUndefined();
+      expect(podFetchSpy).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
-  it('fails closed with 400 session_not_promotable for non-resumable sessions without touching Pod', async () => {
-    const fakePod = createFakePodDb();
-    const continueSession = vi.fn();
-    const service = new HostSessionSuperAgentService({
-      syncService: {
-        openPodDb: async () => ({
-          db: fakePod.db,
-          podUrl: 'https://id.undefineds.cn/gbb-cloud/',
-          webId: 'https://id.undefineds.cn/gbb-cloud/profile/card#me',
-          podFetch: fetch,
-        }),
-        ensureInitialized: async () => {},
-      },
-      dataPlane: {
-        listSessions: async () => ({
-          podUrl: 'https://id.undefineds.cn/gbb-cloud/',
-          storage: 'catalog',
-          harnesses: [],
-          sessions: [{ ...makeCatalogEntry({ sessionKey: 'hs_desktop_ro', harnessId: 'antigravity', resumable: false }), deviceOnline: true }],
-        }),
-        continueSession,
-      },
+  it('builds real-CLI, bounded alignment envelopes without xpod obj or hardcoded linx-pod path', () => {
+    const withRoadmap = buildPodAuthorityAlignmentEnvelope({
+      podUrl: 'https://id.example/alice',
+      webId: ALICE_WEB_ID,
+      sessionKey: 'hs_1',
+      harnessId: 'codex',
+      nativeSessionId: 'native-1',
+      deviceId: 'dev_mini',
+      cwd: '/Users/alice/app',
+      roadmapUrl: `${ALICE_POD}projects/custom/ROADMAP.md`,
     });
 
-    const result = await service.promoteSession(CONTEXT, 'hs_desktop_ro');
-    expect(result.statusCode).toBe(400);
-    expect(result.payload.error).toBe('session_not_promotable');
-    expect(fakePod.store.size).toBe(0);
-    expect(continueSession).not.toHaveBeenCalled();
-  });
+    expect(withRoadmap.prompt.length).toBeLessThanOrEqual(SUPERAGENT_ENVELOPE_MAX_CHARS);
+    expect(withRoadmap.roadmapUrl).toBe(`${ALICE_POD}projects/custom/ROADMAP.md`);
+    expect(withRoadmap.prompt).toContain('xpod auth status --json');
+    expect(withRoadmap.prompt).toContain('xpod list projects/');
+    expect(withRoadmap.prompt).toContain('xpod get <path>');
+    expect(withRoadmap.prompt).toContain('xpod head <path> --json');
+    expect(withRoadmap.prompt).toContain('xpod put <path> --from <file> --if-match <etag>');
+    expect(withRoadmap.prompt).toContain('xpod rdf sparql <query>');
+    expect(withRoadmap.prompt).toContain('xpod task ...');
+    expect(withRoadmap.prompt).not.toContain('xpod obj');
+    expect(withRoadmap.prompt).not.toContain('projects/linx-pod/');
+    expect(withRoadmap.prompt).not.toContain('pod_read_file');
+    expect(withRoadmap.skillsChecksum).toBe(computeSuperAgentSkillsHash({
+      authorityRoot: withRoadmap.authorityRoot,
+      roadmapUrl: withRoadmap.roadmapUrl,
+      agentsDocUrl: withRoadmap.agentsDocUrl,
+      symphonySkillUrl: withRoadmap.symphonySkillUrl,
+      xpodCliSkillUrl: withRoadmap.xpodCliSkillUrl,
+      prompt: withRoadmap.prompt,
+    }));
 
-  it('promotes, aligns (200 completed & 200 queued), enriches, and demotes authoritatively via Pod', async () => {
-    const fakePod = createFakePodDb();
-    const continueSession = vi.fn()
-      .mockResolvedValueOnce({
-        statusCode: 200,
-        payload: { ok: true, replyText: 'Aligned with Pod ROADMAP.md', transportId: 'relay' },
-      })
-      .mockResolvedValueOnce({
-        statusCode: 200,
-        payload: { ok: true, queued: true, queuedMessageId: 'q_1', transportId: 'relay' },
-      });
-
-    const codexEntry = makeCatalogEntry();
-    const agyEntry = makeCatalogEntry({
-      sessionKey: 'hs_agy_sec_1',
-      harnessId: 'antigravity',
-      harnessName: 'Antigravity',
-      nativeSessionId: 'agy-cli-123',
-      title: 'secretary-cli',
+    const withoutRoadmap = buildPodAuthorityAlignmentEnvelope({
+      podUrl: ALICE_POD,
+      webId: ALICE_WEB_ID,
+      sessionKey: 'hs_2',
+      harnessId: 'claude-code',
+      nativeSessionId: 'native-2',
+      deviceId: 'dev_mini',
+      roadmapUrl: 'https://other.example/evil/ROADMAP.md',
     });
+    expect(withoutRoadmap.roadmapUrl).toBeUndefined();
+    expect(withoutRoadmap.prompt).toContain('xpod list projects/');
+    expect(withoutRoadmap.prompt).not.toContain('other.example');
+    expect(withoutRoadmap.prompt).not.toContain('projects/linx-pod/');
 
-    const service = new HostSessionSuperAgentService({
-      syncService: {
-        openPodDb: async () => ({
-          db: fakePod.db,
-          podUrl: 'https://id.undefineds.cn/gbb-cloud/',
-          webId: 'https://id.undefineds.cn/gbb-cloud/profile/card#me',
-          podFetch: fetch,
-        }),
-        ensureInitialized: async () => {},
-      },
-      dataPlane: {
-        listSessions: async () => ({
-          podUrl: 'https://id.undefineds.cn/gbb-cloud/',
-          storage: 'catalog',
-          harnesses: [],
-          sessions: [
-            { ...codexEntry, deviceOnline: true },
-            { ...agyEntry, deviceOnline: true },
-          ],
-        }),
-        continueSession,
-      },
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a/ROADMAP.md`, ALICE_POD)).toBe(`${ALICE_POD}projects/a/ROADMAP.md`);
+    expect(validateSameOriginPodUrl('https://other.example/a', ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl('https://id.example/bob/ROADMAP.md', ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl('https://user:pass@id.example/alice/ROADMAP.md', ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/..%2fbob/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/..%5cbob/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/%252e%252e/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/%252f/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a\x00b/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a\nb/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a\rb/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a\x1bb/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/%ZZ/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a/ROADMAP.md?token=leak`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a/ROADMAP.md#frag`, ALICE_POD)).toBeUndefined();
+    expect(() => buildPodAuthorityAlignmentEnvelope({
+      podUrl: ALICE_POD,
+      webId: ALICE_WEB_ID,
+      sessionKey: 'hs_bad_doc',
+      harnessId: 'codex',
+      nativeSessionId: 'native-1',
+      deviceId: 'dev_mini',
+      agentsDocUrl: 'https://other.example/AGENTS.md',
+    })).toThrow(/Invalid agentsDocUrl/);
+
+    expect(redactShortError('Bearer secret123 ?api_key=xyz')).toBe('Bearer [REDACTED] ?api_key=[REDACTED]');
+
+    const notice = buildDemotionNotice({
+      podUrl: ALICE_POD,
+      sessionKey: 'hs_1',
+      harnessId: 'codex',
+      nativeSessionId: 'native-1',
+      deviceId: 'dev_mini',
     });
-
-    const codexPromoted = await service.promoteSession(CONTEXT, codexEntry.sessionKey, { model: 'gpt-6-luna' });
-    expect(codexPromoted.statusCode).toBe(200);
-    expect(codexPromoted.payload.ok).toBe(true);
-    expect((codexPromoted.payload.superagent as any).status).toBe(SuperAgentBindingStatus.PROMOTED);
-    expect((codexPromoted.payload.superagent as any).alignmentStatus).toBe(SuperAgentAlignmentStatus.ALIGNED);
-    expect((codexPromoted.payload.superagent as any).resourceId).toBe(superAgentBindingResourceId(codexEntry.sessionKey));
-    expect(continueSession).toHaveBeenNthCalledWith(
-      1,
-      CONTEXT,
-      codexEntry.sessionKey,
-      expect.objectContaining({ mode: 'resume', model: 'gpt-6-luna' }),
-    );
-
-    const agyPromoted = await service.promoteSession(CONTEXT, agyEntry.sessionKey);
-    expect(agyPromoted.statusCode).toBe(200);
-    expect((agyPromoted.payload.superagent as any).alignmentStatus).toBe(SuperAgentAlignmentStatus.QUEUED);
-
-    const enriched = await service.enrichSessions(CONTEXT, [codexEntry, agyEntry]);
-    expect(enriched[0]?.superagent?.status).toBe(SuperAgentBindingStatus.PROMOTED);
-    expect(enriched[1]?.superagent?.alignmentStatus).toBe(SuperAgentAlignmentStatus.QUEUED);
-
-    const demoted = await service.demoteSession(CONTEXT, codexEntry.sessionKey);
-    expect(demoted.statusCode).toBe(200);
-    expect((demoted.payload.superagent as any).status).toBe(SuperAgentBindingStatus.DEMOTED);
-
-    const activeOnly = await service.listBindings(CONTEXT);
-    expect(activeOnly.map((b) => b.sessionKey)).toEqual([agyEntry.sessionKey]);
-    const withDemoted = await service.listBindings(CONTEXT, { includeDemoted: true });
-    expect(withDemoted).toHaveLength(2);
-  });
-
-  it('fails open when enriching catalog list if Pod storage is unavailable', async () => {
-    const service = new HostSessionSuperAgentService({
-      syncService: {
-        openPodDb: async () => {
-          throw new Error('Pod temporarily unreachable');
-        },
-        ensureInitialized: async () => {},
-      },
-      dataPlane: {
-        listSessions: async () => ({
-          podUrl: 'https://id.undefineds.cn/gbb-cloud/',
-          storage: 'catalog',
-          harnesses: [],
-          sessions: [],
-        }),
-        continueSession: vi.fn(),
-      },
-    });
-
-    const entry = makeCatalogEntry();
-    const enriched = await service.enrichSessions(CONTEXT, [entry]);
-    expect(enriched).toEqual([entry]);
+    expect(notice).toContain('demoted');
+    expect(notice).toContain('hs_1');
   });
 });
