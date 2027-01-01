@@ -152,6 +152,9 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
           ...(typeof rawCaps.canContinueWhileActive === 'boolean'
             ? { canContinueWhileActive: rawCaps.canContinueWhileActive }
             : {}),
+          ...(typeof rawCaps.canQueueUntilIdle === 'boolean'
+            ? { canQueueUntilIdle: rawCaps.canQueueUntilIdle }
+            : {}),
         }
         : undefined;
       return {

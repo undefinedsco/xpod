@@ -141,7 +141,7 @@ describe('all 5 built-in continuation adapters', () => {
     });
     expect(claudeResume.strategy).toBe('native-resume');
     expect(claudeResume.executable).toBe('claude');
-    expect(claudeResume.args).toEqual(['--resume', 'cc-1', '-p', injectedPrompt, '--output-format', 'stream-json', '--verbose']);
+    expect(claudeResume.args).toEqual(['--resume', 'cc-1', '-p', '--output-format', 'stream-json', '--verbose', '--', injectedPrompt]);
 
     const claudeFork = claude.buildCommand({
       nativeSessionId: 'cc-1',
@@ -149,7 +149,7 @@ describe('all 5 built-in continuation adapters', () => {
       mode: 'fork',
     });
     expect(claudeFork.strategy).toBe('native-fork');
-    expect(claudeFork.args).toEqual(['--resume', 'cc-1', '--fork-session', '-p', injectedPrompt, '--output-format', 'stream-json', '--verbose']);
+    expect(claudeFork.args).toEqual(['--resume', 'cc-1', '--fork-session', '-p', '--output-format', 'stream-json', '--verbose', '--', injectedPrompt]);
 
     // Codex: native resume, fork falls back to pod-handoff
     const codex = registry.get('codex')!;
@@ -162,7 +162,7 @@ describe('all 5 built-in continuation adapters', () => {
     });
     expect(codexResume.strategy).toBe('native-resume');
     expect(codexResume.executable).toBe('codex');
-    expect(codexResume.args).toEqual(['exec', 'resume', 'cx-1', injectedPrompt, '--json']);
+    expect(codexResume.args).toEqual(['exec', 'resume', 'cx-1', '--json', '--', injectedPrompt]);
 
     const codexFork = codex.buildCommand({
       nativeSessionId: 'cx-1',
@@ -366,6 +366,7 @@ describe('active-write conflict guard & executeContinuation', () => {
       activeWithinSeconds: 30,
       nowMs,
       runner,
+      queueUntilIdle: { maxWaitMs: 0 },
     });
     expect(blocked.ok).toBe(false);
     if (!blocked.ok && 'sessionStatus' in blocked) {
@@ -373,7 +374,7 @@ describe('active-write conflict guard & executeContinuation', () => {
       expect(blocked.status).toBe(409);
       expect(blocked.sessionStatus).toBe('active');
       expect(blocked.suggestion).toBe('fork_or_wait');
-      expect(blocked.capabilities).toEqual({ canTakeover: true, canFork: true });
+      expect(blocked.capabilities).toEqual({ canTakeover: true, canFork: true, canContinueWhileActive: false, canQueueUntilIdle: true });
     } else {
       throw new Error('Expected session_busy conflict');
     }
@@ -523,7 +524,7 @@ describe('active-write conflict guard & executeContinuation', () => {
       expect(takenOver.replyText).toBe('Resumed after takeover');
     }
     expect(signals).toEqual(['420:SIGTERM', '420:0']);
-    expect(seenArgs[0]).toEqual(['--resume', 'cc-to-1', '-p', 'Take over now', '--output-format', 'stream-json', '--verbose']);
+    expect(seenArgs[0]).toEqual(['--resume', 'cc-to-1', '-p', '--output-format', 'stream-json', '--verbose', '--', 'Take over now']);
 
     // When no owning process is running inside the busy window, takeover proceeds straight to resume.
     let killCalled = false;

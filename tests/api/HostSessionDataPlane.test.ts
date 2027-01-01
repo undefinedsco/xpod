@@ -563,6 +563,68 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
     }
   });
 
+  it('forwards active Claude resume to the host (canQueueUntilIdle) and answers 202 with a pollable job instead of holding the request', async () => {
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 50 });
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const router = new HostTransportRouter([
+      new CloudBrokerRelayTransport({ broker, defaultWaitMs: 50 }),
+    ]);
+    const dataPlane = new HostSessionDataPlane({
+      catalog,
+      router,
+      defaultContinueTimeoutMs: 50,
+      now: () => new Date('2026-12-30T02:00:00.000Z'),
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { dataPlane, broker });
+    const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+
+    try {
+      const syncRes = await invokeRoute(routes.get('POST /api/host-sessions/sync')!, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          hostId: 'host_mac',
+          hostName: 'Mac mini',
+          deviceId: 'dev_cq',
+          syncedAt: '2026-12-30T02:00:00.000Z',
+          sessions: [{
+            harnessId: 'claude-code',
+            harnessName: 'Claude Code',
+            nativeSessionId: 'cc-queue-idle-1',
+            title: 'Active Claude session',
+            status: 'active',
+            resumable: true,
+            canQueueUntilIdle: true,
+            updatedAt: '2026-12-30T02:00:00.000Z',
+            messageCount: 1,
+          }],
+        },
+      });
+      expect(syncRes.status).toBe(200);
+      const claudeKey = syncRes.json.items[0].sessionKey;
+
+      const res = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${claudeKey}/continue`,
+        params: { threadId: claudeKey },
+        auth: aliceAuth,
+        body: { prompt: 'from phone', mode: 'resume' },
+      });
+      expect(res.status).toBe(202);
+      expect(res.json.status).toBe('queued');
+      expect(res.json.pollPath).toContain('/api/host-sessions/jobs/');
+
+      // The job survives past the wait window and is still claimable by the host.
+      const job = await broker.waitForNextJob({ deviceId: 'dev_cq', ownerWebId: ALICE_WEB_ID, waitMs: 500 });
+      expect(job?.op).toBe('continue');
+    } finally {
+      broker.close();
+    }
+  });
+
   it('forwards active resume when canContinueWhileActive is true and returns HTTP 200 delivery=queued, while keeping 409 when false', async () => {
     const broker = new HostSessionContinueBroker({ defaultWaitMs: 2_000 });
     const catalog = new InMemoryHostSessionCatalogStore();
@@ -603,10 +665,10 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
               messageCount: 1,
             },
             {
-              harnessId: 'claude-code',
-              harnessName: 'Claude Code',
-              nativeSessionId: 'cc-active-busy-1',
-              title: 'Active Claude session',
+              harnessId: 'pi',
+              harnessName: 'Pi',
+              nativeSessionId: 'pi-active-busy-1',
+              title: 'Active Pi session',
               status: 'active',
               resumable: true,
               canContinueWhileActive: false,
@@ -618,9 +680,9 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       });
       expect(syncRes.status).toBe(200);
       const codexKey = syncRes.json.items.find((i: any) => i.harnessId === 'codex').sessionKey;
-      const claudeKey = syncRes.json.items.find((i: any) => i.harnessId === 'claude-code').sessionKey;
+      const claudeKey = syncRes.json.items.find((i: any) => i.harnessId === 'pi').sessionKey;
 
-      // Active Claude session with canContinueWhileActive=false still short-circuits to 409 session_busy
+      // Active session whose adapter declares neither canContinueWhileActive nor canQueueUntilIdle still short-circuits to 409 session_busy
       const busyRes = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
         method: 'POST',
         url: `/api/host-sessions/${claudeKey}/continue`,

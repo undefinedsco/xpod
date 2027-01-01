@@ -384,8 +384,8 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
       syncedAt: '2026-12-26T09:59:55.000Z',
       sessions: [
         {
-          harnessId: 'claude-code',
-          harnessName: 'Claude Code',
+          harnessId: 'pi',
+          harnessName: 'Pi',
           nativeSessionId: 'cc-active-1',
           title: 'Active task',
           status: 'active',
@@ -405,7 +405,7 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
         },
       ],
     });
-    const threadLocalId = hostHarnessThreadLocalId('dev_01', 'claude-code', 'cc-active-1');
+    const threadLocalId = hostHarnessThreadLocalId('dev_01', 'pi', 'cc-active-1');
     const { db: inspectDb } = await pod.syncService.openPodDb(context);
     await inspectDb.init(threadResource);
     const [seededThread] = await inspectDb.select().from(threadResource).execute();
