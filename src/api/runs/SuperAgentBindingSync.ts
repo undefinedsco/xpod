@@ -38,11 +38,12 @@ export interface SuperAgentBindingEntry {
   agentsDocUrl?: string | null;
   skillsChecksum?: string | null;
   alignmentError?: string | null;
+  updatedAt?: Date | string | null;
 }
 
 export interface SuperAgentBindingPatch {
   alignmentStatus: typeof SuperAgentAlignmentStatus[keyof typeof SuperAgentAlignmentStatus];
-  alignmentError: string | null;
+  alignmentError?: string | null;
   lastAlignedAt?: Date;
   skillsChecksum?: string;
   updatedAt: Date;
@@ -50,6 +51,7 @@ export interface SuperAgentBindingPatch {
 
 export interface SuperAgentBindingStore {
   list(): Promise<SuperAgentBindingEntry[]>;
+  findById(id: string): Promise<SuperAgentBindingEntry | null>;
   updateById(id: string, patch: SuperAgentBindingPatch): Promise<void>;
 }
 
@@ -72,6 +74,13 @@ export interface SuperAgentBindingSyncOptions {
   checkMs?: number;
 }
 
+interface BindingSnapshot {
+  status: string;
+  alignmentStatus: string;
+  roadmapUrl: string | null;
+  updatedAtMs: number | null;
+}
+
 /**
  * Watches `/.data/superagents/` in the owner's Pod (via `WebSocketChannel2023`
  * with periodic reconciliation fallback) and executes pending SuperAgent
@@ -79,7 +88,8 @@ export interface SuperAgentBindingSyncOptions {
  *
  * All authority stays in the Pod: the client writes `SuperAgentBinding` rows
  * directly, and this worker writes outcome fields back using exact-ID
- * `updateById` without ever clobbering `status`.
+ * `updateById` after re-checking the binding snapshot so concurrent demotions
+ * or re-promotions are never overwritten.
  */
 export class SuperAgentBindingSync {
   private readonly closed = new AbortController();
@@ -127,9 +137,15 @@ export class SuperAgentBindingSync {
       if (row.status !== SuperAgentBindingStatus.PROMOTED && row.status !== SuperAgentBindingStatus.DEMOTED) continue;
       if (this.inFlight.has(row.sessionKey)) continue;
 
-      const task = this.processBinding(row).finally(() => {
-        this.inFlight.delete(row.sessionKey);
-      });
+      const task = this.processBinding(row)
+        .catch((error) => {
+          if (!this.closed.signal.aborted) {
+            this.options.report(`SuperAgent binding update failed for ${row.sessionKey}: ${redactShortError(error)}`);
+          }
+        })
+        .finally(() => {
+          this.inFlight.delete(row.sessionKey);
+        });
       this.inFlight.set(row.sessionKey, task);
     }
   }
@@ -155,27 +171,43 @@ export class SuperAgentBindingSync {
   private async processBinding(binding: SuperAgentBindingEntry): Promise<void> {
     const resourceId = binding.id?.trim() || superAgentBindingResourceId(binding.sessionKey);
     const podIri = normalizePodRoot(this.options.login.podIri);
+    const snapshot = captureSnapshot(binding);
 
     if (binding.status === SuperAgentBindingStatus.DEMOTED) {
-      await this.processDemotion(binding, resourceId, podIri);
+      await this.processDemotion(binding, resourceId, podIri, snapshot);
       return;
     }
 
-    await this.processPromotion(binding, resourceId, podIri);
+    await this.processPromotion(binding, resourceId, podIri, snapshot);
   }
 
   private async processPromotion(
     binding: SuperAgentBindingEntry,
     resourceId: string,
     podIri: string,
+    snapshot: BindingSnapshot,
   ): Promise<void> {
-    const rawRoadmap = typeof binding.roadmapUrl === 'string' ? binding.roadmapUrl.trim() : '';
-    if (rawRoadmap && !validateSameOriginPodUrl(rawRoadmap, podIri)) {
-      await this.store.updateById(resourceId, {
+    const rawRoadmap = typeof binding.roadmapUrl === 'string' ? binding.roadmapUrl : '';
+    const hasRoadmap = rawRoadmap.trim().length > 0;
+    const validatedRoadmap = hasRoadmap ? validateSameOriginPodUrl(rawRoadmap, podIri) : undefined;
+    if (hasRoadmap && !validatedRoadmap) {
+      await this.writeIfUnchanged(resourceId, snapshot, () => ({
         alignmentStatus: SuperAgentAlignmentStatus.FAILED,
         alignmentError: 'Invalid roadmapUrl: must be same-origin and inside the owner Pod',
         updatedAt: this.now(),
-      });
+      }));
+      return;
+    }
+
+    const rawAgentsDoc = typeof binding.agentsDocUrl === 'string' ? binding.agentsDocUrl : '';
+    const hasAgentsDoc = rawAgentsDoc.trim().length > 0;
+    const validatedAgentsDoc = hasAgentsDoc ? validateSameOriginPodUrl(rawAgentsDoc, podIri) : undefined;
+    if (hasAgentsDoc && !validatedAgentsDoc) {
+      await this.writeIfUnchanged(resourceId, snapshot, () => ({
+        alignmentStatus: SuperAgentAlignmentStatus.FAILED,
+        alignmentError: 'Invalid agentsDocUrl: must be same-origin and inside the owner Pod',
+        updatedAt: this.now(),
+      }));
       return;
     }
 
@@ -190,25 +222,26 @@ export class SuperAgentBindingSync {
         deviceId: binding.deviceId,
         ...(binding.title ? { title: binding.title } : {}),
         ...(binding.cwd ? { cwd: binding.cwd } : {}),
-        ...(rawRoadmap ? { roadmapUrl: rawRoadmap } : {}),
-        ...(binding.agentsDocUrl ? { agentsDocUrl: binding.agentsDocUrl } : {}),
+        ...(validatedRoadmap ? { roadmapUrl: validatedRoadmap } : {}),
+        ...(validatedAgentsDoc ? { agentsDocUrl: validatedAgentsDoc } : {}),
       });
     } catch (error) {
-      await this.store.updateById(resourceId, {
+      await this.writeIfUnchanged(resourceId, snapshot, () => ({
         alignmentStatus: SuperAgentAlignmentStatus.FAILED,
         alignmentError: redactShortError(error),
         updatedAt: this.now(),
-      });
+      }));
       return;
     }
 
-    await this.runAndWriteOutcome(binding, resourceId, envelope.prompt, envelope.skillsChecksum);
+    await this.runAndWriteOutcome(binding, resourceId, snapshot, 'promote', envelope.prompt, envelope.skillsChecksum);
   }
 
   private async processDemotion(
     binding: SuperAgentBindingEntry,
     resourceId: string,
     podIri: string,
+    snapshot: BindingSnapshot,
   ): Promise<void> {
     const prompt = buildDemotionNotice({
       podUrl: podIri,
@@ -217,12 +250,14 @@ export class SuperAgentBindingSync {
       nativeSessionId: binding.nativeSessionId,
       deviceId: binding.deviceId,
     });
-    await this.runAndWriteOutcome(binding, resourceId, prompt);
+    await this.runAndWriteOutcome(binding, resourceId, snapshot, 'demote', prompt);
   }
 
   private async runAndWriteOutcome(
     binding: SuperAgentBindingEntry,
     resourceId: string,
+    snapshot: BindingSnapshot,
+    kind: 'promote' | 'demote',
     prompt: string,
     skillsChecksum?: string,
   ): Promise<void> {
@@ -230,30 +265,119 @@ export class SuperAgentBindingSync {
       const result = await this.execute(binding, prompt, this.closed.signal);
       const now = this.now();
       if (result.ok) {
-        await this.store.updateById(resourceId, {
+        await this.writeIfUnchanged(resourceId, snapshot, (latest) => ({
           alignmentStatus: result.queued === true
             ? SuperAgentAlignmentStatus.QUEUED
             : SuperAgentAlignmentStatus.ALIGNED,
-          lastAlignedAt: now,
+          ...(kind === 'promote' ? { lastAlignedAt: now } : {}),
           ...(skillsChecksum ? { skillsChecksum } : {}),
-          alignmentError: null,
+          ...(latest.alignmentError != null ? { alignmentError: null } : {}),
           updatedAt: now,
-        });
+        }));
         return;
       }
-      await this.store.updateById(resourceId, {
+      await this.writeIfUnchanged(resourceId, snapshot, () => ({
         alignmentStatus: SuperAgentAlignmentStatus.FAILED,
         alignmentError: redactShortError(result.message || result.code || 'alignment_failed'),
         updatedAt: now,
-      });
+      }));
     } catch (error) {
-      await this.store.updateById(resourceId, {
+      const now = this.now();
+      await this.writeIfUnchanged(resourceId, snapshot, () => ({
         alignmentStatus: SuperAgentAlignmentStatus.FAILED,
         alignmentError: redactShortError(error),
-        updatedAt: this.now(),
-      });
+        updatedAt: now,
+      }));
     }
   }
+
+  /** Re-reads the binding before writing so stale outcomes never swallow concurrent changes. */
+  private async writeIfUnchanged(
+    resourceId: string,
+    snapshot: BindingSnapshot,
+    buildPatch: (latest: SuperAgentBindingEntry) => SuperAgentBindingPatch,
+  ): Promise<void> {
+    const latest = await this.store.findById(resourceId);
+    if (!latest || !snapshotMatches(snapshot, latest, this.options.deviceId)) {
+      return;
+    }
+    await this.store.updateById(resourceId, buildPatch(latest));
+  }
+}
+
+function captureSnapshot(binding: SuperAgentBindingEntry): BindingSnapshot {
+  return {
+    status: binding.status,
+    alignmentStatus: binding.alignmentStatus,
+    roadmapUrl: normalizeOptionalString(binding.roadmapUrl),
+    updatedAtMs: toTimestampMs(binding.updatedAt),
+  };
+}
+
+function snapshotMatches(
+  snapshot: BindingSnapshot,
+  latest: SuperAgentBindingEntry,
+  deviceId: string,
+): boolean {
+  if (latest.deviceId !== deviceId) return false;
+  if (latest.status !== snapshot.status) return false;
+  if (latest.alignmentStatus !== SuperAgentAlignmentStatus.PENDING) return false;
+  if (normalizeOptionalString(latest.roadmapUrl) !== snapshot.roadmapUrl) return false;
+  if (toTimestampMs(latest.updatedAt) !== snapshot.updatedAtMs) return false;
+  return true;
+}
+
+function normalizeOptionalString(value: string | null | undefined): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function toTimestampMs(value: Date | string | null | undefined): number | null {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    return Number.isNaN(ms) ? null : ms;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const ms = Date.parse(value);
+    return Number.isNaN(ms) ? null : ms;
+  }
+  return null;
+}
+
+function normalizeBindingRow(
+  row: Partial<typeof superAgentBindingResource.$inferSelect> | null | undefined,
+): SuperAgentBindingEntry | null {
+  if (
+    !row
+    || typeof row.sessionKey !== 'string' || !row.sessionKey.trim()
+    || typeof row.harnessId !== 'string' || !row.harnessId.trim()
+    || typeof row.deviceId !== 'string' || !row.deviceId.trim()
+    || typeof row.nativeSessionId !== 'string' || !row.nativeSessionId.trim()
+  ) {
+    return null;
+  }
+  return {
+    id: typeof row.id === 'string' && row.id.trim()
+      ? row.id.trim()
+      : superAgentBindingResourceId(row.sessionKey),
+    sessionKey: row.sessionKey,
+    harnessId: row.harnessId,
+    deviceId: row.deviceId,
+    nativeSessionId: row.nativeSessionId,
+    title: row.title ?? null,
+    cwd: row.cwd ?? null,
+    status: typeof row.status === 'string' ? row.status : SuperAgentBindingStatus.PROMOTED,
+    alignmentStatus: typeof row.alignmentStatus === 'string'
+      ? row.alignmentStatus
+      : SuperAgentAlignmentStatus.PENDING,
+    authorityRoot: row.authorityRoot ?? null,
+    roadmapUrl: row.roadmapUrl ?? null,
+    agentsDocUrl: row.agentsDocUrl ?? null,
+    skillsChecksum: row.skillsChecksum ?? null,
+    alignmentError: row.alignmentError ?? null,
+    updatedAt: row.updatedAt ?? null,
+  };
 }
 
 function createDrizzleBindingStore(
@@ -274,31 +398,18 @@ function createDrizzleBindingStore(
       const db = await openDb();
       const rows = await db.select().from(superAgentBindingResource) as Array<Partial<typeof superAgentBindingResource.$inferSelect>>;
       return rows
-        .filter((row): row is Partial<typeof superAgentBindingResource.$inferSelect> & { sessionKey: string; harnessId: string; deviceId: string; nativeSessionId: string } =>
-          typeof row.sessionKey === 'string' && row.sessionKey.trim().length > 0
-          && typeof row.harnessId === 'string' && row.harnessId.trim().length > 0
-          && typeof row.deviceId === 'string' && row.deviceId.trim().length > 0
-          && typeof row.nativeSessionId === 'string' && row.nativeSessionId.trim().length > 0)
-        .map((row) => ({
-          id: typeof row.id === 'string' && row.id.trim()
-            ? row.id.trim()
-            : superAgentBindingResourceId(row.sessionKey),
-          sessionKey: row.sessionKey,
-          harnessId: row.harnessId,
-          deviceId: row.deviceId,
-          nativeSessionId: row.nativeSessionId,
-          title: row.title ?? null,
-          cwd: row.cwd ?? null,
-          status: typeof row.status === 'string' ? row.status : SuperAgentBindingStatus.PROMOTED,
-          alignmentStatus: typeof row.alignmentStatus === 'string'
-            ? row.alignmentStatus
-            : SuperAgentAlignmentStatus.PENDING,
-          authorityRoot: row.authorityRoot ?? null,
-          roadmapUrl: row.roadmapUrl ?? null,
-          agentsDocUrl: row.agentsDocUrl ?? null,
-          skillsChecksum: row.skillsChecksum ?? null,
-          alignmentError: row.alignmentError ?? null,
-        }));
+        .map((row) => normalizeBindingRow(row))
+        .filter((entry): entry is SuperAgentBindingEntry => entry !== null);
+    },
+    findById: async (id) => {
+      const db = await openDb();
+      try {
+        const row = await (db as any).findById(superAgentBindingResource, id) as Partial<typeof superAgentBindingResource.$inferSelect> | null;
+        return normalizeBindingRow(row);
+      } catch (error) {
+        if (isNotFoundError(error)) return null;
+        throw error;
+      }
     },
     updateById: async (id, patch) => {
       const db = await openDb();

@@ -180,6 +180,26 @@ describe('Pod-native SuperAgent promotion compliance (xpod#562)', () => {
     expect(validateSameOriginPodUrl('https://other.example/a', ALICE_POD)).toBeUndefined();
     expect(validateSameOriginPodUrl('https://id.example/bob/ROADMAP.md', ALICE_POD)).toBeUndefined();
     expect(validateSameOriginPodUrl('https://user:pass@id.example/alice/ROADMAP.md', ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/..%2fbob/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/..%5cbob/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/%252e%252e/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/%252f/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a\x00b/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a\nb/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a\rb/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a\x1bb/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/%ZZ/ROADMAP.md`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a/ROADMAP.md?token=leak`, ALICE_POD)).toBeUndefined();
+    expect(validateSameOriginPodUrl(`${ALICE_POD}projects/a/ROADMAP.md#frag`, ALICE_POD)).toBeUndefined();
+    expect(() => buildPodAuthorityAlignmentEnvelope({
+      podUrl: ALICE_POD,
+      webId: ALICE_WEB_ID,
+      sessionKey: 'hs_bad_doc',
+      harnessId: 'codex',
+      nativeSessionId: 'native-1',
+      deviceId: 'dev_mini',
+      agentsDocUrl: 'https://other.example/AGENTS.md',
+    })).toThrow(/Invalid agentsDocUrl/);
 
     expect(redactShortError('Bearer secret123 ?api_key=xyz')).toBe('Bearer [REDACTED] ?api_key=[REDACTED]');
 

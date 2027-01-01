@@ -53,17 +53,60 @@ function normalizePodRoot(rawPodUrl: string): string {
   return trimmed.endsWith('/') ? trimmed : `${trimmed}/`;
 }
 
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
+const ENCODED_SEPARATOR_RE = /%(?:2f|5c)/iu;
+const MAX_URL_DECODE_PASSES = 2;
+
+function hasUnsafePathSegments(pathText: string): boolean {
+  return pathText.split('/').some((segment) => segment === '.' || segment === '..');
+}
+
+function extractRawPath(rawUrl: string): string | undefined {
+  const schemeEnd = rawUrl.indexOf('://');
+  if (schemeEnd === -1) return undefined;
+  const afterScheme = rawUrl.slice(schemeEnd + 3);
+  const pathStart = afterScheme.indexOf('/');
+  if (pathStart === -1) return '/';
+  return afterScheme.slice(pathStart);
+}
+
 /**
  * Ensures a Pod document URL is strictly same-origin, carries no embedded
- * credentials, and stays inside the owner's Pod root path.
+ * credentials, query/fragment, control chars, backslashes, or encoded path
+ * traversal, and stays inside the owner's Pod root path.
  */
 export function validateSameOriginPodUrl(
   rawUrl: string | null | undefined,
   podIri: string,
 ): string | undefined {
   if (typeof rawUrl !== 'string') return undefined;
+  if (CONTROL_CHAR_RE.test(rawUrl) || rawUrl.includes('\\')) return undefined;
   const trimmed = rawUrl.trim();
   if (!trimmed) return undefined;
+  if (trimmed.includes('?') || trimmed.includes('#')) return undefined;
+
+  const rawPath = extractRawPath(trimmed);
+  if (!rawPath || ENCODED_SEPARATOR_RE.test(rawPath)) return undefined;
+
+  let current = rawPath;
+  for (let pass = 0; pass <= MAX_URL_DECODE_PASSES; pass += 1) {
+    if (CONTROL_CHAR_RE.test(current) || current.includes('\\') || hasUnsafePathSegments(current)) {
+      return undefined;
+    }
+    if (pass > 0 && ENCODED_SEPARATOR_RE.test(current)) {
+      return undefined;
+    }
+    if (pass === MAX_URL_DECODE_PASSES) break;
+    let next: string;
+    try {
+      next = decodeURIComponent(current);
+    } catch {
+      return undefined;
+    }
+    if (next === current) break;
+    current = next;
+  }
+
   let base: URL;
   let candidate: URL;
   try {
@@ -76,7 +119,9 @@ export function validateSameOriginPodUrl(
   if (candidate.protocol !== base.protocol) return undefined;
   if (candidate.origin !== base.origin) return undefined;
   if (candidate.username || candidate.password) return undefined;
+  if (candidate.search || candidate.hash) return undefined;
   if (!candidate.pathname.startsWith(base.pathname)) return undefined;
+  if (!current.startsWith(base.pathname)) return undefined;
   return candidate.toString();
 }
 
@@ -120,8 +165,13 @@ export function buildPodAuthorityAlignmentEnvelope(
 ): PodAuthorityAlignmentEnvelope {
   const authorityRoot = normalizePodRoot(input.podUrl);
   const roadmapUrl = validateSameOriginPodUrl(input.roadmapUrl, authorityRoot);
-  const agentsDocUrl = validateSameOriginPodUrl(input.agentsDocUrl, authorityRoot)
-    ?? new URL(SUPERAGENT_AGENTS_DOC_REL_PATH, authorityRoot).toString();
+  const hasExplicitAgentsDoc = typeof input.agentsDocUrl === 'string' && input.agentsDocUrl.trim().length > 0;
+  const agentsDocUrl = hasExplicitAgentsDoc
+    ? validateSameOriginPodUrl(input.agentsDocUrl, authorityRoot)
+    : new URL(SUPERAGENT_AGENTS_DOC_REL_PATH, authorityRoot).toString();
+  if (!agentsDocUrl) {
+    throw new Error('Invalid agentsDocUrl: must be same-origin and inside the owner Pod');
+  }
   const symphonySkillUrl = new URL(SUPERAGENT_SYMPHONY_SKILL_REL_PATH, authorityRoot).toString();
   const xpodCliSkillUrl = new URL(SUPERAGENT_XPOD_CLI_SKILL_REL_PATH, authorityRoot).toString();
 
