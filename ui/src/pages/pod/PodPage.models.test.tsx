@@ -148,4 +148,24 @@ describe('Pod model settings Gateway defaults', () => {
     expect(row('智能').queryByRole('button', { name: '测试' })).toBeNull();
     expect(mocks.testModel).not.toHaveBeenCalled();
   });
+
+  it('wires the decision slot to free default linx-decision and BYOK decisionModel', async () => {
+    mocks.models = [
+      { id: 'my-chat', owner: 'openai', ref: '/settings/providers/openai.ttl#my-chat', capabilities: ['chat'] },
+      { id: 'decision-model-stable', owner: 'bailian', ref: '/settings/providers/bailian.ttl#decision-model-stable', capabilities: ['decision'] },
+    ];
+    mocks.gatewayCatalog.models = [
+      { id: 'linx', provider: 'xpod-builtin' },
+      { id: 'linx-lite', provider: 'xpod-builtin' },
+      { id: 'linx-decision', provider: 'xpod-builtin' },
+    ];
+    render(<PodPage section="models" onSection={vi.fn()} />);
+    expect(row('决策').getByRole('option', { name: 'Xpod 提供（免费默认）' })).toBeTruthy();
+    fireEvent.click(row('决策').getByRole('button', { name: '测试' }));
+    await waitFor(() => expect(mocks.testModel).toHaveBeenCalledWith(fetch, { id: 'linx-decision', capabilities: ['decision'] }));
+    fireEvent.change(row('决策').getByRole('combobox'), { target: { value: '/settings/providers/bailian.ttl#decision-model-stable' } });
+    await waitFor(() => expect(mocks.save).toHaveBeenCalledWith({
+      models: { decisionModel: '/settings/providers/bailian.ttl#decision-model-stable' },
+    }));
+  });
 });

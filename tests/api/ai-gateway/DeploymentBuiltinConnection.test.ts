@@ -4,6 +4,7 @@ import { AiGatewayService, type GatewayCredentialStore } from '../../../src/api/
 import {
   DeploymentBuiltinConnection,
   resolveDeploymentBuiltinConfig,
+  resolveDeploymentBuiltinDecisionConfig,
 } from '../../../src/api/ai-gateway/builtin/DeploymentBuiltinConnection';
 import type { ProviderRegistry } from '../../../src/api/ai-gateway/providers/ProviderRegistry';
 import type { ProviderRuntimeRegistry } from '../../../src/api/ai-gateway/providers/ProviderRuntimeRegistry';
@@ -473,5 +474,109 @@ describe('DeploymentBuiltinConnection', () => {
     expect(init.redirect).toBe('error');
     expect(String(init.body)).not.toContain('dpop-token');
     expect(podDenied.route).not.toHaveBeenCalled();
+  });
+
+  it('resolves linx-decision only when explicitly configured on cloud and auto-derives wireFormat', () => {
+    const baseEnv = { DEFAULT_API_BASE: 'http://ai-gateway/v1', DEFAULT_API_KEY: KEY } as NodeJS.ProcessEnv;
+    expect(resolveDeploymentBuiltinDecisionConfig('cloud', baseEnv)).toBeUndefined();
+    expect(resolveDeploymentBuiltinDecisionConfig('local', {
+      ...baseEnv,
+      DEFAULT_DECISION_API_BASE: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+    } as NodeJS.ProcessEnv)).toBeUndefined();
+
+    expect(resolveDeploymentBuiltinDecisionConfig('cloud', {
+      ...baseEnv,
+      DEFAULT_DECISION_API_BASE: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+    } as NodeJS.ProcessEnv)).toEqual({
+      apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+      apiKey: KEY,
+      model: 'decision-model-stable',
+      wireFormat: 'systemone',
+    });
+
+    expect(resolveDeploymentBuiltinDecisionConfig('cloud', {
+      ...baseEnv,
+      DEFAULT_DECISION_API_BASE: 'https://api.openai.com/v1/decisions',
+      DEFAULT_DECISION_API_KEY: 'sk-dec-only',
+      DEFAULT_DECISION_MODEL: 'gpt-6-luna',
+    } as NodeJS.ProcessEnv)).toEqual({
+      apiBase: 'https://api.openai.com/v1/decisions',
+      apiKey: 'sk-dec-only',
+      model: 'gpt-6-luna',
+      wireFormat: 'decisions',
+    });
+
+    expect(resolveDeploymentBuiltinDecisionConfig('cloud', {
+      ...baseEnv,
+      DEFAULT_API_MODEL_MAP: '{"linx-decision":"upstream-decision"}',
+    } as NodeJS.ProcessEnv)).toEqual({
+      apiBase: 'http://ai-gateway/v1',
+      apiKey: KEY,
+      model: 'upstream-decision',
+      wireFormat: 'decisions',
+    });
+  });
+
+  it('advertises linx-decision only when configured and allows it under cost-free while blocking BYOK', async () => {
+    const fetchImpl = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+      expect(String(url)).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1/systemone');
+      const body = JSON.parse(String(init?.body));
+      expect(body).toEqual({
+        model: 'decision-model-stable',
+        state: { action: 'test' },
+        questions: [{ id: 'ok', type: 'noul', instructions: 'Safe?' }],
+      });
+      expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${KEY}`);
+      expect(init?.redirect).toBe('error');
+      return Response.json({
+        id: 'd1',
+        model: 'decision-model-stable',
+        answers: [{ id: 'ok', answer: true, probability: 0.92, confidence: 0.92 }],
+        usage: { input_tokens: 12 },
+      });
+    });
+    const conn = new DeploymentBuiltinConnection({
+      apiBase: 'http://ai-gateway/v1',
+      apiKey: KEY,
+      modelMap: {},
+      decision: {
+        apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+        apiKey: KEY,
+        model: 'decision-model-stable',
+        wireFormat: 'systemone',
+      },
+    }, { fetch: fetchImpl as never });
+
+    const models = await service(conn, podDenied).listModels(DPOP_AUTH);
+    expect(models.map((m) => m.id)).toEqual(['linx', 'linx-lite', 'linx-decision']);
+    expect(models[2]).toMatchObject({
+      owned_by: 'xpod-builtin',
+      protocols: ['decisions'],
+      custom_capabilities: ['decision'],
+      capabilities: { decision: true },
+    });
+
+    const decision = await service(conn, podDenied).executeDecision({
+      auth: DPOP_AUTH,
+      routing: { policy: 'cost-free', privacy: 'default' },
+      request: {
+        model: 'linx-decision',
+        input: { action: 'test' },
+        questions: [{ id: 'ok', type: 'noul', instructions: 'Safe?' }],
+      },
+    });
+    expect(decision.model).toBe('linx-decision');
+    expect(decision.usage).toEqual({ input_tokens: 12, output_tokens: 0, total_tokens: 12 });
+    expect(podDenied.route).not.toHaveBeenCalled();
+
+    await expect(service(conn, podDenied).executeDecision({
+      auth: DPOP_AUTH,
+      routing: { policy: 'cost-free', privacy: 'default' },
+      request: {
+        model: 'gpt-6-luna',
+        input: { action: 'test' },
+        questions: [{ id: 'ok', type: 'noul', instructions: 'Safe?' }],
+      },
+    })).rejects.toMatchObject({ code: 'provider_error', status: 503 });
   });
 });

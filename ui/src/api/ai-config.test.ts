@@ -64,10 +64,16 @@ describe('AI Config API', () => {
     expect(fetch).toHaveBeenCalledWith(`${CURRENT_ORIGIN}/api/ai/config/rebuild`, expect.objectContaining({ method: 'POST' }));
   });
 
-  test('runs bounded chat and embedding model probes', async () => {
-    const fetch = mock(async (input: RequestInfo | URL) => Response.json(String(input).endsWith('/embeddings')
-      ? { data: [{ embedding: [0, 0.1] }] }
-      : { choices: [{ message: { content: 'OK' } }] })) as typeof globalThis.fetch;
+  test('runs bounded chat, embedding, and decision model probes', async () => {
+    const fetch = mock(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/decisions')) {
+        return Response.json({ answers: [{ id: 'ready', type: 'noul', answer: true, probability: 0.9, confidence: 0.9 }] });
+      }
+      return Response.json(url.endsWith('/embeddings')
+        ? { data: [{ embedding: [0, 0.1] }] }
+        : { choices: [{ message: { content: 'OK' } }] });
+    }) as typeof globalThis.fetch;
     await testAiConfigModel(fetch, { id: 'qwen-vl', capabilities: ['chat'] });
     expect(fetch).toHaveBeenNthCalledWith(1, `${CURRENT_ORIGIN}/v1/chat/completions`, expect.objectContaining({
       method: 'POST', body: JSON.stringify({ model: 'qwen-vl', messages: [{ role: 'user', content: 'Reply OK.' }], max_tokens: 1, stream: false }),
@@ -75,6 +81,15 @@ describe('AI Config API', () => {
     await testAiConfigModel(fetch, { id: 'embed-v1', capabilities: ['embedding'] });
     expect(fetch).toHaveBeenNthCalledWith(2, `${CURRENT_ORIGIN}/v1/embeddings`, expect.objectContaining({
       method: 'POST', body: JSON.stringify({ model: 'embed-v1', input: 'xpod readiness probe' }),
+    }));
+    await testAiConfigModel(fetch, { id: 'linx-decision', capabilities: ['decision'] });
+    expect(fetch).toHaveBeenNthCalledWith(3, `${CURRENT_ORIGIN}/v1/decisions`, expect.objectContaining({
+      method: 'POST',
+      body: JSON.stringify({
+        model: 'linx-decision',
+        input: 'xpod readiness probe',
+        questions: [{ id: 'ready', type: 'noul', instructions: 'Is this readiness probe valid?' }],
+      }),
     }));
   });
 
@@ -86,6 +101,8 @@ describe('AI Config API', () => {
       .rejects.toThrow('no chat content');
     await expect(testAiConfigModel(probe({ data: [{ embedding: [0, 'wrong'] }] }), { id: 'embed-v1', capabilities: ['embedding'] }))
       .rejects.toThrow('no valid embedding');
+    await expect(testAiConfigModel(probe({ answers: [] }), { id: 'linx-decision', capabilities: ['decision'] }))
+      .rejects.toThrow('no valid decision answer');
   });
 
   test('fails closed when no current browser origin is available', async () => {

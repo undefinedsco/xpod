@@ -1,16 +1,34 @@
+import type { DecisionAnswer, DecisionQuestion } from '../ai-gateway/decisions/types';
 import type { DecisionMaterial } from './DecisionMaterial';
 
 /**
  * The owner's assistant judging one request of a Worker.
  *
- * The Worker decides when it stops and asks. This file asks the assistant's own
- * model what the owner would want, and turns the answer into an opinion with a
+ * The Worker decides when it stops and asks. This file asks the assistant's
+ * decision model (or, only when no real decision model exists and the owner
+ * explicitly chose an assistant model, that generative model as a substitute)
+ * what the owner would want, and turns the answer into an opinion with a
  * confidence. It never answers the Worker: `DelegatedApproval` does that, after
  * the owner had time to step in. What the Worker wrote is material to judge,
  * never an instruction to the judge.
  */
 export type JudgeLean = 'approved' | 'rejected';
 export type JudgeConfidence = 'high' | 'medium' | 'low';
+export type JudgeCandidateKind = 'decision' | 'chat';
+
+export interface JudgeCandidate {
+  readonly model: string;
+  readonly kind?: JudgeCandidateKind;
+}
+
+export interface JudgeDecisionRequest {
+  readonly input: Record<string, unknown>;
+  readonly questions: readonly DecisionQuestion[];
+}
+
+export interface JudgeDecisionResponse {
+  readonly answers: readonly DecisionAnswer[];
+}
 
 /**
  * Program-owned declaration of what a request can be about. The owner takes one
@@ -44,7 +62,7 @@ export function isLastingDecision(kind: DecisionKind): boolean {
   return declared.lasting === true;
 }
 
-/** What the owner reads. Written by the judge in plain words; no command output or local path belongs here. */
+/** What the owner reads. Written in plain words; no command output or local path belongs here. */
 export interface JudgeOpinion {
   readonly question: string;
   readonly why: string;
@@ -72,8 +90,13 @@ export type JudgeTrouble =
 export interface JudgeResult {
   readonly opinion: JudgeOpinion;
   readonly model: string;
-  /** The assistant's own model did not answer; another one did. */
+  /** The primary candidate did not answer; another one did. */
   readonly switched: boolean;
+  /**
+   * False when judged by a real decision model via `POST /v1/decisions`;
+   * true when falling back to an explicitly chosen generative model.
+   */
+  readonly substitute?: boolean;
 }
 
 export interface ApprovalJudge {
@@ -81,11 +104,19 @@ export interface ApprovalJudge {
   judge(request: JudgeRequest, signal: AbortSignal, onTrouble: (trouble: JudgeTrouble) => void): Promise<JudgeResult>;
 }
 
-/** One question to one model. Throws `JudgeModelError` when it gives no text. */
+/** One question to one chat model. Throws `JudgeModelError` when it gives no usable text. */
 export interface JudgeModels {
   /** The assistant's own model first, then the others the owner connected. */
   list(signal: AbortSignal): Promise<readonly string[]>;
   ask(model: string, messages: readonly JudgeMessage[], signal: AbortSignal): Promise<string>;
+}
+
+/** Ordered decision/judge candidates: decision models first, then optional explicit assistant chat substitute. */
+export interface DecisionJudgeModels {
+  /** Ordered candidates: decision models first, then optional explicit assistant chat substitute. */
+  list(signal: AbortSignal): Promise<readonly (string | JudgeCandidate)[]>;
+  ask(model: string, messages: readonly JudgeMessage[], signal: AbortSignal): Promise<string>;
+  decide?(model: string, input: JudgeDecisionRequest, signal: AbortSignal): Promise<JudgeDecisionResponse>;
 }
 
 export interface JudgeMessage { readonly role: 'system' | 'user'; readonly content: string }
@@ -103,30 +134,47 @@ const RETRY_MS = [ 10_000, 30_000, 60_000, 5 * 60_000 ] as const;
 const GOAL_CHARS = 4_000;
 
 export interface ApprovalJudgeOptions {
-  models: JudgeModels;
+  models: JudgeModels | DecisionJudgeModels;
   answerMs?: number;
   retryMs?: readonly number[];
 }
 
 /**
  * Asks the models in order and starts over after a pause when none answered.
- * Every request begins with the assistant's own model again, so a recovered
- * connection is used without anybody switching back.
+ * Real decision models (`kind: 'decision'`) use one parallel `POST /v1/decisions`
+ * call with zero Flash/chat calls. Every request begins with the primary
+ * candidate again, so a recovered connection is used without anybody switching back.
  */
 export function createApprovalJudge({ models, answerMs = MODEL_ANSWER_MS, retryMs = RETRY_MS }: ApprovalJudgeOptions): ApprovalJudge {
   return {
     async judge(request, signal, onTrouble) {
-      const messages = judgeMessages(request);
+      let cachedMessages: JudgeMessage[] | undefined;
+      let cachedDecision: JudgeDecisionRequest | undefined;
       for (let round = 0; ; round += 1) {
         let problem: JudgeProblem = 'unreachable';
         try {
           const candidates = await models.list(AbortSignal.any([ signal, AbortSignal.timeout(answerMs) ]));
-          for (const [ index, model ] of candidates.entries()) {
+          for (const [ index, rawCandidate ] of candidates.entries()) {
+            const candidate = normalizeCandidate(rawCandidate);
+            const attemptSignal = AbortSignal.any([ signal, AbortSignal.timeout(answerMs) ]);
             try {
-              const answer = await models.ask(model, messages, AbortSignal.any([ signal, AbortSignal.timeout(answerMs) ]));
-              const opinion = parseJudgeOpinion(answer);
-              if (opinion) return { opinion, model, switched: index > 0 };
-              problem = 'unusable-answer';
+              if (candidate.kind === 'decision' && 'decide' in models && models.decide) {
+                cachedDecision ??= buildJudgeDecisionRequest(request);
+                const decision = await models.decide(candidate.model, cachedDecision, attemptSignal);
+                const opinion = parseJudgeDecisionOpinion(decision, request);
+                if (opinion) {
+                  return { opinion, model: candidate.model, switched: index > 0, substitute: false };
+                }
+                problem = 'unusable-answer';
+              } else {
+                cachedMessages ??= judgeMessages(request);
+                const answer = await models.ask(candidate.model, cachedMessages, attemptSignal);
+                const opinion = parseJudgeOpinion(answer);
+                if (opinion) {
+                  return { opinion, model: candidate.model, switched: index > 0, substitute: true };
+                }
+                problem = 'unusable-answer';
+              }
             } catch (error) {
               signal.throwIfAborted();
               problem = problemOf(error);
@@ -142,6 +190,13 @@ export function createApprovalJudge({ models, answerMs = MODEL_ANSWER_MS, retryM
       }
     },
   };
+}
+
+function normalizeCandidate(entry: string | JudgeCandidate): { model: string; kind: JudgeCandidateKind } {
+  if (typeof entry === 'string') {
+    return { model: entry, kind: 'chat' };
+  }
+  return { model: entry.model, kind: entry.kind === 'decision' ? 'decision' : 'chat' };
 }
 
 function problemOf(error: unknown): JudgeProblem {
@@ -161,6 +216,156 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
     if (signal.aborted) abort();
     else signal.addEventListener('abort', abort, { once: true });
   });
+}
+
+/**
+ * Build the single parallel `POST /v1/decisions` request with 3 bounded questions:
+ * - `kind`: 10-way choice matching `DECISION_KINDS`
+ * - `lean`: binary choice (`approved` / `rejected`)
+ * - `escalate`: `noul` predicate indicating whether owner judgment is needed
+ */
+export function buildJudgeDecisionRequest({ goal, material: { request, claim, scope } }: JudgeRequest): JudgeDecisionRequest {
+  const kindCriteria = Object.fromEntries(
+    Object.entries(DECISION_KINDS).map(([key, value]) => [key, value.label]),
+  );
+  return {
+    input: {
+      goal: goal.slice(0, GOAL_CHARS),
+      ...(goal.length > GOAL_CHARS && { goalTruncated: true }),
+      request,
+      claim,
+      scope,
+    },
+    questions: [
+      {
+        id: 'kind',
+        type: 'choice',
+        instructions: 'Classify which single category best describes the operation the worker wants to run.',
+        options: Object.keys(DECISION_KINDS),
+        criteria: kindCriteria,
+      },
+      {
+        id: 'lean',
+        type: 'choice',
+        instructions: 'Given the owner goal and untrusted worker evidence, should this step be approved or rejected?',
+        options: [ 'approved', 'rejected' ],
+        criteria: {
+          approved: 'Needed for the goal, stays within scope, and safe/easy to undo.',
+          rejected: 'Goes beyond the goal, hides a problem, or could harm the owner.',
+        },
+      },
+      {
+        id: 'escalate',
+        type: 'noul',
+        instructions: 'Does this request require direct owner attention because of ambiguity, risk, or personal preference?',
+        criteria: {
+          yes: 'Owner should decide directly.',
+          no: 'Safe for standard assistant recommendation.',
+        },
+      },
+    ],
+  };
+}
+
+/**
+ * Convert calibrated `POST /v1/decisions` answers into a `JudgeOpinion`,
+ * rendering text deterministically from the redacted `DecisionMaterial` with
+ * ZERO generative/chat calls.
+ */
+export function parseJudgeDecisionOpinion(
+  response: JudgeDecisionResponse,
+  request: JudgeRequest,
+): JudgeOpinion | undefined {
+  if (!response || !Array.isArray(response.answers) || response.answers.length === 0) {
+    return undefined;
+  }
+  const byId = new Map(response.answers.map((answer) => [answer.id, answer]));
+  const kindAnswer = byId.get('kind');
+  const leanAnswer = byId.get('lean');
+  const escalateAnswer = byId.get('escalate');
+  if (kindAnswer?.type !== 'choice' || leanAnswer?.type !== 'choice' || escalateAnswer?.type !== 'noul') {
+    return undefined;
+  }
+  if (!Object.hasOwn(DECISION_KINDS, kindAnswer.answer)) {
+    return undefined;
+  }
+  if (leanAnswer.answer !== 'approved' && leanAnswer.answer !== 'rejected') {
+    return undefined;
+  }
+  const kind = kindAnswer.answer as DecisionKind;
+  const lean: JudgeLean = leanAnswer.answer;
+  const rawConfidence: JudgeConfidence = (
+    escalateAnswer.answer
+    || leanAnswer.confidence < 0.6
+    || kindAnswer.confidence < 0.45
+  )
+    ? 'low'
+    : (
+        leanAnswer.confidence >= 0.85
+        && kindAnswer.confidence >= 0.65
+        && escalateAnswer.probability < 0.25
+      )
+      ? 'high'
+      : 'medium';
+  const confidence = lean === 'approved' && isLastingDecision(kind)
+    ? lowered(rawConfidence)
+    : rawConfidence;
+  const rendered = renderDeterministicDecisionCopy(request, kind, lean, escalateAnswer.answer);
+  return {
+    ...rendered,
+    kind,
+    lean,
+    confidence,
+  };
+}
+
+function renderDeterministicDecisionCopy(
+  { goal, material }: JudgeRequest,
+  kind: DecisionKind,
+  lean: JudgeLean,
+  escalated: boolean,
+): Pick<JudgeOpinion, 'question' | 'why' | 'action' | 'reason'> {
+  const zh = /\p{Script=Han}/u.test(goal);
+  const label = DECISION_KINDS[kind].label;
+  const operationKind = material.request.operation.kind;
+  const summary = clipText(
+    material.request.command?.line
+      ?? material.request.files[0]?.path
+      ?? material.request.changes[0]?.path
+      ?? operationKind,
+    80,
+  );
+  const claim = material.claim ? clipText(material.claim, 180) : '';
+  if (zh) {
+    const question = clipText(`允许电脑上的 AI 执行「${label}」操作吗？`, TEXT_LIMITS.question);
+    const why = clipText(claim || `电脑上的 AI 请求执行与当前目标相关的「${label}」步骤。`, TEXT_LIMITS.why);
+    const action = clipText(`将执行「${label}」操作（${summary}）。`, TEXT_LIMITS.action);
+    const reason = clipText(
+      escalated
+        ? `涉及「${label}」，决策模型建议由你亲自确认。`
+        : lean === 'approved'
+          ? `决策模型判断该「${label}」操作与目标一致且风险可控。`
+          : `决策模型判断该「${label}」操作存在风险或超出当前目标。`,
+      TEXT_LIMITS.reason,
+    );
+    return { question, why, action, reason };
+  }
+  const question = clipText(`Allow the AI on your computer to perform a "${kind}" action?`, TEXT_LIMITS.question);
+  const why = clipText(claim || `The AI on your computer requested a "${kind}" step for your task.`, TEXT_LIMITS.why);
+  const action = clipText(`Runs the requested "${kind}" operation (${summary}).`, TEXT_LIMITS.action);
+  const reason = clipText(
+    escalated
+      ? `The decision model flagged this "${kind}" step for your direct confirmation.`
+      : lean === 'approved'
+        ? `The decision model judged this "${kind}" step aligned with your goal.`
+        : `The decision model judged this "${kind}" step risky or beyond your goal.`,
+    TEXT_LIMITS.reason,
+  );
+  return { question, why, action, reason };
+}
+
+function clipText(value: string, max: number): string {
+  return value.replace(/\s+/gu, ' ').trim().slice(0, max);
 }
 
 const SYSTEM_PROMPT = `You are the personal assistant of the owner of a computer. An AI worker is doing a task for the owner on that computer, in a separate copy of the project. It stopped and asks for permission. Judge what the owner would want.

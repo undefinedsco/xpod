@@ -1598,4 +1598,44 @@ describe('AiGatewayHandler Retry-After wire boundary', () => {
       routing: { policy: 'home-first', privacy: 'local-only' },
     }));
   });
+
+  it('handles POST /v1/decisions with validation, routing headers, and normalized JSON response', async () => {
+    const decisionResponse = {
+      id: 'dec_1',
+      model: 'linx-decision',
+      answers: [{ id: 'safe', type: 'noul', answer: true, probability: 0.91, confidence: 0.91 }],
+      usage: { input_tokens: 15, output_tokens: 0, total_tokens: 15 },
+    };
+    const service = {
+      execute: vi.fn(),
+      complete: vi.fn(),
+      executeDecision: vi.fn(async () => decisionResponse),
+      listModels: vi.fn(),
+    };
+    const { server, routes } = createServer();
+    registerAiGatewayRoutes(server, { service: service as any });
+
+    const badRes = await callRoute(routes, 'POST /v1/decisions', request('/v1/decisions', {
+      model: 'linx-decision',
+      input: 'evidence',
+      questions: [],
+    }));
+    expect(badRes.statusCode).toBe(400);
+    expect(JSON.parse(badRes.body)).toMatchObject({ error: { code: 'invalid_request' } });
+    expect(service.executeDecision).not.toHaveBeenCalled();
+
+    const okReq = request('/v1/decisions', {
+      model: 'linx-decision',
+      input: { op: 'test' },
+      questions: [{ id: 'safe', type: 'noul', instructions: 'Safe?' }],
+    });
+    okReq.headers['x-xpod-routing-policy'] = 'cost-free';
+    const okRes = await callRoute(routes, 'POST /v1/decisions', okReq);
+    expect(okRes.statusCode).toBe(200);
+    expect(JSON.parse(okRes.body)).toEqual(decisionResponse);
+    expect(service.executeDecision).toHaveBeenCalledWith(expect.objectContaining({
+      routing: { policy: 'cost-free', privacy: 'default' },
+      request: expect.objectContaining({ model: 'linx-decision' }),
+    }));
+  });
 });

@@ -3955,6 +3955,18 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     return assistantModelOf(await db.findByIri(agentResource, this.assistantIri(context)));
   }
 
+  /** The explicit decision model the owner chose in Pod AI config (`decisionModel`). */
+  public async readDecisionModel(context: StoreContext): Promise<string | undefined> {
+    const db = await this.getDb(context);
+    try {
+      const config = await db.findById(AIConfig, 'config');
+      const raw = typeof config?.decisionModel === 'string' ? config.decisionModel : undefined;
+      return raw?.trim() ? normalizeAIConfigModelId(raw) || undefined : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Run a read or one same-document conditional patch of the attempt-bound
    * approval delivery marker. The accepted Run projection marker and this
