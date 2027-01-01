@@ -195,6 +195,7 @@ export class HostDirectHttpServer {
     this.executorOptions = {
       scannerRegistry: options.scannerRegistry,
       continuationRegistry: options.continuationRegistry,
+      queue: options.queue,
       homeDir: options.homeDir,
       allowedSessionRoots: options.allowedSessionRoots,
       runner: options.runner,

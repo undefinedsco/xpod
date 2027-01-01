@@ -1,24 +1,34 @@
+import { defaultContinuationQueue, type PerSessionContinuationQueue } from './continue-queue.js';
 import {
   createDefaultContinuationRegistry,
   defaultPiSessionRoots,
   executeContinuation,
+  executeCreateSession,
   type ContinueCommandRunner,
   type ContinueMode,
   type HostHarnessContinuationRegistry,
+  type HostSessionActionCapabilities,
 } from './continue.js';
 import { redactSecrets } from './redaction.js';
 import type { HostHarnessScannerRegistry } from './registry.js';
 import type { HostHarnessSessionMessage } from './types.js';
 import { executeReadMessagesJob } from './worker.js';
 
-export type HostRpcOp = 'read_messages' | 'continue';
+export type HostRpcOp = 'read_messages' | 'continue' | 'start';
 
 export type HostRpcResult =
   | {
     ok: true;
     result:
       | { messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
-      | { replyText: string; newNativeSessionId?: string; model?: string };
+      | {
+        replyText: string;
+        newNativeSessionId?: string;
+        model?: string;
+        cwd?: string;
+        queued?: boolean;
+        queuedMessageId?: string;
+      };
   }
   | {
     ok: false;
@@ -27,13 +37,14 @@ export type HostRpcResult =
       message: string;
       sessionStatus?: 'active';
       suggestion?: 'fork_or_wait';
-      capabilities?: { canTakeover: boolean; canFork: boolean };
+      capabilities?: HostSessionActionCapabilities;
     };
   };
 
 export interface HostRpcExecutorOptions {
   scannerRegistry?: HostHarnessScannerRegistry;
   continuationRegistry?: HostHarnessContinuationRegistry;
+  queue?: PerSessionContinuationQueue;
   homeDir?: string;
   allowedSessionRoots?: readonly string[];
   runner?: ContinueCommandRunner;
@@ -117,6 +128,7 @@ export async function executeHostRpc(
         allowedSessionRoots: harnessId === 'pi' ? allowedSessionRoots : undefined,
         timeoutMs: options.timeoutMs,
         registry,
+        queue: options.queue ?? defaultContinuationQueue,
         runner: options.runner,
       });
       if (execResult.ok) {
@@ -126,6 +138,8 @@ export async function executeHostRpc(
             replyText: redactSecrets(execResult.replyText),
             ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
             ...(execResult.model ? { model: execResult.model } : {}),
+            ...(execResult.queued ? { queued: true } : {}),
+            ...(execResult.queuedMessageId ? { queuedMessageId: execResult.queuedMessageId } : {}),
           },
         };
       }
@@ -138,6 +152,50 @@ export async function executeHostRpc(
             suggestion: 'fork_or_wait',
             capabilities: 'capabilities' in execResult ? execResult.capabilities : { canTakeover: false, canFork: true },
             message: redactSecrets(execResult.message),
+          },
+        };
+      }
+      return {
+        ok: false,
+        error: {
+          code: execResult.code || 'execution_failed',
+          message: redactSecrets(execResult.message),
+        },
+      };
+    }
+
+    if (op === 'start') {
+      const harnessId = typeof payload.harnessId === 'string' ? payload.harnessId.trim() : '';
+      const prompt = typeof payload.prompt === 'string' ? payload.prompt : '';
+      const cwd = typeof payload.cwd === 'string' ? payload.cwd : '';
+      const model = typeof payload.model === 'string' ? payload.model : undefined;
+      if (!harnessId || !prompt.trim() || !cwd.trim()) {
+        return {
+          ok: false,
+          error: { code: 'invalid_request', message: 'harnessId, cwd, and prompt are required' },
+        };
+      }
+      const allowedSessionRoots = options.allowedSessionRoots ?? defaultPiSessionRoots();
+      const registry = options.continuationRegistry ?? createDefaultContinuationRegistry({
+        allowedSessionRoots,
+      });
+      const execResult = await executeCreateSession({
+        harnessId,
+        prompt,
+        cwd,
+        ...(model !== undefined ? { model } : {}),
+        timeoutMs: options.timeoutMs,
+        registry,
+        runner: options.runner,
+      });
+      if (execResult.ok) {
+        return {
+          ok: true,
+          result: {
+            replyText: redactSecrets(execResult.replyText),
+            cwd: execResult.cwd,
+            ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
+            ...(execResult.model ? { model: execResult.model } : {}),
           },
         };
       }
