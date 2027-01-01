@@ -1,6 +1,6 @@
 # 判断材料与判例
 
-> 状态：**方向已获用户同意（2026-12-31），全文待用户过目，尚未实现。** 第 6 节各步合入前，运行时仍按 [`worker-workspace-and-permissions.md`](worker-workspace-and-permissions.md) §3 执行。
+> 状态：**设计已获用户同意（2026-12-31），尚未实现。** 第 6 节各步合入前，运行时仍按 [`worker-workspace-and-permissions.md`](worker-workspace-and-permissions.md) §3 执行。
 > 范围：所有“停下来问”的请求由谁定、凭什么定、定完留下什么。worker 和云端任务相同；和助理聊天时怎么用还在讨论，不在本文。
 > 与 [`autonomy-approval-and-decision-model.md`](autonomy-approval-and-decision-model.md) 或 LinX 文档冲突时，以本文为准。
 
