@@ -8,15 +8,17 @@ import {
  * What an executor asks for, in full, for its owner on the execution device.
  *
  * This is private device data: commands, paths, diffs and the executor's own
- * words. It is kept only in the device's private storage while the request is
- * open and is served only to the owner's local session; none of it enters the
- * Pod, whose approval record keeps fixed wording only.
+ * words. It is kept in the device's private storage while the request is open
+ * and is served only to the owner's local session. The Pod's approval record
+ * keeps fixed wording only; what was decided on is kept next to it, without
+ * secrets, as `DecisionMaterial`.
  */
 export interface ApprovalDetail {
   /** The ACP tool kind and title the executor reported. */
   operation: { kind?: string; title?: string };
   command?: {
     line: string;
+    truncated?: true;
     /** Relative to the workspace when inside it, absolute otherwise. */
     cwd?: string;
     cwdOutside?: boolean;
@@ -72,7 +74,7 @@ export function buildApprovalDetail(request: AcpPermissionRequest): ApprovalDeta
   const cwdValue = firstString(input, P.cwdFields);
   const cwdPlace = cwdValue !== undefined ? place(cwdValue) : undefined;
   const command = line === undefined ? undefined : {
-    line: clip(line, L.commandChars),
+    line: clip(line, L.commandChars), ...(line.length > L.commandChars && { truncated: true as const }),
     ...(cwdPlace && { cwd: cwdPlace.path, ...(cwdPlace.outside && { cwdOutside: true }) }),
   };
 

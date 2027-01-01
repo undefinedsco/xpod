@@ -29,7 +29,8 @@ export function assertCliPublicationClosure(manifest: Record<string, any>, membe
   for (const field of ['dependencies', 'optionalDependencies', 'peerDependencies']) {
     for (const name of Object.keys(manifest[field] ?? {})) {
       if (!(isCli && field === 'dependencies' && name === '@undefineds.co/xpod-client')
-        && !(field === 'peerDependencies' && ['@undefineds.co/xpod-cli', '@undefineds.co/xpod-client'].includes(manifest.name) && name === '@inrupt/solid-client-authn-node' && manifest.peerDependenciesMeta?.[name]?.optional === true && manifest.peerDependencies[name] === '^3.1.1')) {
+        && !(field === 'peerDependencies' && ['@undefineds.co/xpod-cli', '@undefineds.co/xpod-client'].includes(manifest.name) && name === '@inrupt/solid-client-authn-node' && manifest.peerDependenciesMeta?.[name]?.optional === true && manifest.peerDependencies[name] === '^3.1.1')
+        && !(field === 'peerDependencies' && manifest.name === '@undefineds.co/xpod-client' && name === 'werift' && manifest.peerDependenciesMeta?.[name]?.optional === true && manifest.peerDependencies[name] === '^0.29.5')) {
         throw new Error('Unexpected CLI/client runtime dependency: ' + name);
       }
     }

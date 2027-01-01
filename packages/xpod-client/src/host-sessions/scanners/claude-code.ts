@@ -1,4 +1,5 @@
 import * as path from 'node:path';
+import { isClaudeRemoteControlBridgeSource } from '../continue.js';
 import {
   asNonEmptyString,
   extractTextFromContent,
@@ -16,10 +17,17 @@ import {
 } from '../fs-utils.js';
 import type {
   HostHarnessScanOptions,
+  HostHarnessMessageActivity,
   HostHarnessSessionMessage,
   HostHarnessSessionScanner,
   HostHarnessSessionSummary,
 } from '../types.js';
+import {
+  buildActivityLabel,
+  classifyActivityKind,
+  extractActivityDetail,
+  isToolOutputError,
+} from './activity-utils.js';
 
 const SKIPPED_TYPES = new Set([
   'queue-operation',
@@ -51,7 +59,27 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
 
     const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);
+    const targetSessionId = options.nativeSessionId?.trim() || undefined;
     const results: HostHarnessSessionSummary[] = [];
+
+    if (targetSessionId) {
+      const targetFileName = `${targetSessionId}.jsonl`;
+      const exactMatch = files.find((file) => path.basename(file.path) === targetFileName);
+      if (exactMatch) {
+        const summary = await this.parseFile(exactMatch.path, exactMatch.mtimeMs, maxBytes, options);
+        if (summary && summary.nativeSessionId === targetSessionId && matchesCwdFilter(summary.cwd, options.cwd)) {
+          return [summary];
+        }
+      }
+      for (const file of files) {
+        if (file === exactMatch) continue;
+        const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options);
+        if (!summary || summary.nativeSessionId !== targetSessionId) continue;
+        if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
+        return [summary];
+      }
+      return [];
+    }
 
     for (const file of files) {
       if (results.length >= limit) break;
@@ -86,6 +114,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
     let summaryTitle: string | undefined;
     const messages: HostHarnessSessionMessage[] = [];
     const seenKeys = new Set<string>();
+    const activityById = new Map<string, HostHarnessMessageActivity>();
 
     for (let i = 0; i < records.length; i += 1) {
       const record = records[i]!;
@@ -127,11 +156,48 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       if (messageModel) model = messageModel;
 
       const role = recordType;
-      const content = extractTextFromContent(message.content, new Set(['text']));
-      if (!content) continue;
+      if (role === 'user' && Array.isArray(message.content)) {
+        for (const block of message.content) {
+          if (!isRecord(block) || block.type !== 'tool_result') continue;
+          const toolUseId = asNonEmptyString(block.tool_use_id);
+          if (!toolUseId) continue;
+          const activity = activityById.get(toolUseId);
+          if (!activity) continue;
+          const explicitIsError = typeof block.is_error === 'boolean' ? block.is_error : undefined;
+          const failed = isToolOutputError(block.content, explicitIsError);
+          activity.status = failed ? 'failed' : 'completed';
+          const detail = extractActivityDetail(block.content, failed, activity.kind);
+          if (detail) activity.detail = detail;
+        }
+      }
 
       const rawKey = asNonEmptyString(record.uuid) ?? asNonEmptyString(message.id) ?? `${role}:${i}`;
       if (seenKeys.has(rawKey)) continue;
+
+      const content = extractTextFromContent(message.content, new Set(['text']));
+      const activities: HostHarnessMessageActivity[] = [];
+      if (role === 'assistant' && Array.isArray(message.content)) {
+        for (let bIdx = 0; bIdx < message.content.length; bIdx += 1) {
+          const block = message.content[bIdx];
+          if (!isRecord(block) || block.type !== 'tool_use') continue;
+          const toolName = asNonEmptyString(block.name) ?? 'tool';
+          const explicitId = asNonEmptyString(block.id);
+          const rawId = explicitId ?? `${asNonEmptyString(record.uuid) ?? asNonEmptyString(message.id) ?? i}:tool:${bIdx}`;
+          const activity: HostHarnessMessageActivity = {
+            id: rawId,
+            kind: classifyActivityKind(toolName),
+            toolName,
+            label: buildActivityLabel(toolName, block.input),
+            status: 'running',
+          };
+          activities.push(activity);
+          if (explicitId) {
+            activityById.set(explicitId, activity);
+          }
+        }
+      }
+
+      if (!content && activities.length === 0) continue;
       seenKeys.add(rawKey);
 
       messages.push({
@@ -140,6 +206,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
         content,
         createdAt: normalizedTs ?? fallbackIso,
         senderName: role === 'user' ? 'User' : this.displayName,
+        ...(activities.length > 0 ? { activities } : {}),
       });
     }
 
@@ -155,7 +222,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       model,
       sourcePath: filePath,
       resumable: this.resumable,
-      canTakeover: true,
+      canTakeover: !isClaudeRemoteControlBridgeSource(filePath),
       canFork: true,
       executorId: this.executorId,
       createdAt,

@@ -1,6 +1,6 @@
 {
   "name": "@undefineds.co/ai-connections-runtime",
-  "version": "0.1.15",
+  "version": "0.1.16",
   "private": false,
   "type": "module",
   "license": "MIT",
@@ -53,7 +53,7 @@
     "test": "vitest run --config ../../vitest.packages.config.mts"
   },
   "dependencies": {
-    "@undefineds.co/models": "0.2.68",
+    "@undefineds.co/models": "0.2.69",
     "@undefineds.co/extension-host-contracts": "workspace:*"
   },
   "devDependencies": {

@@ -562,4 +562,513 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       broker.close();
     }
   });
+
+  it('forwards active Claude resume to the host (canQueueUntilIdle) and answers 202 with a pollable job instead of holding the request', async () => {
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 50 });
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const router = new HostTransportRouter([
+      new CloudBrokerRelayTransport({ broker, defaultWaitMs: 50 }),
+    ]);
+    const dataPlane = new HostSessionDataPlane({
+      catalog,
+      router,
+      defaultContinueTimeoutMs: 50,
+      now: () => new Date('2026-12-30T02:00:00.000Z'),
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { dataPlane, broker });
+    const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+
+    try {
+      const syncRes = await invokeRoute(routes.get('POST /api/host-sessions/sync')!, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          hostId: 'host_mac',
+          hostName: 'Mac mini',
+          deviceId: 'dev_cq',
+          syncedAt: '2026-12-30T02:00:00.000Z',
+          sessions: [{
+            harnessId: 'claude-code',
+            harnessName: 'Claude Code',
+            nativeSessionId: 'cc-queue-idle-1',
+            title: 'Active Claude session',
+            status: 'active',
+            resumable: true,
+            canQueueUntilIdle: true,
+            updatedAt: '2026-12-30T02:00:00.000Z',
+            messageCount: 1,
+          }],
+        },
+      });
+      expect(syncRes.status).toBe(200);
+      const claudeKey = syncRes.json.items[0].sessionKey;
+
+      const res = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${claudeKey}/continue`,
+        params: { threadId: claudeKey },
+        auth: aliceAuth,
+        body: { prompt: 'from phone', mode: 'resume' },
+      });
+      expect(res.status).toBe(202);
+      expect(res.json.status).toBe('queued');
+      expect(res.json.pollPath).toContain('/api/host-sessions/jobs/');
+
+      // The job survives past the wait window and is still claimable by the host.
+      const job = await broker.waitForNextJob({ deviceId: 'dev_cq', ownerWebId: ALICE_WEB_ID, waitMs: 500 });
+      expect(job?.op).toBe('continue');
+    } finally {
+      broker.close();
+    }
+  });
+
+  it('forwards active resume when canContinueWhileActive is true and returns HTTP 200 delivery=queued, while keeping 409 when false', async () => {
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 2_000 });
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const router = new HostTransportRouter([
+      new CloudBrokerRelayTransport({ broker, defaultWaitMs: 2_000 }),
+    ]);
+    const dataPlane = new HostSessionDataPlane({
+      catalog,
+      router,
+      defaultContinueTimeoutMs: 2_000,
+      now: () => new Date('2026-12-30T02:00:00.000Z'),
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { dataPlane, broker });
+    const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+
+    try {
+      const syncRes = await invokeRoute(routes.get('POST /api/host-sessions/sync')!, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          hostId: 'host_mac',
+          hostName: 'Mac mini',
+          deviceId: 'dev_q',
+          syncedAt: '2026-12-30T02:00:00.000Z',
+          sessions: [
+            {
+              harnessId: 'codex',
+              harnessName: 'Codex',
+              nativeSessionId: 'cx-active-queue-1',
+              title: 'Active Codex session',
+              status: 'active',
+              resumable: true,
+              canContinueWhileActive: true,
+              updatedAt: '2026-12-30T02:00:00.000Z',
+              messageCount: 1,
+            },
+            {
+              harnessId: 'pi',
+              harnessName: 'Pi',
+              nativeSessionId: 'pi-active-busy-1',
+              title: 'Active Pi session',
+              status: 'active',
+              resumable: true,
+              canContinueWhileActive: false,
+              updatedAt: '2026-12-30T02:00:00.000Z',
+              messageCount: 1,
+            },
+          ],
+        },
+      });
+      expect(syncRes.status).toBe(200);
+      const codexKey = syncRes.json.items.find((i: any) => i.harnessId === 'codex').sessionKey;
+      const claudeKey = syncRes.json.items.find((i: any) => i.harnessId === 'pi').sessionKey;
+
+      // Active session whose adapter declares neither canContinueWhileActive nor canQueueUntilIdle still short-circuits to 409 session_busy
+      const busyRes = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${claudeKey}/continue`,
+        params: { threadId: claudeKey },
+        auth: aliceAuth,
+        body: { prompt: 'Should be busy', mode: 'resume' },
+      });
+      expect(busyRes.status).toBe(409);
+      expect(busyRes.json.error).toBe('session_busy');
+      expect(busyRes.json.capabilities.canContinueWhileActive).toBe(false);
+
+      // Active Codex session forwards continue RPC and returns HTTP 200 delivery: 'queued'
+      const waiter = broker.waitForNextJob({ deviceId: 'dev_q', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const queuePromise = invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${codexKey}/continue`,
+        params: { threadId: codexKey },
+        auth: aliceAuth,
+        body: { prompt: 'Queued follow-up', mode: 'resume' },
+      });
+      const job = (await waiter)!;
+      expect(job.op).toBe('continue');
+
+      const completeRes = await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${job.jobId}/complete`,
+        params: { jobId: job.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_q',
+          claimToken: job.claimToken,
+          outcome: {
+            ok: true,
+            replyText: '',
+            newNativeSessionId: 'cx-active-queue-1',
+            queued: true,
+            queuedMessageId: 'msg-q-123',
+          },
+        },
+      });
+      expect(completeRes.status).toBe(200);
+
+      const queueRes = await queuePromise;
+      expect(queueRes.status).toBe(200);
+      expect(queueRes.json).toEqual({
+        ok: true,
+        delivery: 'queued',
+        queued: true,
+        queuedMessageId: 'msg-q-123',
+        replyText: '',
+        sessionKey: codexKey,
+        nativeSessionId: 'cx-active-queue-1',
+        mode: 'resume',
+        transportId: 'cloud-broker-relay',
+      });
+
+      // Host returning session_busy with canContinueWhileActive=false preserves the flag through HostSessionSyncHandler
+      const busyWaiter = broker.waitForNextJob({ deviceId: 'dev_q', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const daemonDownPromise = invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${codexKey}/continue`,
+        params: { threadId: codexKey },
+        auth: aliceAuth,
+        body: { prompt: 'Daemon stopped', mode: 'resume' },
+      });
+      const busyJob = (await busyWaiter)!;
+      await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${busyJob.jobId}/complete`,
+        params: { jobId: busyJob.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_q',
+          claimToken: busyJob.claimToken,
+          outcome: {
+            ok: false,
+            code: 'session_busy',
+            sessionStatus: 'active',
+            suggestion: 'fork_or_wait',
+            capabilities: { canTakeover: true, canFork: true, canContinueWhileActive: false },
+            message: 'daemon stopped',
+          },
+        },
+      });
+      const daemonDownRes = await daemonDownPromise;
+      expect(daemonDownRes.status).toBe(409);
+      expect(daemonDownRes.json.error).toBe('session_busy');
+      expect(daemonDownRes.json.capabilities).toEqual({
+        canTakeover: true,
+        canFork: true,
+        canContinueWhileActive: false,
+      });
+    } finally {
+      broker.close();
+    }
+  });
+
+  it('aggregates synced harnesses[].models per owner/device on GET /api/host-sessions and validates/forwards model on /continue', async () => {
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 5_000 });
+    try {
+      const router = new HostTransportRouter([
+        new CloudBrokerRelayTransport({ broker, defaultWaitMs: 5_000 }),
+      ]);
+      const dataPlane = new HostSessionDataPlane({ catalog, router });
+      const { server, routes } = makeMockServer();
+      registerHostSessionRoutes(server, { dataPlane, broker });
+      const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+      const bobAuth = { type: 'solid' as const, webId: BOB_WEB_ID, requestedPodUrl: 'https://pods.example/bob/' };
+
+      const syncRes = await invokeRoute(routes.get('POST /api/host-sessions/sync')!, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          hostId: 'mac-mini',
+          deviceId: 'dev_agy_1',
+          harnesses: [
+            {
+              harnessId: 'antigravity',
+              harnessName: 'Antigravity',
+              supportsCreate: true,
+              models: [
+                { id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+                { id: '--injected', name: 'Should Be Dropped' },
+              ],
+            },
+          ],
+          sessions: [
+            {
+              harnessId: 'antigravity',
+              harnessName: 'Antigravity',
+              nativeSessionId: 'agy-cli-model-1',
+              title: 'Model forwarding test',
+              sourcePath: '/Users/alice/.gemini/antigravity-cli/brain/agy-cli-model-1/.system_generated/logs/transcript.jsonl',
+              status: 'completed',
+              resumable: true,
+              canTakeover: true,
+              canFork: true,
+              messageCount: 1,
+              updatedAt: '2026-12-26T00:00:00.000Z',
+            },
+          ],
+        },
+      });
+      expect(syncRes.status).toBe(200);
+      const sessionKey = syncRes.json.items[0].sessionKey;
+
+      // Alice sees merged models for dev_agy_1 (and invalid model IDs were stripped).
+      const listAlice = await invokeRoute(routes.get('GET /api/host-sessions')!, {
+        method: 'GET',
+        url: '/api/host-sessions?device=dev_agy_1',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+      });
+      expect(listAlice.status).toBe(200);
+      expect(listAlice.json.harnesses).toEqual(expect.arrayContaining([
+        {
+          harnessId: 'antigravity',
+          harnessName: 'Antigravity',
+          supportsCreate: true,
+          models: [{ id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }],
+        },
+      ]));
+
+      // Bob is strictly isolated and does not see Alice's discovered models.
+      const listBob = await invokeRoute(routes.get('GET /api/host-sessions')!, {
+        method: 'GET',
+        url: '/api/host-sessions',
+        auth: bobAuth,
+      });
+      expect(listBob.status).toBe(200);
+      const bobAgy = listBob.json.harnesses.find((h: any) => h.harnessId === 'antigravity');
+      expect(bobAgy?.models).toBeUndefined();
+
+      // Invalid model on /continue returns 400 invalid_request.
+      const badModel = await invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${sessionKey}/continue`,
+        params: { threadId: sessionKey },
+        auth: aliceAuth,
+        body: { prompt: 'hi', mode: 'resume', model: '--dangerously-skip-permissions' },
+      });
+      expect(badModel.status).toBe(400);
+      expect(badModel.json.error).toBe('invalid_request');
+
+      // Valid model on /continue is forwarded to the broker RPC request payload.
+      const waiter = broker.waitForNextJob({ deviceId: 'dev_agy_1', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const contPromise = invokeRoute(routes.get('POST /api/host-sessions/:threadId/continue')!, {
+        method: 'POST',
+        url: `/api/host-sessions/${sessionKey}/continue`,
+        params: { threadId: sessionKey },
+        auth: aliceAuth,
+        body: { prompt: 'Reply ORCH_T2', mode: 'resume', model: 'gemini-pro-orchestrator-neon' },
+      });
+      const job = (await waiter)!;
+      expect((job.request as any).model).toBe('gemini-pro-orchestrator-neon');
+
+      await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${job.jobId}/complete`,
+        params: { jobId: job.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_agy_1',
+          claimToken: job.claimToken,
+          outcome: { ok: true, replyText: 'ORCH_T2', model: 'gemini-pro-orchestrator-neon' },
+        },
+      });
+      const contRes = await contPromise;
+      expect(contRes.status).toBe(200);
+      expect(contRes.json.replyText).toBe('ORCH_T2');
+      expect(contRes.json.model).toBe('gemini-pro-orchestrator-neon');
+    } finally {
+      broker.close();
+    }
+  });
+
+  it('sanitizes and forwards optional message activities on GET /api/host-sessions/:sessionKey/messages without bloating syncCatalog', async () => {
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 5_000 });
+    try {
+      const router = new HostTransportRouter([
+        new CloudBrokerRelayTransport({ broker, defaultWaitMs: 5_000 }),
+      ]);
+      const dataPlane = new HostSessionDataPlane({ catalog, router });
+      const { server, routes } = makeMockServer();
+      registerHostSessionRoutes(server, { dataPlane, broker });
+      const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+
+      const syncRes = await invokeRoute(routes.get('POST /api/host-sessions/sync')!, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          hostId: 'host_act',
+          hostName: 'MacBook',
+          deviceId: 'dev_act_1',
+          sessions: [{
+            harnessId: 'claude-code',
+            harnessName: 'Claude Code',
+            nativeSessionId: 'cc-act-1',
+            title: 'Activities Session',
+            status: 'completed',
+            resumable: true,
+            messageCount: 2,
+            messages: [{
+              key: 'm1',
+              role: 'user',
+              content: 'Run tests',
+              createdAt: '2026-04-01T00:00:00.000Z',
+              activities: [{ id: 'ignored', kind: 'command', toolName: 'Bash', label: 'should not persist in catalog' }],
+            }],
+          }],
+        },
+      });
+      expect(syncRes.status).toBe(200);
+      const sessionKey = syncRes.json.items[0].sessionKey;
+
+      const listRes = await invokeRoute(routes.get('GET /api/host-sessions')!, {
+        method: 'GET',
+        url: '/api/host-sessions',
+        auth: aliceAuth,
+      });
+      expect(listRes.status).toBe(200);
+      const listed = listRes.json.sessions.find((s: any) => s.sessionKey === sessionKey);
+      expect(listed).toBeDefined();
+      expect(listed.messages).toBeUndefined();
+      expect(listed.activities).toBeUndefined();
+
+      const waiter = broker.waitForNextJob({ deviceId: 'dev_act_1', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const readPromise = invokeRoute(routes.get('GET /api/host-sessions/:sessionKey/messages')!, {
+        method: 'GET',
+        url: `/api/host-sessions/${sessionKey}/messages`,
+        params: { sessionKey },
+        auth: aliceAuth,
+      });
+      const job = (await waiter)!;
+      expect(job.op).toBe('read_messages');
+
+      await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${job.jobId}/complete`,
+        params: { jobId: job.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_act_1',
+          claimToken: job.claimToken,
+          outcome: {
+            ok: true,
+            messages: [
+              { key: 'm1', role: 'user', content: 'Run tests', createdAt: '2026-04-01T00:00:00.000Z' },
+              {
+                key: 'm2',
+                role: 'assistant',
+                content: '',
+                createdAt: '2026-04-01T00:00:01.000Z',
+                activities: [{
+                  id: 'tu-1\u0000',
+                  kind: 'command',
+                  toolName: 'Bash',
+                  label: 'bun test Bearer secret_token_12345678',
+                  detail: 'Exit code 0 with sk-proj-1234567890abcdef1234',
+                  status: 'completed',
+                }],
+              },
+            ],
+            nextCursor: null,
+            hasMore: false,
+          },
+        },
+      });
+
+      const readRes = await readPromise;
+      expect(readRes.status).toBe(200);
+      expect(readRes.json.messages[0].activities).toBeUndefined();
+      expect(readRes.json.messages[1].activities).toEqual([{
+        id: 'tu-1',
+        kind: 'command',
+        toolName: 'Bash',
+        label: 'bun test Bearer [REDACTED]',
+        detail: 'Exit code 0 with [REDACTED]',
+        status: 'completed',
+      }]);
+    } finally {
+      broker.close();
+    }
+  });
+
+  it('preserves and sanitizes outcome.cwd through parseJobOutcome -> completeJob -> startSession', async () => {
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 5_000 });
+    try {
+      const router = new HostTransportRouter([
+        new CloudBrokerRelayTransport({ broker, defaultWaitMs: 5_000 }),
+      ]);
+      const dataPlane = new HostSessionDataPlane({
+        catalog,
+        router,
+        ownedDeviceIds: async () => ['dev_start_cwd'],
+      });
+      const { server, routes } = makeMockServer();
+      registerHostSessionRoutes(server, { dataPlane, broker });
+      const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+
+      const waiter = broker.waitForNextJob({ deviceId: 'dev_start_cwd', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const startPromise = invokeRoute(routes.get('POST /api/host-sessions/start')!, {
+        method: 'POST',
+        url: '/api/host-sessions/start',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          deviceId: 'dev_start_cwd',
+          harnessId: 'codex',
+          prompt: 'init workspace',
+        },
+      });
+      const job = (await waiter)!;
+      expect(job.op).toBe('start');
+
+      await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${job.jobId}/complete`,
+        params: { jobId: job.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_start_cwd',
+          claimToken: job.claimToken,
+          outcome: {
+            ok: true,
+            replyText: 'started',
+            newNativeSessionId: 'cx-started-1',
+            cwd: '/Users/alice/project\u0000\n',
+          },
+        },
+      });
+
+      const startRes = await startPromise;
+      expect(startRes.status).toBe(200);
+      expect(startRes.json.cwd).toBe('/Users/alice/project');
+      const stored = await catalog.get(ALICE_WEB_ID, startRes.json.sessionKey);
+      expect(stored?.cwd).toBe('/Users/alice/project');
+    } finally {
+      broker.close();
+    }
+  });
 });
