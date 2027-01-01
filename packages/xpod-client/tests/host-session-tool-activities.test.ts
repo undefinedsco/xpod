@@ -341,6 +341,103 @@ describe('scanners tool activity extraction', () => {
       { id: 'tu-2', kind: 'command', toolName: 'shell', label: 'ls -la', detail: 'permission denied', status: 'failed' },
     ]);
   });
+
+  test('CodexSessionScanner keeps event-only sessions that also contain response_item tool calls', async () => {
+    const homeDir = createTempHome();
+    const sessionId = 'cx-event-only-1';
+    writeJsonl(path.join(homeDir, '.codex', 'sessions', '2026', '04', '02', `rollout-${sessionId}.jsonl`), [
+      { type: 'session_meta', timestamp: '2026-04-02T00:00:00.000Z', payload: { id: sessionId, cwd: '/tmp/demo' } },
+      {
+        type: 'event_msg',
+        timestamp: '2026-04-02T00:00:01.000Z',
+        payload: { type: 'user_message', id: 'ev-u1', message: 'Check status' },
+      },
+      {
+        type: 'response_item',
+        timestamp: '2026-04-02T00:00:02.000Z',
+        payload: {
+          type: 'function_call',
+          id: 'fc-ev-1',
+          call_id: 'call-ev-1',
+          name: 'exec_command',
+          arguments: JSON.stringify({ cmd: 'git status' }),
+        },
+      },
+      {
+        type: 'event_msg',
+        timestamp: '2026-04-02T00:00:03.000Z',
+        payload: { type: 'agent_message', id: 'ev-a1', message: 'Clean working tree.' },
+      },
+    ]);
+
+    const scanner = new CodexSessionScanner();
+    const [summary] = await scanner.scan({ homeDir, withMessages: true });
+    expect(summary).toBeDefined();
+    expect(summary!.messages!.map((m) => m.key)).toEqual(['ev-u1', 'ev-a1']);
+    expect(summary!.messages![1]!.content).toBe('Clean working tree.');
+  });
+
+  test('ClaudeCodeSessionScanner honors explicit is_error=false on Read outputs mentioning exit codes and ignores duplicate tool_use keys', async () => {
+    const homeDir = createTempHome();
+    const sessionId = 'cc-read-false-err';
+    writeJsonl(path.join(homeDir, '.claude', 'projects', 'demo', `${sessionId}.jsonl`), [
+      {
+        type: 'user',
+        uuid: 'u1',
+        sessionId,
+        cwd: '/tmp/demo',
+        timestamp: '2026-04-02T00:00:00.000Z',
+        message: { role: 'user', content: [{ type: 'text', text: 'Read fixture' }] },
+      },
+      {
+        type: 'assistant',
+        uuid: 'a-dup',
+        sessionId,
+        timestamp: '2026-04-02T00:00:01.000Z',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tu-read-1', name: 'Read', input: { file_path: '/tmp/demo/fixture.ts' } }],
+        },
+      },
+      {
+        type: 'assistant',
+        uuid: 'a-dup',
+        sessionId,
+        timestamp: '2026-04-02T00:00:01.500Z',
+        message: {
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'tu-read-1', name: 'Read', input: { file_path: '/tmp/demo/overwrite.ts' } }],
+        },
+      },
+      {
+        type: 'user',
+        uuid: 'u2',
+        sessionId,
+        timestamp: '2026-04-02T00:00:02.000Z',
+        message: {
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: 'tu-read-1',
+            is_error: false,
+            content: 'expect(msg).toContain("Command exited with code 1");\n// normal test assertion',
+          }],
+        },
+      },
+    ]);
+
+    const scanner = new ClaudeCodeSessionScanner();
+    const [summary] = await scanner.scan({ homeDir, withMessages: true });
+    expect(summary).toBeDefined();
+    expect(summary!.messages!.map((m) => m.key)).toEqual(['u1', 'a-dup']);
+    expect(summary!.messages![1]!.activities).toEqual([{
+      id: 'tu-read-1',
+      kind: 'read',
+      toolName: 'Read',
+      label: 'Read fixture.ts',
+      status: 'completed',
+    }]);
+  });
 });
 
 describe('wire propagation and worker cwd parity', () => {

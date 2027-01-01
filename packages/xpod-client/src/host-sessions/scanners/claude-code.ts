@@ -163,12 +163,16 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
           if (!toolUseId) continue;
           const activity = activityById.get(toolUseId);
           if (!activity) continue;
-          const failed = isToolOutputError(block.content, block.is_error === true);
+          const explicitIsError = typeof block.is_error === 'boolean' ? block.is_error : undefined;
+          const failed = isToolOutputError(block.content, explicitIsError);
           activity.status = failed ? 'failed' : 'completed';
-          const detail = extractActivityDetail(block.content, failed);
+          const detail = extractActivityDetail(block.content, failed, activity.kind);
           if (detail) activity.detail = detail;
         }
       }
+
+      const rawKey = asNonEmptyString(record.uuid) ?? asNonEmptyString(message.id) ?? `${role}:${i}`;
+      if (seenKeys.has(rawKey)) continue;
 
       const content = extractTextFromContent(message.content, new Set(['text']));
       const activities: HostHarnessMessageActivity[] = [];
@@ -177,8 +181,8 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
           const block = message.content[bIdx];
           if (!isRecord(block) || block.type !== 'tool_use') continue;
           const toolName = asNonEmptyString(block.name) ?? 'tool';
-          const rawId = asNonEmptyString(block.id)
-            ?? `${asNonEmptyString(record.uuid) ?? asNonEmptyString(message.id) ?? i}:tool:${bIdx}`;
+          const explicitId = asNonEmptyString(block.id);
+          const rawId = explicitId ?? `${asNonEmptyString(record.uuid) ?? asNonEmptyString(message.id) ?? i}:tool:${bIdx}`;
           const activity: HostHarnessMessageActivity = {
             id: rawId,
             kind: classifyActivityKind(toolName),
@@ -187,16 +191,13 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
             status: 'running',
           };
           activities.push(activity);
-          if (asNonEmptyString(block.id)) {
-            activityById.set(rawId, activity);
+          if (explicitId) {
+            activityById.set(explicitId, activity);
           }
         }
       }
 
       if (!content && activities.length === 0) continue;
-
-      const rawKey = asNonEmptyString(record.uuid) ?? asNonEmptyString(message.id) ?? `${role}:${i}`;
-      if (seenKeys.has(rawKey)) continue;
       seenKeys.add(rawKey);
 
       messages.push({

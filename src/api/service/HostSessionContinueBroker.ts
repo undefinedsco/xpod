@@ -91,6 +91,7 @@ export type HostSessionContinueJobOutcome =
   | {
     ok: true;
     replyText: string;
+    cwd?: string;
     newNativeSessionId?: string;
     model?: string;
     queued?: boolean;
@@ -174,6 +175,7 @@ export interface HostSessionContinueJobPublicView {
 
 export type HostSessionContinueJobCompletionCallback = (outcome: {
   replyText: string;
+  cwd?: string;
   newNativeSessionId?: string;
   model?: string;
   queued?: boolean;
@@ -673,6 +675,9 @@ export class HostSessionContinueBroker {
         record.status = 'completed';
       } else if (input.outcome.ok) {
         const sanitizedReply = sanitizeHostSessionText(input.outcome.replyText, 4_000);
+        const sanitizedCwd = typeof input.outcome.cwd === 'string'
+          ? input.outcome.cwd.replace(/[\u0000-\u001f\u007f]/gu, '').trim().slice(0, 1024) || undefined
+          : undefined;
         const queuedFields = {
           ...(input.outcome.queued === true ? { queued: true } : {}),
           ...(typeof input.outcome.queuedMessageId === 'string' && input.outcome.queuedMessageId.trim()
@@ -683,6 +688,7 @@ export class HostSessionContinueBroker {
           try {
             const persisted = await callback({
               replyText: sanitizedReply,
+              ...(sanitizedCwd ? { cwd: sanitizedCwd } : {}),
               ...(input.outcome.newNativeSessionId ? { newNativeSessionId: input.outcome.newNativeSessionId } : {}),
               ...(input.outcome.model ? { model: input.outcome.model } : {}),
               ...queuedFields,
@@ -702,6 +708,7 @@ export class HostSessionContinueBroker {
           record.result = {
             status: 'continued',
             replyText: sanitizedReply,
+            ...(sanitizedCwd ? { cwd: sanitizedCwd } : {}),
             ...(input.outcome.newNativeSessionId ? { newNativeSessionId: input.outcome.newNativeSessionId } : {}),
             ...(input.outcome.model ? { model: input.outcome.model } : {}),
             ...queuedFields,

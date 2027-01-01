@@ -209,8 +209,10 @@ function extractRawOutputText(output: unknown): string {
 
 export function isToolOutputError(output: unknown, explicitIsError?: boolean): boolean {
   if (explicitIsError === true) return true;
+  if (explicitIsError === false) return false;
   if (isPlainRecord(output)) {
     if (output.is_error === true || output.isError === true) return true;
+    if (output.is_error === false || output.isError === false) return false;
     const directExit = output.exit_code ?? output.exitCode;
     if (typeof directExit === 'number' && directExit !== 0) return true;
     if (isPlainRecord(output.metadata)) {
@@ -223,7 +225,12 @@ export function isToolOutputError(output: unknown, explicitIsError?: boolean): b
   return NONZERO_EXIT_RE.test(text);
 }
 
-export function extractActivityDetail(output: unknown, isError?: boolean): string | undefined {
+export function extractActivityDetail(
+  output: unknown,
+  isError?: boolean,
+  kind?: HostHarnessActivityKind,
+): string | undefined {
+  if (!isError && kind === 'read') return undefined;
   const raw = extractRawOutputText(output);
   if (!raw.trim()) return undefined;
   const lines = raw

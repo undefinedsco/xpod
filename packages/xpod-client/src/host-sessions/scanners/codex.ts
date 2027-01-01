@@ -204,7 +204,7 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
         if (!activity) continue;
         const failed = isToolOutputError(payload.output);
         activity.status = failed ? 'failed' : 'completed';
-        const detail = extractActivityDetail(payload.output, failed);
+        const detail = extractActivityDetail(payload.output, failed, activity.kind);
         if (detail) activity.detail = detail;
         continue;
       }
@@ -254,8 +254,9 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
       }
     }
 
-    // Prefer response_item messages when present to avoid duplicating event_msg mirrors.
-    const messages = responseMessages.length > 0 ? responseMessages : eventMessages;
+    // Prefer response_item messages when present with at least one user turn to avoid duplicating event_msg mirrors
+    // without dropping event-only sessions that only carry response_item tool calls.
+    const messages = responseMessages.some((message) => message.role === 'user') ? responseMessages : eventMessages;
     if (!messages.some((message) => message.role === 'user')) return null;
 
     return finalizeSession({

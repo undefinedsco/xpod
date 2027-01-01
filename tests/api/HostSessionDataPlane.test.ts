@@ -1013,4 +1013,62 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
       broker.close();
     }
   });
+
+  it('preserves and sanitizes outcome.cwd through parseJobOutcome -> completeJob -> startSession', async () => {
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const broker = new HostSessionContinueBroker({ defaultWaitMs: 5_000 });
+    try {
+      const router = new HostTransportRouter([
+        new CloudBrokerRelayTransport({ broker, defaultWaitMs: 5_000 }),
+      ]);
+      const dataPlane = new HostSessionDataPlane({
+        catalog,
+        router,
+        ownedDeviceIds: async () => ['dev_start_cwd'],
+      });
+      const { server, routes } = makeMockServer();
+      registerHostSessionRoutes(server, { dataPlane, broker });
+      const aliceAuth = { type: 'solid' as const, webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD };
+
+      const waiter = broker.waitForNextJob({ deviceId: 'dev_start_cwd', ownerWebId: ALICE_WEB_ID, waitMs: 2_000 });
+      const startPromise = invokeRoute(routes.get('POST /api/host-sessions/start')!, {
+        method: 'POST',
+        url: '/api/host-sessions/start',
+        auth: aliceAuth,
+        headers: { 'x-xpod-pod-url': ALICE_POD },
+        body: {
+          deviceId: 'dev_start_cwd',
+          harnessId: 'codex',
+          prompt: 'init workspace',
+        },
+      });
+      const job = (await waiter)!;
+      expect(job.op).toBe('start');
+
+      await invokeRoute(routes.get('POST /api/host-sessions/device/jobs/:jobId/complete')!, {
+        method: 'POST',
+        url: `/api/host-sessions/device/jobs/${job.jobId}/complete`,
+        params: { jobId: job.jobId },
+        auth: aliceAuth,
+        body: {
+          deviceId: 'dev_start_cwd',
+          claimToken: job.claimToken,
+          outcome: {
+            ok: true,
+            replyText: 'started',
+            newNativeSessionId: 'cx-started-1',
+            cwd: '/Users/alice/project\u0000\n',
+          },
+        },
+      });
+
+      const startRes = await startPromise;
+      expect(startRes.status).toBe(200);
+      expect(startRes.json.cwd).toBe('/Users/alice/project');
+      const stored = await catalog.get(ALICE_WEB_ID, startRes.json.sessionKey);
+      expect(stored?.cwd).toBe('/Users/alice/project');
+    } finally {
+      broker.close();
+    }
+  });
 });
