@@ -494,7 +494,7 @@ describe('DeploymentBuiltinConnection', () => {
     } as NodeJS.ProcessEnv)).toEqual({
       apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
       apiKey: KEY,
-      model: 'decision-model-stable',
+      model: 'decision-model',
       wireFormat: 'systemone',
     });
 
@@ -526,7 +526,7 @@ describe('DeploymentBuiltinConnection', () => {
       expect(String(url)).toBe('https://dashscope.aliyuncs.com/compatible-mode/v1/systemone');
       const body = JSON.parse(String(init?.body));
       expect(body).toEqual({
-        model: 'decision-model-stable',
+        model: 'decision-model',
         state: { action: 'test' },
         questions: { ok: { type: 'noul', instructions: 'Safe?' } },
       });
@@ -534,7 +534,7 @@ describe('DeploymentBuiltinConnection', () => {
       expect(init?.redirect).toBe('error');
       return Response.json({
         id: 'd1',
-        model: 'decision-model-stable',
+        model: 'decision-model',
         answers: { ok: { type: 'noul', noul: 0.92 } },
         usage: { input_tokens: 12 },
       });
@@ -546,7 +546,7 @@ describe('DeploymentBuiltinConnection', () => {
       decision: {
         apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
         apiKey: KEY,
-        model: 'decision-model-stable',
+        model: 'decision-model',
         wireFormat: 'systemone',
       },
     }, { fetch: fetchImpl as never });
@@ -594,7 +594,7 @@ describe('DeploymentBuiltinConnection', () => {
       decision: {
         apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
         apiKey: 'sk-dec-only',
-        model: 'decision-model-stable',
+        model: 'decision-model',
         wireFormat: 'systemone',
       },
     });
@@ -614,7 +614,7 @@ describe('DeploymentBuiltinConnection', () => {
       decision: {
         apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
         apiKey: KEY,
-        model: 'decision-model-stable',
+        model: 'decision-model',
         wireFormat: 'systemone',
       },
     });

@@ -22,7 +22,7 @@ export const DEPLOYMENT_BUILTIN_CONNECTION_ID = 'xpod-builtin';
 export const DEPLOYMENT_BUILTIN_MODEL_IDS = ['linx', 'linx-lite'] as const;
 /** The platform free default decision model id when decision upstream is configured. */
 export const DEPLOYMENT_BUILTIN_DECISION_MODEL_ID = 'linx-decision' as const;
-const DEFAULT_UPSTREAM_DECISION_MODEL = 'decision-model-stable';
+const DEFAULT_UPSTREAM_DECISION_MODEL = 'decision-model';
 
 export interface DeploymentBuiltinDecisionConfig {
   /** Upstream decisions or systemone endpoint base URL. */
@@ -78,7 +78,7 @@ export function resolveDeploymentBuiltinConfig(
  *
  * Enabled when:
  * 1. `DEFAULT_DECISION_API_BASE` is set (key: `DEFAULT_DECISION_API_KEY || DEFAULT_API_KEY`;
- *    upstream model: `DEFAULT_DECISION_MODEL || modelMap['linx-decision'] || 'decision-model-stable'`), OR
+ *    upstream model: `DEFAULT_DECISION_MODEL || modelMap['linx-decision'] || 'decision-model'`), OR
  * 2. `DEFAULT_API_BASE` + `DEFAULT_API_KEY` are set and `DEFAULT_API_MODEL_MAP` explicitly maps
  *    `'linx-decision'`.
  *
