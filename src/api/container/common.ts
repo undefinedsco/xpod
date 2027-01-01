@@ -120,7 +120,7 @@ import { ChatKitService } from '../chatkit/service';
 import { PodChatKitStore, type PodChatKitStoreOptions } from '../chatkit/pod-store';
 import { VercelAiProvider } from '../chatkit/ai-provider';
 import { createMatrixStorageVerifier, PodMatrixStore, SqlMatrixRoomDirectory, SqlMatrixRoomInviteStore, type MatrixRoomInviteStore } from '../matrix';
-import { ClientReconcilerCoordinator, ServerGroupReconcilerService } from '../reconciler';
+import { ClientReconcilerCoordinator, createBuiltinGroupTurnJudge, ServerGroupReconcilerService } from '../reconciler';
 import { AgentRuntimeRegistry } from '../runs/AgentRuntimeRegistry';
 import { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
 import { createPodAgentProfileResolver } from '../runs/AgentProfileResolver';
@@ -1100,9 +1100,10 @@ export function registerCommonServices(
       return new SqlMatrixRoomInviteStore(db);
     }).singleton(),
 
-    matrixStore: asFunction(({ db, ownerPodAccess, podLookupRepo, serverGroupReconcilerService }: ApiContainerCradle) => {
+    matrixStore: asFunction(({ db, ownerPodAccess, podLookupRepo, serverGroupReconcilerService, deploymentBuiltinConnection }: ApiContainerCradle) => {
       return new PodMatrixStore({
         serverGroupReconcilerService,
+        ...(deploymentBuiltinConnection ? { groupTurnJudge: createBuiltinGroupTurnJudge(deploymentBuiltinConnection) } : {}),
         podAccess: ownerPodAccess,
         journal: new SqlMatrixEventJournal(db),
         // Reference directory shares the identity DB so it survives restarts.
