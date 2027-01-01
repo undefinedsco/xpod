@@ -13,6 +13,7 @@ import type { AgentWorkerLogin } from './AgentWorkerPodAccess';
 
 const ANSWER_TOKENS = 2_000;
 const BUILTIN_DECISION_MODEL_ID = 'linx-decision';
+const BUILTIN_AUDIO_MODEL_IDS: ReadonlySet<string> = new Set(['linx-stt', 'linx-tts']);
 const ASSISTANT_CHAT_PROTOCOLS: ReadonlySet<string> = new Set<GatewayProtocol>([
   'responses',
   'anthropic',
@@ -230,8 +231,14 @@ function isBuiltinDecisionModel(model: ListedGatewayModel): boolean {
     && (model.id === BUILTIN_DECISION_MODEL_ID || model.id === `xpod-builtin/${BUILTIN_DECISION_MODEL_ID}`);
 }
 
+function isBuiltinAudioModel(model: ListedGatewayModel): boolean {
+  if (model.owned_by !== 'xpod-builtin') return false;
+  const bare = model.id.startsWith('xpod-builtin/') ? model.id.slice('xpod-builtin/'.length) : model.id;
+  return BUILTIN_AUDIO_MODEL_IDS.has(bare);
+}
+
 function isChatCapableForAssistant(model: ListedGatewayModel): boolean {
-  if (isBuiltinDecisionModel(model)) return false;
+  if (isBuiltinDecisionModel(model) || isBuiltinAudioModel(model)) return false;
   if (Array.isArray(model.protocols) && model.protocols.length > 0) {
     return model.protocols.some((p) => ASSISTANT_CHAT_PROTOCOLS.has(p));
   }
