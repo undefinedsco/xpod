@@ -175,6 +175,7 @@ XPOD_INNGEST_SIGNING_KEY=<openssl-rand-hex-32>
 
 - `DEFAULT_API_BASE`：`xpod -> ai-gateway` 服务调用入口
 - `DEFAULT_API_KEY`：给 `xpod -> ai-gateway` 服务调用使用，必须填 ai-gateway / LiteLLM 中单独生成的 `sk-...` virtual key
+- `DEFAULT_DECISION_API_BASE`：平台默认判决模型 `linx-decision` 的入口，填 ai-gateway 的 `/v1/decisions` 完整地址；不填就没有默认判决模型，审批改由聊天模型判断。密钥沿用 `DEFAULT_API_KEY`。上游和密钥只配在 ai-gateway 里名为 `decision-model` 的模型上，换供应商不用改 xpod
 - `DEFAULT_TIMEOUT_MS`：xpod 调 ai-gateway 的短查询 timeout，例如 `/v1/models`，默认 30s
 - `DEFAULT_GENERATION_TIMEOUT_MS`：xpod 调 ai-gateway 的生成请求 timeout，例如 chat/responses/messages/stream，默认 120s
 - `XPOD_INNGEST_EVENT_KEY` / `XPOD_INNGEST_SIGNING_KEY`：xpod API 和内部 Inngest worker 共用；signing key 必须是偶数长度 hex 字符串，可用 `openssl rand -hex 32` 生成。
