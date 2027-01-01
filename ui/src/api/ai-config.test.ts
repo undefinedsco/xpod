@@ -68,7 +68,7 @@ describe('AI Config API', () => {
     const fetch = mock(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith('/decisions')) {
-        return Response.json({ answers: [{ id: 'ready', type: 'noul', answer: true, probability: 0.9, confidence: 0.9 }] });
+        return Response.json({ answers: [{ name: 'ready', type: 'predicate', probability: 0.9 }] });
       }
       return Response.json(url.endsWith('/embeddings')
         ? { data: [{ embedding: [0, 0.1] }] }
@@ -88,7 +88,7 @@ describe('AI Config API', () => {
       body: JSON.stringify({
         model: 'linx-decision',
         input: 'xpod readiness probe',
-        questions: [{ id: 'ready', type: 'noul', instructions: 'Is this readiness probe valid?' }],
+        questions: [{ name: 'ready', type: 'predicate', instructions: 'Is this readiness probe valid?' }],
       }),
     }));
   });

@@ -255,6 +255,30 @@ test('downloads from the pin URL when no archive is supplied, and caches by dige
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(caseRoot, { recursive: true, force: true }); }
 });
 
+test('makes a broken download again, but takes an answer of the server as it is', async () => {
+  const caseRoot = scratch();
+  const root = pinnedRoot();
+  const calls: string[] = [];
+  const flaky = (broken: number, status = 200): typeof fetch => (async (url: string) => {
+    calls.push(url);
+    if (calls.length <= broken) throw new Error('The operation timed out.');
+    return status === 200 ? fixtureFetch()(url) : new Response('', { status });
+  }) as unknown as typeof fetch;
+  try {
+    await initializeRuntimeInput({ repoRoot: root, output: scratchOutput(caseRoot), fetchImpl: flaky(3) });
+    expect(calls).toEqual([ OFFICIAL_ARCHIVE_URL, OFFICIAL_ARCHIVE_URL, OFFICIAL_ARCHIVE_URL, OFFICIAL_ARCHIVE_URL, SOURCE_ARCHIVE_URL ]);
+    calls.length = 0;
+    await expect(initializeRuntimeInput({ repoRoot: root, output: scratchOutput(caseRoot, 'down'), fetchImpl: flaky(9) })).rejects.toThrow('timed out');
+    expect(calls).toHaveLength(4);
+    calls.length = 0;
+    await expect(initializeRuntimeInput({ repoRoot: root, output: scratchOutput(caseRoot, 'missing'), fetchImpl: flaky(0, 404) })).rejects.toThrow('HTTP 404');
+    expect(calls).toHaveLength(1);
+  } finally {
+    rmSync(caseRoot, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('an unreviewed assessment can only produce controlled-preview, never release', async () => {
   const root = pinnedRoot({ assessmentStatus: 'pending', reviewer: null });
   const caseRoot = scratch();

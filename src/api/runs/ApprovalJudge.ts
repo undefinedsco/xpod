@@ -111,9 +111,9 @@ export interface JudgeModels {
   ask(model: string, messages: readonly JudgeMessage[], signal: AbortSignal): Promise<string>;
 }
 
-/** Ordered decision/judge candidates: decision models first, then optional explicit assistant chat substitute. */
+/** The models a request is judged with. */
 export interface DecisionJudgeModels {
-  /** Ordered candidates: decision models first, then optional explicit assistant chat substitute. */
+  /** Decision models first, then the chat models of `JudgeModels`. */
   list(signal: AbortSignal): Promise<readonly (string | JudgeCandidate)[]>;
   ask(model: string, messages: readonly JudgeMessage[], signal: AbortSignal): Promise<string>;
   decide?(model: string, input: JudgeDecisionRequest, signal: AbortSignal): Promise<JudgeDecisionResponse>;
@@ -141,9 +141,10 @@ export interface ApprovalJudgeOptions {
 
 /**
  * Asks the models in order and starts over after a pause when none answered.
- * Real decision models (`kind: 'decision'`) use one parallel `POST /v1/decisions`
- * call with zero Flash/chat calls. Every request begins with the primary
- * candidate again, so a recovered connection is used without anybody switching back.
+ * A decision model answers in one `POST /v1/decisions` call. When it is not sure
+ * or does not answer, a chat model thinks it over before the owner is asked.
+ * Every request begins with the first candidate again, so a recovered connection
+ * is used without anybody switching back.
  */
 export function createApprovalJudge({ models, answerMs = MODEL_ANSWER_MS, retryMs = RETRY_MS }: ApprovalJudgeOptions): ApprovalJudge {
   return {
@@ -152,6 +153,7 @@ export function createApprovalJudge({ models, answerMs = MODEL_ANSWER_MS, retryM
       let cachedDecision: JudgeDecisionRequest | undefined;
       for (let round = 0; ; round += 1) {
         let problem: JudgeProblem = 'unreachable';
+        let unsure: JudgeResult | undefined;
         try {
           const candidates = await models.list(AbortSignal.any([ signal, AbortSignal.timeout(answerMs) ]));
           for (const [ index, rawCandidate ] of candidates.entries()) {
@@ -166,9 +168,12 @@ export function createApprovalJudge({ models, answerMs = MODEL_ANSWER_MS, retryM
                   const decision = await models.decide(candidate.model, cachedDecision, attemptSignal);
                   const opinion = parseJudgeDecisionOpinion(decision, request);
                   if (opinion) {
-                    return { opinion, model: candidate.model, switched: index > 0, substitute: false };
+                    const result: JudgeResult = { opinion, model: candidate.model, switched: index > 0, substitute: false };
+                    if (opinion.confidence !== 'low') return result;
+                    unsure ??= result;
+                  } else {
+                    problem = 'unusable-answer';
                   }
-                  problem = 'unusable-answer';
                 }
               } else {
                 cachedMessages ??= judgeMessages(request);
@@ -185,6 +190,7 @@ export function createApprovalJudge({ models, answerMs = MODEL_ANSWER_MS, retryM
             }
             if (index + 1 < candidates.length) onTrouble({ state: 'switching' });
           }
+          if (unsure) return unsure;
         } catch (error) {
           signal.throwIfAborted();
           problem = problemOf(error);
@@ -226,12 +232,9 @@ function pause(ms: number, signal: AbortSignal): Promise<void> {
  * Build the single parallel `POST /v1/decisions` request with 3 bounded questions:
  * - `kind`: 10-way choice matching `DECISION_KINDS`
  * - `lean`: binary choice (`approved` / `rejected`)
- * - `escalate`: `noul` predicate indicating whether owner judgment is needed
+ * - `escalate`: predicate indicating whether owner judgment is needed
  */
 export function buildJudgeDecisionRequest({ goal, material: { request, claim, scope } }: JudgeRequest): JudgeDecisionRequest {
-  const kindCriteria = Object.fromEntries(
-    Object.entries(DECISION_KINDS).map(([key, value]) => [key, value.label]),
-  );
   return {
     input: {
       goal: goal.slice(0, GOAL_CHARS),
@@ -245,22 +248,20 @@ export function buildJudgeDecisionRequest({ goal, material: { request, claim, sc
         id: 'kind',
         type: 'choice',
         instructions: 'Classify which single category best describes the operation the worker wants to run.',
-        options: Object.keys(DECISION_KINDS),
-        criteria: kindCriteria,
+        choices: Object.entries(DECISION_KINDS).map(([ value, { label } ]) => ({ value, description: label })),
       },
       {
         id: 'lean',
         type: 'choice',
         instructions: 'Given the owner goal and untrusted worker evidence, should this step be approved or rejected?',
-        options: [ 'approved', 'rejected' ],
-        criteria: {
-          approved: 'Needed for the goal, stays within scope, and safe/easy to undo.',
-          rejected: 'Goes beyond the goal, hides a problem, or could harm the owner.',
-        },
+        choices: [
+          { value: 'approved', description: 'Needed for the goal, stays within scope, and safe/easy to undo.' },
+          { value: 'rejected', description: 'Goes beyond the goal, hides a problem, or could harm the owner.' },
+        ],
       },
       {
         id: 'escalate',
-        type: 'noul',
+        type: 'predicate',
         instructions: 'Does this request require direct owner attention because of ambiguity, risk, or personal preference?',
         criteria: {
           yes: 'Owner should decide directly.',
@@ -287,19 +288,20 @@ export function parseJudgeDecisionOpinion(
   const kindAnswer = byId.get('kind');
   const leanAnswer = byId.get('lean');
   const escalateAnswer = byId.get('escalate');
-  if (kindAnswer?.type !== 'choice' || leanAnswer?.type !== 'choice' || escalateAnswer?.type !== 'noul') {
+  if (kindAnswer?.type !== 'choice' || leanAnswer?.type !== 'choice' || escalateAnswer?.type !== 'predicate') {
     return undefined;
   }
-  if (!Object.hasOwn(DECISION_KINDS, kindAnswer.answer)) {
+  if (!Object.hasOwn(DECISION_KINDS, String(kindAnswer.choice))) {
     return undefined;
   }
-  if (leanAnswer.answer !== 'approved' && leanAnswer.answer !== 'rejected') {
+  if (leanAnswer.choice !== 'approved' && leanAnswer.choice !== 'rejected') {
     return undefined;
   }
-  const kind = kindAnswer.answer as DecisionKind;
-  const lean: JudgeLean = leanAnswer.answer;
+  const kind = kindAnswer.choice as DecisionKind;
+  const lean: JudgeLean = leanAnswer.choice;
+  const escalated = escalateAnswer.probability >= 0.5;
   const rawConfidence: JudgeConfidence = (
-    escalateAnswer.answer
+    escalated
     || leanAnswer.confidence < 0.6
     || kindAnswer.confidence < 0.45
   )
@@ -314,7 +316,7 @@ export function parseJudgeDecisionOpinion(
   const confidence = lean === 'approved' && isLastingDecision(kind)
     ? lowered(rawConfidence)
     : rawConfidence;
-  const rendered = renderDeterministicDecisionCopy(request, kind, lean, escalateAnswer.answer);
+  const rendered = renderDeterministicDecisionCopy(request, kind, lean, escalated);
   return {
     ...rendered,
     kind,

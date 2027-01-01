@@ -528,14 +528,14 @@ describe('DeploymentBuiltinConnection', () => {
       expect(body).toEqual({
         model: 'decision-model-stable',
         state: { action: 'test' },
-        questions: [{ id: 'ok', type: 'noul', instructions: 'Safe?' }],
+        questions: { ok: { type: 'noul', instructions: 'Safe?' } },
       });
       expect(new Headers(init?.headers).get('authorization')).toBe(`Bearer ${KEY}`);
       expect(init?.redirect).toBe('error');
       return Response.json({
         id: 'd1',
         model: 'decision-model-stable',
-        answers: [{ id: 'ok', answer: true, probability: 0.92, confidence: 0.92 }],
+        answers: { ok: { type: 'noul', noul: 0.92 } },
         usage: { input_tokens: 12 },
       });
     });
@@ -566,7 +566,7 @@ describe('DeploymentBuiltinConnection', () => {
       request: {
         model: 'linx-decision',
         input: { action: 'test' },
-        questions: [{ id: 'ok', type: 'noul', instructions: 'Safe?' }],
+        questions: [{ id: 'ok', type: 'predicate', instructions: 'Safe?' }],
       },
     });
     expect(decision.model).toBe('linx-decision');
@@ -579,7 +579,7 @@ describe('DeploymentBuiltinConnection', () => {
       request: {
         model: 'gpt-6-luna',
         input: { action: 'test' },
-        questions: [{ id: 'ok', type: 'noul', instructions: 'Safe?' }],
+        questions: [{ id: 'ok', type: 'predicate', instructions: 'Safe?' }],
       },
     })).rejects.toMatchObject({ code: 'provider_error', status: 503 });
   });
@@ -662,7 +662,7 @@ describe('DeploymentBuiltinConnection', () => {
       request: {
         model: 'linx-decision',
         input: 'evidence',
-        questions: [{ id: 'ok', type: 'noul', instructions: 'Safe?' }],
+        questions: [{ id: 'ok', type: 'predicate', instructions: 'Safe?' }],
       },
     })).rejects.toMatchObject({
       code: 'provider_error',
@@ -671,32 +671,32 @@ describe('DeploymentBuiltinConnection', () => {
     });
   });
 
-  it('prefers offering decisions URL over stored chat/anthropic baseUrl and enforces exact URL allowlisting in cloud', async () => {
+  it('prefers offering decisions URL over the stored chat baseUrl and enforces exact URL allowlisting in cloud', async () => {
     const actualRegistry = await vi.importActual<typeof import('../../../src/api/ai-gateway/providers/ProviderRegistry')>(
       '../../../src/api/ai-gateway/providers/ProviderRegistry',
     );
     const realRegistry = actualRegistry.createDefaultProviderRegistry();
     const requestMock = vi.fn(async () => Response.json({
-      id: 'd-bailian',
-      model: 'decision-model-stable',
-      answers: [{ id: 'ok', answer: true, probability: 0.9, confidence: 0.9 }],
+      id: 'd-openai',
+      model: 'gpt-6-luna',
+      answers: [{ type: 'predicate', name: 'ok', probability: 0.9 }],
       usage: { input_tokens: 8 },
     }));
     const transport = { request: requestMock } as unknown as ProviderHttpTransport;
-    const bailianProvider = realRegistry.requireProvider('bailian');
-    const routerBailian = {
+    const openAiProvider = realRegistry.requireProvider('openai');
+    const routerOpenAi = {
       route: vi.fn(async () => ({
-        provider: bailianProvider,
-        model: 'decision-model-stable',
+        provider: openAiProvider,
+        model: 'gpt-6-luna',
         credential: {
           id: 'c1',
           credentialIri: 'https://pod.example/c1',
-          provider: 'bailian',
+          provider: 'openai',
           authMode: 'apiKey' as const,
           enabled: true,
           storageMode: 'plaintext-v1',
           secretPayload: encodePlaintextCredential({ apiKey: 'sk-user' }),
-          metadata: { offeringId: 'pay-as-you-go', baseUrl: 'https://dashscope.aliyuncs.com/apps/anthropic' },
+          metadata: { offeringId: 'api-platform', baseUrl: 'https://api.openai.com/v1' },
         },
         source: 'exact-model' as const,
         failover: { allowedBeforeFirstEvent: false, committed: true, clientEventEmitted: false },
@@ -704,26 +704,26 @@ describe('DeploymentBuiltinConnection', () => {
       canFailOver: vi.fn(() => false),
       recordCooldown: vi.fn(),
     };
-    const svcBailian = new AiGatewayService({
+    const svcOpenAi = new AiGatewayService({
       deployment: 'cloud',
       registry: realRegistry,
-      router: routerBailian as unknown as ModelRouter,
+      router: routerOpenAi as unknown as ModelRouter,
       credentials: { listCredentials: vi.fn(async () => []) } as GatewayCredentialStore,
       vault: { seal: vi.fn(), rewrap: vi.fn(), open: vi.fn() },
       runtimes: { get: vi.fn() } as unknown as ProviderRuntimeRegistry,
       transport,
     });
-    const okRes = await svcBailian.executeDecision({
+    const okRes = await svcOpenAi.executeDecision({
       auth: { type: 'solid', webId: WEB_ID, viaGatewayApiKey: true, scopes: ['inference:write'] },
       request: {
-        model: 'decision-model-stable',
+        model: 'gpt-6-luna',
         input: 'evidence',
-        questions: [{ id: 'ok', type: 'noul', instructions: 'Safe?' }],
+        questions: [{ id: 'ok', type: 'predicate', instructions: 'Safe?' }],
       },
     });
-    expect(okRes.model).toBe('decision-model-stable');
+    expect(okRes.model).toBe('gpt-6-luna');
     expect(requestMock).toHaveBeenCalledWith(expect.objectContaining({
-      url: 'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+      url: 'https://api.openai.com/v1/decisions',
     }));
 
     const evilPathRouter = {
@@ -768,7 +768,7 @@ describe('DeploymentBuiltinConnection', () => {
       request: {
         model: 'gpt-6-luna',
         input: 'evidence',
-        questions: [{ id: 'ok', type: 'noul', instructions: 'Safe?' }],
+        questions: [{ id: 'ok', type: 'predicate', instructions: 'Safe?' }],
       },
     })).rejects.toMatchObject({ code: 'invalid_request', status: 400 });
   });
