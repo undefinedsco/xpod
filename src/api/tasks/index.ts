@@ -62,6 +62,7 @@ export {
   type TaskAuthBindingSnapshot,
   type TaskAuthBindingStatusType,
   type TaskAuthCredentialRecord,
+  type TaskCredentialStoreLike,
 } from './TaskAuthBinding';
 export {
   InngestTaskScheduler,

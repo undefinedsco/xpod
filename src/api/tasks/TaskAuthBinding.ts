@@ -1,8 +1,17 @@
 import { randomUUID } from 'node:crypto';
+import { getLoggerFor } from 'global-logger-factory';
 import type { StoreContext } from '../chatkit/store';
 import type { TaskCredentialSource } from '../ai-gateway/pod/OwnerPodAccess';
-import { resolveOwnerPodBaseUrl, type PodBaseUrlResolver } from '../ai-gateway/pod/PodBaseUrlResolver';
-import { TASK_CREDENTIAL_REF_PREFIX } from './TaskCredentialStore';
+import {
+  resolveOwnerPodBaseUrl,
+  resolveOwnerPodBindings,
+  type PodBaseUrlResolver,
+} from '../ai-gateway/pod/PodBaseUrlResolver';
+import {
+  TASK_CREDENTIAL_REF_PREFIX,
+  type TaskCredentialLease,
+  type TaskCredentialSummary,
+} from './TaskCredentialStore';
 import type { SolidAuthContext } from '../auth/AuthContext';
 import { isSolidAuth } from '../auth/AuthContext';
 
@@ -25,7 +34,9 @@ export interface TaskAuthBindingSnapshot {
   id: string;
   kind: TaskAuthBindingKindType;
   webId: string;
+  issuer?: string;
   clientId: string;
+  version?: number;
   displayName?: string;
   status: TaskAuthBindingStatusType;
   createdAt: number;
@@ -61,6 +72,16 @@ export interface TaskAuthBindingRepository<TContext extends StoreContext = Store
   loadTaskAuthCredential(id: string, context: TContext): Promise<TaskAuthCredentialRecord | undefined>;
 }
 
+export interface TaskCredentialStoreLike {
+  listActive?(options?: { limit?: number }): Promise<TaskCredentialSummary[]>;
+  lease(input: {
+    credentialRef: string;
+    ownerWebId: string;
+    version?: number;
+    recordUsage?: boolean;
+  }): Promise<TaskCredentialLease>;
+}
+
 export interface TaskAuthBindingServiceOptions<TContext extends StoreContext = StoreContext> {
   repository: TaskAuthBindingRepository<TContext>;
   buildContext?: (binding: TaskAuthBindingSnapshot, clientSecret: string, context: TContext) => TContext;
@@ -70,19 +91,33 @@ export interface TaskAuthBindingServiceOptions<TContext extends StoreContext = S
    * reading a secret out of the Pod at all, which is what unattended work should use.
    */
   taskCredentials?: Pick<TaskCredentialSource, 'forRef'>;
+  /**
+   * Persisted task-layer credential store used to restore active owner contexts across cold restarts.
+   */
+  taskCredentialStore?: TaskCredentialStoreLike;
+  /**
+   * Optional issuer filter applied when listing persisted active grants so a deployment only
+   * reloads grants issued for its own Solid issuer.
+   */
+  taskCredentialIssuer?: string;
 }
 
 export class TaskAuthBindingService<TContext extends StoreContext = StoreContext> {
+  private readonly logger = getLoggerFor(this);
   private readonly repository: TaskAuthBindingRepository<TContext>;
   private readonly buildContext: (binding: TaskAuthBindingSnapshot, clientSecret: string, context: TContext) => TContext;
   private readonly podBaseUrlResolver?: PodBaseUrlResolver;
   private readonly taskCredentials?: Pick<TaskCredentialSource, 'forRef'>;
+  private readonly taskCredentialStore?: TaskCredentialStoreLike;
+  private readonly taskCredentialIssuer?: string;
 
   public constructor(options: TaskAuthBindingServiceOptions<TContext>) {
     this.repository = options.repository;
     this.buildContext = options.buildContext ?? this.defaultBuildContext;
     this.podBaseUrlResolver = options.podBaseUrlResolver;
     this.taskCredentials = options.taskCredentials;
+    this.taskCredentialStore = options.taskCredentialStore;
+    this.taskCredentialIssuer = options.taskCredentialIssuer;
   }
 
   public async createBinding(input: CreateTaskAuthBindingInput, context: TContext): Promise<TaskAuthBindingSnapshot> {
@@ -174,11 +209,93 @@ export class TaskAuthBindingService<TContext extends StoreContext = StoreContext
     return this.buildScopedContext(snapshot, parsed.clientSecret, context, podRoot);
   }
 
+  /**
+   * Reconstruct execution contexts for all persisted active task-layer grants so scheduled tasks
+   * and the stale-run watchdog continue working across cold API restarts without waiting for a
+   * fresh user request.
+   */
+  public async listActiveContexts(options?: { limit?: number }): Promise<TContext[]> {
+    if (!this.taskCredentialStore?.listActive) {
+      return [];
+    }
+    const summaries = await this.taskCredentialStore.listActive(options);
+    const contexts: TContext[] = [];
+    for (const summary of summaries) {
+      if (this.taskCredentialIssuer && summary.issuer !== this.taskCredentialIssuer) {
+        continue;
+      }
+      try {
+        let podRoots: Array<string | undefined>;
+        if (this.podBaseUrlResolver) {
+          let bindings: string[];
+          try {
+            bindings = await resolveOwnerPodBindings(summary.ownerWebId, this.podBaseUrlResolver);
+          } catch (error) {
+            this.logger.warn(
+              `Skipping persisted task credential ${summary.credentialRef} for ${summary.ownerWebId}: failed to resolve owned Pods (${String(error)})`,
+            );
+            continue;
+          }
+          if (bindings.length === 0) {
+            this.logger.warn(
+              `Skipping persisted task credential ${summary.credentialRef} for ${summary.ownerWebId}: no verified owned Pods found`,
+            );
+            continue;
+          }
+          podRoots = bindings;
+        } else {
+          podRoots = [undefined];
+        }
+
+        const lease = await this.taskCredentialStore.lease({
+          credentialRef: summary.credentialRef,
+          ownerWebId: summary.ownerWebId,
+          version: summary.version,
+          recordUsage: false,
+        });
+        const snapshot: TaskAuthBindingSnapshot = {
+          id: summary.credentialRef,
+          kind: TaskAuthBindingKind.SOLID_CLIENT_CREDENTIALS,
+          webId: summary.ownerWebId,
+          issuer: summary.issuer,
+          clientId: lease.clientId,
+          version: lease.version,
+          status: TaskAuthBindingStatus.ACTIVE,
+          createdAt: Math.floor(summary.createdAt.getTime() / 1000),
+          ...(summary.expiresAt ? { expiresAt: Math.floor(summary.expiresAt.getTime() / 1000) } : {}),
+        };
+        const taskCredential = { credentialRef: lease.credentialRef, version: lease.version };
+        for (const podRoot of podRoots) {
+          const execution = this.buildScopedContext(
+            snapshot,
+            lease.clientSecret,
+            { userId: summary.ownerWebId } as unknown as TContext,
+            podRoot,
+          );
+          if (!execution) {
+            continue;
+          }
+          const executionAuth = this.solidAuthFromContext(execution);
+          contexts.push({
+            ...execution,
+            ...(executionAuth ? { auth: { ...executionAuth, taskCredential } } : {}),
+            taskCredential,
+          });
+        }
+      } catch (error) {
+        this.logger.warn(
+          `Skipping persisted task credential ${summary.credentialRef} for ${summary.ownerWebId}: ${String(error)}`,
+        );
+      }
+    }
+    return contexts;
+  }
+
   private buildScopedContext(
     binding: TaskAuthBindingSnapshot,
     clientSecret: string,
     context: TContext,
-    podRoot: string | undefined,
+    podRoot?: string,
   ): TContext | undefined {
     const execution = this.buildContext(binding, clientSecret, context);
     if (!podRoot) return execution;
