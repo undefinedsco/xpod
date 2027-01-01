@@ -8,6 +8,8 @@ export interface WakeAgentEnqueueResult { job: SharedWakeAgentJob; inserted: boo
 export interface WakeAgentClaimOptions { thread: string; agent: string; owner: string; leaseMs?: number }
 export interface WakeAgentLeaseReference extends WakeAgentClaimOptions { id: string; fencingToken: string }
 export interface WakeAgentFailureOptions extends WakeAgentLeaseReference { error?: string; retry?: boolean }
+/** Where an owner's runtime finds queued work: one short entry per room and assistant. */
+export interface WakeAnnouncement { roomId: string; agent: string; thread: string }
 export interface WakeAgentQueue {
   enqueue(job: SharedWakeAgentJob): Promise<WakeAgentEnqueueResult>;
   listQueued(thread: string, agent?: string): Promise<SharedWakeAgentJob[]>;
@@ -15,6 +17,10 @@ export interface WakeAgentQueue {
   renew(options: WakeAgentLeaseReference): Promise<boolean>;
   complete(options: WakeAgentLeaseReference): Promise<boolean>;
   fail(options: WakeAgentFailureOptions): Promise<boolean>;
+  /** Tells the executor that an assistant of theirs has work. Kept until it is withdrawn. */
+  announce(executor: string, work: WakeAnnouncement): Promise<void>;
+  announced(executor: string): Promise<WakeAnnouncement[]>;
+  withdraw(executor: string, work: WakeAnnouncement): Promise<void>;
   close?(): Promise<void>;
 }
 export interface WakeAgentQueueOptions { redisUrl?: string; namespace?: string; maxAttempts?: number; now?: () => number }
@@ -48,6 +54,7 @@ export class InMemoryWakeAgentQueue implements WakeAgentQueue {
   private readonly pending = new Map<string, string[]>();
   private readonly now: () => number;
   private readonly maxAttempts: number;
+  private readonly announcements = new Map<string, Map<string, WakeAnnouncement>>();
   private sequence = 0;
   public constructor(options: WakeAgentQueueOptions = {}) {
     this.now = options.now ?? Date.now;
@@ -99,6 +106,18 @@ export class InMemoryWakeAgentQueue implements WakeAgentQueue {
   }
   public async complete(options: WakeAgentLeaseReference): Promise<boolean> { return this.finish(options, false); }
   public async fail(options: WakeAgentFailureOptions): Promise<boolean> { return this.finish(options, true); }
+  public async announce(executor: string, work: WakeAnnouncement): Promise<void> {
+    const mine = this.announcements.get(executor) ?? new Map<string, WakeAnnouncement>();
+    this.announcements.set(executor, mine.set(announcementKey(work), { ...work }));
+  }
+  public async announced(executor: string): Promise<WakeAnnouncement[]> {
+    return [...this.announcements.get(executor)?.values() ?? []].map(work => ({ ...work }));
+  }
+  public async withdraw(executor: string, work: WakeAnnouncement): Promise<void> {
+    const mine = this.announcements.get(executor);
+    mine?.delete(announcementKey(work));
+    if (mine?.size === 0) { this.announcements.delete(executor); }
+  }
   private leased(options: WakeAgentLeaseReference): SharedWakeAgentJob | undefined {
     const key = this.pending.get(wakeAgentQueueKey(options))?.[0];
     const job = key ? this.jobs.get(key) : undefined;
@@ -210,6 +229,19 @@ class RedisWakeAgentQueue implements WakeAgentQueue {
   public async renew(options: WakeAgentLeaseReference): Promise<boolean> { return Boolean(await this.transition('renew', options)); }
   public async complete(options: WakeAgentLeaseReference): Promise<boolean> { return Boolean(await this.transition('complete', options)); }
   public async fail(options: WakeAgentFailureOptions): Promise<boolean> { return Boolean(await this.transition('fail', options)); }
+  public async announce(executor: string, work: WakeAnnouncement): Promise<void> {
+    await this.redis.sadd(this.announcementsKey(executor), announcementKey(work));
+  }
+  public async announced(executor: string): Promise<WakeAnnouncement[]> {
+    return (await this.redis.smembers(this.announcementsKey(executor))).map(entry => {
+      const [ roomId, agent, thread ] = JSON.parse(entry) as string[];
+      return { roomId, agent, thread };
+    });
+  }
+  public async withdraw(executor: string, work: WakeAnnouncement): Promise<void> {
+    await this.redis.srem(this.announcementsKey(executor), announcementKey(work));
+  }
+  private announcementsKey(executor: string): string { return `${this.namespace}announced:${hash(executor)}`; }
   private async transition(operation: string, options: WakeAgentClaimOptions): Promise<string> {
     return await this.redis.eval(TRANSITION, 4, ...this.keys(options.thread, options.agent), operation, JSON.stringify(options), String(leaseDuration(options)), String(this.maxAttempts), '', randomUUID()) as string;
   }
@@ -223,4 +255,5 @@ function fromRedis(input: SharedWakeAgentJob & { leaseUntil?: number }): SharedW
   if (leaseUntil !== undefined) { job.leaseExpiresAt = new Date(leaseUntil).toISOString(); }
   return job;
 }
+function announcementKey(work: WakeAnnouncement): string { return JSON.stringify([work.roomId, work.agent, work.thread]); }
 function hash(value: string): string { return createHash('sha256').update(value).digest('hex').slice(0, 32); }

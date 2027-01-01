@@ -6,6 +6,9 @@ import { closeAllIdentityConnections, getIdentityDatabase } from '../../../src/i
 import { PodMatrixStore } from '../../../src/api/matrix/PodMatrixStore';
 import { InMemoryMatrixEventJournal } from '../../../src/api/matrix/MatrixEventJournal';
 import { InMemoryMatrixRoomDirectory, SqlMatrixRoomDirectory } from '../../../src/api/matrix/MatrixRoomDirectory';
+import { AgentWakeRuntimeService } from '../../../src/api/reconciler/AgentWakeRuntimeService';
+import { ServerGroupReconcilerService } from '../../../src/api/reconciler/ServerGroupReconcilerService';
+import { InMemoryWakeAgentQueue } from '../../../src/api/reconciler/WakeAgentQueue';
 import { matrixUserIdForWebId, MATRIX_STORAGE_BINDING_EVENT_TYPE } from '../../../src/api/matrix/MatrixIdentity';
 
 const alice = 'https://id.example/people/alice#me';
@@ -67,6 +70,8 @@ function pods() {
   };
   const directory = new InMemoryMatrixRoomDirectory(async root => root === alicePod || root === bobPod);
   const journal = new InMemoryMatrixEventJournal();
+  const queue = new InMemoryWakeAgentQueue();
+  const serverGroupReconcilerService = new ServerGroupReconcilerService({ wakeQueue: queue });
   const aliceContext = {
     webId: alice, podUrl: alicePod,
     auth: { type: 'solid' as const, webId: alice, clientId: 'alice-device' },
@@ -77,7 +82,7 @@ function pods() {
   };
 
   const aliceStore = new PodMatrixStore({
-    serverName: 'example.test', journal, directory,
+    serverName: 'example.test', journal, directory, serverGroupReconcilerService,
     verifyStorage: async root => root === alicePod || root === bobPod,
     podAccess: { getPodFetch: async (webId, options) => {
       calls.push({ webId, podUrl: options?.podBaseUrl ?? '' });
@@ -85,7 +90,7 @@ function pods() {
     } },
   });
   const bobStore = new PodMatrixStore({
-    serverName: 'example.test', journal, directory,
+    serverName: 'example.test', journal, directory, serverGroupReconcilerService,
     verifyStorage: async root => root === alicePod || root === bobPod,
     podAccess: { getPodFetch: async (webId, options) => {
       calls.push({ webId, podUrl: options?.podBaseUrl ?? '' });
@@ -120,7 +125,7 @@ function pods() {
     set: (key: string, value: any) => { handles.set(key, value); return flexible; },
   } as unknown as Map<string, any>;
   const bind = (_target: PodMatrixStore, context: any) => ({ ...context, _matrixDbs: flexible });
-  return { aliceStore, bobStore, aliceContext: bind(aliceStore, aliceContext), bobContext: bind(bobStore, bobContext), bind, rows, calls, directory };
+  return { aliceStore, bobStore, aliceContext: bind(aliceStore, aliceContext), bobContext: bind(bobStore, bobContext), bind, rows, calls, directory, queue };
 }
 
 async function inviteAliceToBob() {
@@ -336,5 +341,114 @@ describe('Matrix directory SQLite integration', () => {
     await closeAllIdentityConnections();
     const reopened = new SqlMatrixRoomDirectory(getIdentityDatabase(`sqlite:${filename}`), isRegistered);
     expect(await reopened.listForInvitee(bob)).toMatchObject([{ roomId: '!persisted:example.test' }]);
+  });
+});
+
+describe('assistants the members bring', () => {
+  const aliceAssistant = `${alicePod}agents/__secretary__/`;
+  const bobAssistant = `${bobPod}agents/__secretary__/`;
+
+  async function group() {
+    const f = await inviteAliceToBob();
+    await f.bobStore.sync(f.bobContext);
+    await f.bobStore.joinRoom(f.room.roomId, f.bobContext);
+    const aliceId = matrixUserIdForWebId(alice, 'example.test');
+    const { roomId } = f.room;
+    const people = {
+      alice: { store: f.aliceStore, context: f.aliceContext, id: aliceId, assistant: aliceAssistant, runtime: new AgentWakeRuntimeService(f.queue, f.aliceStore) },
+      bob: { store: f.bobStore, context: f.bobContext, id: f.bobId, assistant: bobAssistant, runtime: new AgentWakeRuntimeService(f.queue, f.bobStore) },
+    };
+    type Name = keyof typeof people;
+    let sent = 0;
+    const bring = (name: Name, patch: Record<string, unknown> = {}) => people[name].store.setState(roomId, 'co.undefineds.agents', people[name].id,
+      { agents: [{ agent: people[name].assistant, ...patch }] }, people[name].context);
+    const say = (name: Name, body: string, content: Record<string, unknown> = {}) => people[name].store.sendEvent(roomId, 'm.room.message', `t-${sent += 1}`,
+      { msgtype: 'm.text', body, ...content }, people[name].context);
+    const woken = async (name: Name) => (await people[name].runtime.next(0, people[name].context)).wakes;
+    /** What the owner's device does once it is told that there is work. */
+    const answer = async (name: Name, body: string) => {
+      const request = { roomId, agent: people[name].assistant, runtimeId: 'mini' };
+      const { job, input } = await people[name].runtime.claim(request, people[name].context);
+      await people[name].runtime.complete({ ...request, id: job!.id, fencingToken: job!.fencingToken!, body }, people[name].context);
+      return input!;
+    };
+    return { ...f, people, roomId, bring, say, woken, answer };
+  }
+  const naming = (agent: string) => ({ 'co.undefineds.mentions': [agent] });
+
+  it('wakes a member\'s own assistant at its owner\'s device, in somebody else\'s room', async () => {
+    const f = await group();
+    await f.bring('bob');
+    await f.say('bob', '@LinX 明天几点开会', naming(bobAssistant));
+    expect(await f.woken('bob')).toEqual([{ roomId: f.roomId, agent: bobAssistant }]);
+    expect(await f.woken('alice')).toEqual([]);
+    expect(await f.answer('bob', '十点')).toMatchObject({ content: '@LinX 明天几点开会', workspace: bobPod });
+    expect(await f.woken('bob')).toEqual([]);
+    const seen = await f.aliceStore.listMessages(f.roomId, f.aliceContext, { limit: 50 });
+    expect(seen.chunk.some(event => event.content.body === '十点')).toBe(true);
+  });
+
+  it('delivers somebody else\'s words without waking it, until its owner lets them', async () => {
+    const f = await group();
+    await f.bring('bob');
+    await f.say('alice', '@Bob 的 LinX 帮我查一下', naming(bobAssistant));
+    expect(await f.woken('bob')).toEqual([]);
+    await f.bring('bob', { allowedActors: [ bob, alice ] });
+    await f.say('alice', '@Bob 的 LinX 现在呢', naming(bobAssistant));
+    expect(await f.woken('bob')).toHaveLength(1);
+  });
+
+  it('follows its owner without being named again, and stays out of other talk', async () => {
+    const f = await group();
+    await f.bring('bob');
+    await f.say('bob', '今天好冷');
+    expect(await f.woken('bob')).toEqual([]);
+    await f.say('bob', '@LinX 推荐两家店', naming(bobAssistant));
+    await f.answer('bob', '甲店和乙店');
+    await f.say('bob', '那第二家呢');
+    expect(await f.answer('bob', '乙店在河边')).toMatchObject({ content: '那第二家呢' });
+    await f.say('alice', '乙店我去过');
+    await f.say('bob', '好吃吗');
+    expect(await f.woken('bob')).toEqual([]);
+  });
+
+  it('follows a reply to its message however late it comes', async () => {
+    const f = await group();
+    await f.bring('bob');
+    await f.say('bob', '@LinX 推荐两家店', naming(bobAssistant));
+    await f.answer('bob', '甲店和乙店');
+    await f.say('alice', '我都行');
+    const messages = await f.bobStore.listMessages(f.roomId, f.bobContext, { limit: 50 });
+    const answer = messages.chunk.find(event => event.content.body === '甲店和乙店')!;
+    await f.say('bob', '第一家远吗', { 'm.relates_to': { 'm.in_reply_to': { event_id: answer.event_id } } });
+    expect(await f.woken('bob')).toHaveLength(1);
+  });
+
+  it('brings nobody else\'s assistant, and only for oneself', async () => {
+    const f = await group();
+    await f.bring('alice');
+    await expect(f.bring('bob', { agent: aliceAssistant })).rejects.toMatchObject({ status: 403 });
+    await expect(f.bobStore.setState(f.roomId, 'co.undefineds.agents', f.people.alice.id, { agents: [] }, f.bobContext)).rejects.toMatchObject({ status: 403 });
+    await f.bring('bob', { executor: alice, handoffTo: [ aliceAssistant ] });
+    await f.say('bob', '@LinX', naming(bobAssistant));
+    expect(await f.woken('alice')).toEqual([]);
+    expect(await f.woken('bob')).toHaveLength(1);
+  });
+
+  it('goes when its owner leaves', async () => {
+    const f = await group();
+    await f.bring('bob', { allowedActors: [ bob, alice ] });
+    await f.bobStore.leaveRoom(f.roomId, f.bobContext);
+    await expect(f.say('alice', '@Bob 的 LinX', naming(bobAssistant))).rejects.toMatchObject({ status: 403 });
+  });
+
+  it('answers a waiting device at once, and another device of the owner not at all meanwhile', async () => {
+    const f = await group();
+    await f.bring('bob');
+    const waiting = f.people.bob.runtime.next(20_000, f.people.bob.context);
+    await f.say('bob', '@LinX 在吗', naming(bobAssistant));
+    expect((await waiting).wakes).toHaveLength(1);
+    await f.people.bob.runtime.claim({ roomId: f.roomId, agent: bobAssistant, runtimeId: 'mini' }, f.people.bob.context);
+    expect(await f.woken('bob')).toEqual([]);
   });
 });

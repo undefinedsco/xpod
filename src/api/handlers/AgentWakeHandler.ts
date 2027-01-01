@@ -1,9 +1,13 @@
+import type { ServerResponse } from 'node:http';
 import { readBoundedRequestBody } from './readBoundedRequestBody';
 import type { ApiServer } from '../ApiServer';
 import type { AuthenticatedRequest } from '../middleware/AuthMiddleware';
 import { MatrixError } from '../matrix/MatrixError';
 import type { MatrixStoreContext } from '../matrix/types';
 import type { AgentWakeLeaseRequest, AgentWakeRequest, AgentWakeResult, AgentWakeRuntimeService } from '../reconciler/AgentWakeRuntimeService';
+
+/** Shorter than the usual proxy idle limits. */
+const MAX_NEXT_WAIT_SECONDS = 30;
 
 export interface AgentWakeHandlerOptions {
   service: AgentWakeRuntimeService;
@@ -12,6 +16,20 @@ export interface AgentWakeHandlerOptions {
 
 /** Xpod runtime contract; independent of the Matrix client-server route namespace. */
 export function registerAgentWakeRoutes(server: ApiServer, options: AgentWakeHandlerOptions): void {
+  server.get('/v1/agent-wakes/next', async (request, response) => {
+    const closed = new AbortController();
+    response.once('close', () => closed.abort());
+    try {
+      const context = await options.resolveContext(request);
+      const wait = Number(new URL(request.url ?? '', 'http://localhost').searchParams.get('wait') ?? 0);
+      if (!Number.isInteger(wait) || wait < 0 || wait > MAX_NEXT_WAIT_SECONDS) {
+        throw new MatrixError(400, 'M_BAD_JSON', `wait must be 0 to ${MAX_NEXT_WAIT_SECONDS} seconds`);
+      }
+      sendResult(response, await options.service.next(wait * 1_000, context, closed.signal));
+    } catch (error) {
+      sendFailure(response, error);
+    }
+  });
   for (const operation of ['claim', 'renew', 'complete', 'fail'] as const) {
     server.post(`/v1/agent-wakes/${operation}`, async (request, response) => {
       try {
@@ -19,18 +37,26 @@ export function registerAgentWakeRoutes(server: ApiServer, options: AgentWakeHan
         const body = await readBody(request);
         validate(body, operation);
         const result = await options.service[operation](body as unknown as AgentWakeLeaseRequest & AgentWakeResult, context);
-        response.writeHead(200, { 'Content-Type': 'application/json' });
-        response.end(JSON.stringify(result));
+        sendResult(response, result);
       } catch (error) {
-        const known = error instanceof MatrixError;
-        response.writeHead(known ? error.status : 500, { 'Content-Type': 'application/json' });
-        response.end(JSON.stringify({
-          errcode: known ? error.errcode : 'M_UNKNOWN',
-          error: known ? error.message : 'Agent runtime request failed',
-        }));
+        sendFailure(response, error);
       }
     });
   }
+}
+
+function sendResult(response: ServerResponse, result: unknown): void {
+  response.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  response.end(JSON.stringify(result));
+}
+
+function sendFailure(response: ServerResponse, error: unknown): void {
+  const known = error instanceof MatrixError;
+  response.writeHead(known ? error.status : 500, { 'Content-Type': 'application/json' });
+  response.end(JSON.stringify({
+    errcode: known ? error.errcode : 'M_UNKNOWN',
+    error: known ? error.message : 'Agent runtime request failed',
+  }));
 }
 
 async function readBody(request: AuthenticatedRequest): Promise<Record<string, unknown>> {

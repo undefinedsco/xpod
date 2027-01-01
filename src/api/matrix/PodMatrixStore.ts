@@ -190,6 +190,9 @@ export interface MatrixAgentGrant {
   displayName?: string;
 }
 
+/** How long after its answer the same person is still taken to be talking to an assistant. */
+const FOLLOW_UP_MS = 10 * 60_000;
+
 export class PodMatrixStore {
   private readonly podAccess?: PodAccessFetchProvider;
   private readonly journal: MatrixEventJournal;
@@ -509,7 +512,7 @@ export class PodMatrixStore {
       return existing;
     }
     return this.appendEvent(db, { roomId, type: eventType, sender: this.getMatrixUserId(context), txnId,
-      eventId: reservation.eventId, originServerTs: reservation.createdAt, content,
+      eventId: reservation.eventId, originServerTs: reservation.createdAt, content, events,
       roomContext: { metadata: this.parseJsonObject(room.metadata), participants: normalizeAgentUris(room.participants) } }, context);
   }
 
@@ -518,12 +521,19 @@ export class PodMatrixStore {
     context = await this.withRoomStorage(context, roomId);
     const db = await this.getDb(context);
     await this.requireJoined(db, roomId, context);
+    if (eventType === 'co.undefineds.agents' && stateKey === this.getMatrixUserId(context)) {
+      return this.appendEvent(db, {roomId, type: eventType, sender: stateKey, stateKey, originServerTs: Date.now(),
+        content: { agents: await this.ownAssistants(db, roomId, content, context) }}, context);
+    }
     await this.requireRoomOwner(db, roomId, context);
     if (['m.room.create', 'm.room.member', 'm.room.encryption', MATRIX_STORAGE_BINDING_EVENT_TYPE].includes(eventType)) {
       throw new MatrixError(403, 'M_FORBIDDEN',
         `${MATRIX_STORAGE_BINDING_EVENT_TYPE} is server provenance and cannot be written through this API`);
     }
-    if (eventType === 'co.undefineds.agents') this.validateAgentGrants(content);
+    if (eventType === 'co.undefineds.agents') {
+      if (stateKey !== '') throw new MatrixError(403, 'M_FORBIDDEN', 'Members bring their own assistant themselves');
+      this.validateAgentGrants(content);
+    }
     return this.appendEvent(db, {roomId, type: eventType, sender: this.getMatrixUserId(context), stateKey,
       originServerTs: Date.now(), content}, context);
   }
@@ -1117,7 +1127,7 @@ export class PodMatrixStore {
     let superAgentCount = 0;
     let seenCreate = false;
     let seenName = false;
-    let seenAgents = false;
+    const seenAgents = new Set<string>();
     const latestMembershipByUser = new Map<string, unknown>();
 
     // `events` is chronological, so scanning backwards visits the latest (type, stateKey) first.
@@ -1133,10 +1143,10 @@ export class PodMatrixStore {
         if (typeof event.content.name === 'string' && event.content.name.trim()) {
           roomName = event.content.name.trim();
         }
-      } else if (event.type === 'co.undefineds.agents' && (event.stateKey ?? '') === '' && !seenAgents) {
-        seenAgents = true;
+      } else if (event.type === 'co.undefineds.agents' && !seenAgents.has(event.stateKey ?? '')) {
+        seenAgents.add(event.stateKey ?? '');
         if (Array.isArray(event.content.agents)) {
-          superAgentCount = event.content.agents.length;
+          superAgentCount += event.content.agents.length;
         }
       } else if (event.type === 'm.room.member' && event.stateKey !== undefined && !latestMembershipByUser.has(event.stateKey)) {
         latestMembershipByUser.set(event.stateKey, event.content?.membership);
@@ -1527,6 +1537,8 @@ export class PodMatrixStore {
       eventId?: string;
       role?: string;
       maker?: string;
+      /** The timeline before this message, when the caller already read it. */
+      events?: MatrixEventRecord[];
       roomContext?: MatrixRoomContext;
     },
     context: MatrixStoreContext,
@@ -1603,7 +1615,8 @@ export class PodMatrixStore {
     record.depth = await this.runPhase(trace, 'journal.register', {}, () =>
       this.journal.registerEvent(this.scope(context), input.roomId, eventId));
     if (record.role === MessageRole.USER) {
-      await this.runPhase(trace, 'reconcileEvent', {}, () => this.reconcileEvent(db, record, context));
+      await this.runPhase(trace, 'reconcileEvent', {}, () =>
+        this.reconcileEvent(db, record, context, input.events && [...input.events, record]));
     }
 
     return record;
@@ -1882,20 +1895,81 @@ export class PodMatrixStore {
     return grants;
   }
 
-  private async agentGrants(db: Db, roomId: string, context: MatrixStoreContext, events?: MatrixEventRecord[]): Promise<MatrixAgentGrant[]> {
-    const state = events ? this.latestState(events,'co.undefineds.agents','') : await this.findLatestStateEvent(db,roomId,'co.undefineds.agents','',context);
-    return state ? this.validateAgentGrants(state.content) : [];
+  /**
+   * A member brings only an assistant of their own Pod, and only they may wake
+   * it until they let somebody else. It never acts for anybody but its owner.
+   */
+  private async ownAssistants(db: Db, roomId: string, content: Record<string, unknown>, context: MatrixStoreContext): Promise<MatrixAgentGrant[]> {
+    if (!Array.isArray(content.agents) || !context.podUrl) throw new MatrixError(400,'M_BAD_JSON','agents must be an array');
+    const grants = this.validateAgentGrants({ agents: content.agents.map(value => ({
+      kind: 'superagent', workspace: context.podUrl, allowedActors: [context.webId], ...(value as Record<string, unknown>),
+      executor: context.webId, handoffTo: [],
+    })) });
+    if (grants.some(grant => !grant.agent.startsWith(context.podUrl!))) {
+      throw new MatrixError(403,'M_FORBIDDEN','Only an assistant of your own Pod can be brought into a room');
+    }
+    const others = (await this.agentGrants(db, roomId, context)).filter(grant => grant.executor !== context.webId);
+    if (grants.some(grant => others.some(other => other.agent === grant.agent))) {
+      throw new MatrixError(403,'M_FORBIDDEN','This assistant belongs to another member');
+    }
+    return grants;
   }
 
-  private async authorizeTargets(db: Db, roomId: string, content: Record<string,unknown>, context: MatrixStoreContext, events?: MatrixEventRecord[]): Promise<string[]> {
-    const target = this.routeTargetAgentFromMatrixContent(content);
-    const targets = target ? [target] : this.mentionsFromMatrixContent(content);
-    if (!targets.length) return [];
-    const grants = await this.agentGrants(db,roomId,context,events);
-    if (targets.some(agent=>!grants.some(g=>g.agent===agent && g.allowedActors.includes(context.webId)))) {
-      throw new MatrixError(403,'M_FORBIDDEN','Agent execution is not granted to this actor');
+  /** What the room owner granted, then the assistants the members who are still here brought themselves. */
+  private async agentGrants(db: Db, roomId: string, context: MatrixStoreContext, events?: MatrixEventRecord[]): Promise<MatrixAgentGrant[]> {
+    const all = events ?? await this.listEvents(db, roomId, context);
+    const granted = this.latestState(all,'co.undefineds.agents','');
+    const grants = granted ? this.validateAgentGrants(granted.content) : [];
+    const members = new Set(all.filter(event => event.type === 'co.undefineds.agents' && event.stateKey).map(event => event.stateKey!));
+    for (const member of members) {
+      const state = this.latestState(all,'co.undefineds.agents',member)!;
+      const webId = state.senderWebId;
+      if (!webId || this.getMatrixUserId({...context,webId}) !== member) continue;
+      const membership = this.latestState(all,'m.room.member',member)?.content.membership;
+      if (membership !== undefined && membership !== 'join') continue;
+      for (const grant of this.validateAgentGrants(state.content)) {
+        if (grant.executor === webId && !grants.some(other => other.agent === grant.agent)) grants.push(grant);
+      }
     }
-    return targets;
+    return grants;
+  }
+
+  /**
+   * The assistants this message may wake. Naming one that only its owner may
+   * wake is an ordinary message: it is delivered and wakes nobody.
+   */
+  private async authorizeTargets(db: Db, roomId: string, content: Record<string,unknown>, context: MatrixStoreContext,
+    events?: MatrixEventRecord[], eventId?: string): Promise<string[]> {
+    const target = this.routeTargetAgentFromMatrixContent(content);
+    const named = target ? [target] : this.mentionsFromMatrixContent(content);
+    if (!named.length && !events) return [];
+    const grants = await this.agentGrants(db,roomId,context,events);
+    if (named.some(agent=>!grants.some(g=>g.agent===agent))) {
+      throw new MatrixError(403,'M_FORBIDDEN','The room has no such assistant');
+    }
+    const targets = named.length ? named : this.followedAssistant(content, context.webId, events!, eventId);
+    return targets.filter(agent=>grants.some(g=>g.agent===agent && g.allowedActors.includes(context.webId)));
+  }
+
+  /**
+   * Somebody who keeps talking to an assistant need not name it again: a reply
+   * to its message, or the next words after it answered that same person.
+   */
+  private followedAssistant(content: Record<string,unknown>, actor: string, events: MatrixEventRecord[], eventId?: string): string[] {
+    const messages = events.filter(event => event.type === 'm.room.message');
+    const own = eventId ? messages.findIndex(event => event.eventId === eventId) : -1;
+    const earlier = own < 0 ? messages : messages.slice(0, own);
+    const spokenBy = (event?: MatrixEventRecord): string[] => event?.role === MessageRole.ASSISTANT && event.senderWebId ? [event.senderWebId] : [];
+    const relation = this.parseJsonObject(content['m.relates_to'] as JsonObjectSource);
+    const repliedTo = this.stringValue(this.parseJsonObject(relation?.['m.in_reply_to'] as JsonObjectSource)?.event_id);
+    if (repliedTo) return spokenBy(earlier.find(event => event.eventId === repliedTo));
+    let index = earlier.length - 1;
+    while (index >= 0 && earlier[index].role === MessageRole.USER && earlier[index].senderWebId === actor) index -= 1;
+    const last = earlier[index];
+    const sentAt = own < 0 ? Date.now() : messages[own].originServerTs;
+    if (!last || sentAt - last.originServerTs > FOLLOW_UP_MS) return [];
+    const answered = this.stringValue(this.parseJsonObject(this.parseJsonObject(last.content['m.relates_to'] as JsonObjectSource)?.['m.in_reply_to'] as JsonObjectSource)?.event_id);
+    return earlier.find(event => event.eventId === answered)?.senderWebId === actor ? spokenBy(last) : [];
   }
 
   private async reconcileEvent(db: Db, event: MatrixEventRecord, context: MatrixStoreContext, events?: MatrixEventRecord[]): Promise<void> {
@@ -1904,7 +1978,7 @@ export class PodMatrixStore {
     if (!actor) return;
     const receipt = await this.journal.findReservation(this.scope(context),event.eventId);
     if (!receipt || receipt.contentHash !== this.hash(this.canonicalJson(['user',actor,event.type,event.content]))) return;
-    const targets = await this.authorizeTargets(db,event.roomId,event.content,{...context,webId:actor},events);
+    const targets = await this.authorizeTargets(db,event.roomId,event.content,{...context,webId:actor},events,event.eventId);
     const pending: string[] = [];
     for (const target of targets) if (await this.ensureDelivery(db,event,target,context)) pending.push(target);
     if (!pending.length) return;
@@ -1914,6 +1988,12 @@ export class PodMatrixStore {
       content:typeof event.content.body==='string' ? event.content.body : '', createdAt:new Date(event.originServerTs).toISOString(),
       reconcilerOwner:this.reconcilerOwnerFromRoomMetadata(this.parseJsonObject(room.metadata)),
       mentions:pending,participants:pending});
+    const grants = await this.agentGrants(db,event.roomId,context,events);
+    for (const agent of pending) {
+      const executor = grants.find(grant => grant.agent === agent)?.executor;
+      // The work is queued already; a lost announcement is made up for by the next one.
+      if (executor) await this.serverGroupReconcilerService.announce(executor, { roomId: event.roomId, agent, thread: this.threadIri(event.roomId, context) });
+    }
   }
 
   /** Runtime principals must have both Pod access and an explicit room execution grant. */
@@ -2013,7 +2093,7 @@ export class PodMatrixStore {
     let valid = false;
     if (event.role === MessageRole.USER && event.senderWebId) {
       valid = receipt?.contentHash === this.hash(this.canonicalJson(['user',event.senderWebId,event.type,event.content]));
-      if (valid) valid = (await this.authorizeTargets(db,event.roomId,event.content,{...context,webId:event.senderWebId},events)).includes(job.agent);
+      if (valid) valid = (await this.authorizeTargets(db,event.roomId,event.content,{...context,webId:event.senderWebId},events,event.eventId)).includes(job.agent);
     } else if (event.role === MessageRole.ASSISTANT) {
       const execution = this.parseJsonObject(event.content['co.undefineds.execution'] as JsonObjectSource);
       if (execution && typeof execution.agent === 'string' && execution.handoffTo === job.agent &&

@@ -15,6 +15,9 @@ export interface AgentWakeRuntimeBackend {
   recordFailure(roomId: string, job: SharedWakeAgentJob, failure: { error?: string; retry: boolean }, context: MatrixStoreContext): Promise<void>;
 }
 
+/** How soon a waiting runtime notices new work. */
+const NEXT_POLL_MS = 500;
+
 /** At-least-once execution: backend result writes and external tools need their own idempotency. */
 export class AgentWakeRuntimeService {
   public constructor(private readonly queue: WakeAgentQueue, private readonly backend: AgentWakeRuntimeBackend) {}
@@ -58,6 +61,34 @@ export class AgentWakeRuntimeService {
     // A crash after the Pod write causes a replay. The backend must reuse the job's result ID.
     this.assertLease(await this.queue.complete(reference));
     return result;
+  }
+
+  /**
+   * Returns as soon as an assistant of the caller has work, in any room, or
+   * empty when the wait ends. Reads only the caller's own entries while waiting.
+   */
+  public async next(waitMs: number, context: MatrixStoreContext, signal?: AbortSignal): Promise<{ wakes: Array<{ roomId: string; agent: string }> }> {
+    const executor = context.webId;
+    if (!executor) { throw new MatrixError(401, 'M_UNAUTHORIZED', 'Authenticated WebID required'); }
+    const deadline = Date.now() + waitMs;
+    for (;;) {
+      const wakes: Array<{ roomId: string; agent: string }> = [];
+      for (const work of await this.queue.announced(executor)) {
+        const jobs = await this.queue.listQueued(work.thread, work.agent);
+        if (jobs.length === 0) { await this.queue.withdraw(executor, work); continue; }
+        // Work another device of the same owner is answering right now is not offered twice.
+        if (jobs.every(job => job.status === 'queued' || Date.parse(job.leaseExpiresAt ?? '') <= Date.now())) {
+          wakes.push({ roomId: work.roomId, agent: work.agent });
+        }
+      }
+      const left = deadline - Date.now();
+      if (wakes.length > 0 || left <= 0 || signal?.aborted) { return { wakes }; }
+      await new Promise<void>(resolve => {
+        const done = (): void => { clearTimeout(timer); signal?.removeEventListener('abort', done); resolve(); };
+        const timer = setTimeout(done, Math.min(NEXT_POLL_MS, left));
+        signal?.addEventListener('abort', done, { once: true });
+      });
+    }
   }
 
   private async options(request: AgentWakeRequest, context: MatrixStoreContext): Promise<{
