@@ -278,6 +278,7 @@ export class DataChannelFrameAssembler {
 }
 
 export interface HostWebRtcPeerManagerOptions {
+  deviceId?: string;
   scannerRegistry?: HostHarnessScannerRegistry;
   continuationRegistry?: HostHarnessContinuationRegistry;
   queue?: PerSessionContinuationQueue;
@@ -553,6 +554,7 @@ export class HostWebRtcPeerManager {
 
   private async executeRpc(id: string, op: unknown, rawPayload: unknown): Promise<HostRpcDataChannelResponse> {
     const outcome = await executeHostRpc(op, rawPayload, {
+      deviceId: this.options.deviceId,
       scannerRegistry: this.options.scannerRegistry,
       continuationRegistry: this.options.continuationRegistry,
       queue: this.options.queue,
