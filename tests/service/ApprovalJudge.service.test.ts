@@ -191,6 +191,26 @@ describe('the owner\'s models', () => {
     expect(result.opinion.confidence).toBe('medium');
   });
 
+  it('never falls through to chat ask when a decision candidate lacks decide()', async () => {
+    const ask = vi.fn<Parameters<JudgeModels['ask']>, ReturnType<JudgeModels['ask']>>().mockResolvedValue(answer());
+    const trouble = vi.fn();
+    const ended = new AbortController();
+    const judge = createApprovalJudge({
+      models: {
+        list: async () => [{ model: 'linx-decision', kind: 'decision' }],
+        ask,
+      },
+      retryMs: [ 60_000 ],
+    });
+    const judging = judge.judge(asked, ended.signal, (state) => {
+      trouble(state);
+      ended.abort();
+    });
+    await expect(judging).rejects.toBeDefined();
+    expect(ask).not.toHaveBeenCalled();
+    expect(trouble).toHaveBeenCalledWith({ state: 'down', problem: 'unreachable' });
+  });
+
   it.each([ [ 401, 'sign-in' ], [ 429, 'quota' ], [ 502, 'unreachable' ] ])('say what is wrong for HTTP %i', async (status, problem) => {
     await expect(decisionModels(() => new Response('secret', { status })).ask('a', [], signal())).rejects.toMatchObject({ problem });
   });

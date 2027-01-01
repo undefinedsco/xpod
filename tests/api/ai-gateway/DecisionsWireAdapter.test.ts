@@ -26,6 +26,10 @@ describe('DecisionsWireAdapter', () => {
       .toBe('https://api.openai.com/v1/decisions');
     expect(buildDecisionEndpointUrl('https://api.openai.com/v1/decisions/', 'decisions'))
       .toBe('https://api.openai.com/v1/decisions');
+    expect(buildDecisionEndpointUrl('https://dashscope.aliyuncs.com/compatible-mode/v1/SYSTEMONE/', 'systemone'))
+      .toBe('https://dashscope.aliyuncs.com/compatible-mode/v1/SYSTEMONE');
+    expect(buildDecisionEndpointUrl('https://api.openai.com/v1/DECISIONS/', 'decisions'))
+      .toBe('https://api.openai.com/v1/DECISIONS');
   });
 
   it('parses and normalizes canonical requests accepting state and predicate aliases', () => {

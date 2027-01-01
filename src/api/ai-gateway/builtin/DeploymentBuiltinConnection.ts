@@ -1,9 +1,11 @@
 import type { AuthContext } from '../../auth/AuthContext';
 import { getWebId } from '../../auth/AuthContext';
+import { readBoundedResponseBytes } from '../audio';
 import { CloudGatewayModelsClient } from '../CloudGatewayModelsClient';
 import {
   buildDecisionEndpointUrl,
   deriveDecisionWireFormat,
+  MAX_DECISION_RESPONSE_BYTES,
   parseDecisionUpstreamResponse,
   serializeDecisionUpstreamBody,
   type DecisionRequest,
@@ -34,10 +36,10 @@ export interface DeploymentBuiltinDecisionConfig {
 }
 
 export interface DeploymentBuiltinConnectionConfig {
-  /** Upstream OpenAI-compatible base, for example `http://ai-gateway/v1`. */
-  apiBase: string;
-  /** Deployment-owned key; sent upstream only, never returned or logged. */
-  apiKey: string;
+  /** Upstream OpenAI-compatible base, for example `http://ai-gateway/v1`. Optional for decision-only deployments. */
+  apiBase?: string;
+  /** Deployment-owned key; sent upstream only, never returned or logged. Optional for decision-only deployments. */
+  apiKey?: string;
   /** Public model id -> upstream model id. Defaults to identity. */
   modelMap: Readonly<Record<string, string>>;
   /** Optional deployment-owned decision model config for `linx-decision`. */
@@ -45,9 +47,10 @@ export interface DeploymentBuiltinConnectionConfig {
 }
 
 /**
- * Reads the built-in connection from deployment env. It exists only on Cloud and only when both
- * `DEFAULT_API_BASE` and `DEFAULT_API_KEY` are set; `DEFAULT_API_MODEL_MAP` (JSON object) may
- * remap public ids (`linx`, `linx-lite`, `linx-decision`) to the ids the upstream expects.
+ * Reads the built-in connection from deployment env. It exists only on Cloud when either:
+ * - both `DEFAULT_API_BASE` and `DEFAULT_API_KEY` are set (chat builtin `linx`, `linx-lite`), or
+ * - decision builtin config (`DEFAULT_DECISION_API_BASE` + `DEFAULT_DECISION_API_KEY`) is set
+ *   (decision-only deployment offering `linx-decision`).
  */
 export function resolveDeploymentBuiltinConfig(
   edition: string,
@@ -58,13 +61,13 @@ export function resolveDeploymentBuiltinConfig(
   }
   const apiBase = env.DEFAULT_API_BASE?.trim();
   const apiKey = env.DEFAULT_API_KEY?.trim();
-  if (!apiBase || !apiKey) {
+  const hasChat = Boolean(apiBase && apiKey);
+  const decision = resolveDeploymentBuiltinDecisionConfig(edition, env);
+  if (!hasChat && !decision) {
     return undefined;
   }
-  const decision = resolveDeploymentBuiltinDecisionConfig(edition, env);
   return {
-    apiBase,
-    apiKey,
+    ...(hasChat ? { apiBase, apiKey } : {}),
     modelMap: parseModelMap(env.DEFAULT_API_MODEL_MAP),
     ...(decision ? { decision } : {}),
   };
@@ -149,13 +152,14 @@ function parseModelMap(raw: string | undefined): Record<string, string> {
 
 /**
  * First-class AI Connection owned by the deployment (not by any Pod): exposes `linx` and
- * `linx-lite` (and `linx-decision` when decision config is present) to every verified Solid caller,
- * routed through the deployment's upstream with the deployment key. No Pod access is involved.
+ * `linx-lite` (when chat builtin is configured) and `linx-decision` (when decision config is
+ * present) to every verified Solid caller, routed through the deployment's upstream with the
+ * deployment key. No Pod access is involved.
  */
 export class DeploymentBuiltinConnection {
   public readonly id = DEPLOYMENT_BUILTIN_CONNECTION_ID;
   public readonly label = 'Xpod';
-  private readonly client: CloudGatewayModelsClient;
+  private readonly client?: CloudGatewayModelsClient;
   private readonly modelMap: Readonly<Record<string, string>>;
   private readonly decision?: DeploymentBuiltinDecisionConfig;
   private readonly fetchImpl: typeof fetch;
@@ -164,19 +168,21 @@ export class DeploymentBuiltinConnection {
     this.modelMap = config.modelMap;
     this.decision = config.decision;
     this.fetchImpl = options.fetch ?? fetch;
-    const apiKey = config.apiKey;
-    this.client = new CloudGatewayModelsClient({
-      cloudGatewayOrigin: new URL(config.apiBase).origin,
-      apiBaseUrl: config.apiBase,
-      deploymentOwned: true,
-      fetch: options.fetch,
-      authorize: (auth) => (getWebId(auth) ? `Bearer ${apiKey}` : undefined),
-      rewriteBody: (body, auth) => this.rewrite(body, auth),
-    });
+    if (config.apiBase && config.apiKey) {
+      const apiKey = config.apiKey;
+      this.client = new CloudGatewayModelsClient({
+        cloudGatewayOrigin: new URL(config.apiBase).origin,
+        apiBaseUrl: config.apiBase,
+        deploymentOwned: true,
+        fetch: options.fetch,
+        authorize: (auth) => (getWebId(auth) ? `Bearer ${apiKey}` : undefined),
+        rewriteBody: (body, auth) => this.rewrite(body, auth),
+      });
+    }
   }
 
   public get modelIds(): readonly string[] {
-    return DEPLOYMENT_BUILTIN_MODEL_IDS;
+    return this.client ? DEPLOYMENT_BUILTIN_MODEL_IDS : [];
   }
 
   public hasDecisionModel(): boolean {
@@ -193,7 +199,7 @@ export class DeploymentBuiltinConnection {
    * yields undefined so callers leave the reference untouched.
    */
   public canonicalModel(model: string | undefined): string | undefined {
-    if (typeof model !== 'string') return undefined;
+    if (!this.client || typeof model !== 'string') return undefined;
     const trimmed = model.trim();
     if (!trimmed) return undefined;
     const prefix = `${this.id}/`;
@@ -224,13 +230,15 @@ export class DeploymentBuiltinConnection {
 
   /** Static projection: listing never depends on upstream reachability or the caller's Pod. */
   public listModels(): GatewayModelProjection[] {
-    const models: GatewayModelProjection[] = DEPLOYMENT_BUILTIN_MODEL_IDS.map((id) => ({
-      id,
-      object: 'model' as const,
-      owned_by: this.id,
-      display_name: id,
-      protocols: ['chatCompletions' as const, 'responses' as const],
-    }));
+    const models: GatewayModelProjection[] = this.client
+      ? DEPLOYMENT_BUILTIN_MODEL_IDS.map((id) => ({
+          id,
+          object: 'model' as const,
+          owned_by: this.id,
+          display_name: id,
+          protocols: ['chatCompletions' as const, 'responses' as const],
+        }))
+      : [];
     if (this.decision) {
       models.push({
         id: DEPLOYMENT_BUILTIN_DECISION_MODEL_ID,
@@ -246,10 +254,22 @@ export class DeploymentBuiltinConnection {
   }
 
   public completeJson(input: Parameters<CloudGatewayModelsClient['completeJson']>[0]): ReturnType<CloudGatewayModelsClient['completeJson']> {
+    if (!this.client) {
+      return Promise.reject(new GatewayProtocolError('Deployment chat model is not configured', {
+        code: 'model_not_available',
+        status: 404,
+      }));
+    }
     return this.client.completeJson(input);
   }
 
   public executeStream(input: Parameters<CloudGatewayModelsClient['executeStream']>[0]): ReturnType<CloudGatewayModelsClient['executeStream']> {
+    if (!this.client) {
+      throw new GatewayProtocolError('Deployment chat model is not configured', {
+        code: 'model_not_available',
+        status: 404,
+      });
+    }
     return this.client.executeStream(input);
   }
 
@@ -304,7 +324,30 @@ export class DeploymentBuiltinConnection {
         status: response.status >= 400 && response.status <= 599 ? response.status : 502,
       });
     }
-    const payload: unknown = await response.json().catch(() => undefined);
+    let rawBytes: Uint8Array;
+    try {
+      rawBytes = await readBoundedResponseBytes(response, MAX_DECISION_RESPONSE_BYTES, {
+        failOnTruncate: true,
+        errorMessage: 'Deployment decision response exceeded maximum allowed size',
+      });
+    } catch (error) {
+      if (input.signal?.aborted) {
+        throw input.signal.reason ?? new Error('aborted');
+      }
+      if (error instanceof GatewayProtocolError) {
+        throw error;
+      }
+      throw new GatewayProtocolError('Deployment decision model failed', {
+        code: 'provider_error',
+        status: 502,
+      });
+    }
+    let payload: unknown;
+    try {
+      payload = JSON.parse(new TextDecoder().decode(rawBytes));
+    } catch {
+      payload = undefined;
+    }
     return parseDecisionUpstreamResponse(payload, input.request, {
       model: DEPLOYMENT_BUILTIN_DECISION_MODEL_ID,
     });

@@ -1044,7 +1044,10 @@ export class AiGatewayService {
         if (!response.ok) {
           throw await safeAudioUpstreamError(response, apiKey, route.provider.id);
         }
-        const rawBytes = await readBoundedResponseBytes(response, MAX_DECISION_RESPONSE_BYTES, { failOnTruncate: true });
+        const rawBytes = await readBoundedResponseBytes(response, MAX_DECISION_RESPONSE_BYTES, {
+          failOnTruncate: true,
+          errorMessage: 'Decision provider response exceeded maximum allowed size',
+        });
         let payload: unknown;
         try {
           payload = JSON.parse(new TextDecoder().decode(rawBytes));
@@ -1130,38 +1133,26 @@ export class AiGatewayService {
       ? offeringDecision.metadata.wireFormat
       : undefined;
     const allowCredentialBaseUrl = this.deployment === 'local';
-    const configuredBaseUrl = merged?.baseUrl;
+    // Prefer the catalog offering's declared decisions endpoint so a stored
+    // chat/anthropic baseUrl on the same credential cannot redirect decisions.
+    const configuredBaseUrl = offeringDecision?.baseUrl ?? merged?.baseUrl;
     let baseUrl: string;
     if (allowCredentialBaseUrl && configuredBaseUrl) {
       baseUrl = normalizeRuntimeBaseUrl(configuredBaseUrl);
-    } else if (configuredBaseUrl) {
-      const candidate = normalizeRuntimeBaseUrl(configuredBaseUrl);
-      const allowedOrigins = new Set<string>();
-      for (const safe of route.provider.safeBaseUrls) {
+    } else {
+      const candidate = normalizeRuntimeBaseUrl(configuredBaseUrl ?? route.provider.defaultBaseUrl);
+      const allowedUrls = new Set<string>();
+      for (const safe of [
+        ...route.provider.safeBaseUrls,
+        ...(offeringDecision?.baseUrl ? [offeringDecision.baseUrl] : []),
+      ]) {
         try {
-          allowedOrigins.add(new URL(safe).origin);
+          allowedUrls.add(normalizeRuntimeBaseUrl(safe));
         } catch {
           // Ignore malformed catalog entries.
         }
       }
-      if (offeringDecision?.baseUrl) {
-        try {
-          allowedOrigins.add(new URL(offeringDecision.baseUrl).origin);
-        } catch {
-          // Ignore malformed catalog entries.
-        }
-      }
-      let candidateOrigin: string;
-      try {
-        candidateOrigin = new URL(candidate).origin;
-      } catch {
-        throw new GatewayProtocolError('Configured provider endpoint is not allowed', {
-          code: 'invalid_request',
-          status: 400,
-          details: { provider: route.provider.id },
-        });
-      }
-      if (!allowedOrigins.has(candidateOrigin)) {
+      if (!allowedUrls.has(candidate)) {
         throw new GatewayProtocolError('Configured provider endpoint is not allowed', {
           code: 'invalid_request',
           status: 400,
@@ -1169,8 +1160,6 @@ export class AiGatewayService {
         });
       }
       baseUrl = candidate;
-    } else {
-      baseUrl = normalizeRuntimeBaseUrl(route.provider.defaultBaseUrl);
     }
     const wireFormat = deriveDecisionWireFormat(baseUrl, declaredWireFormat);
     return {
@@ -1723,12 +1712,14 @@ export class AiGatewayService {
       // An existing opaque model ID or alias retains precedence over a qualified route.
       if (names.has(routeId) || this.registry.resolveAlias(routeId)) return model;
       const key = gatewayModelIdentity(model);
-      if (builtinIds.has(key) && this.builtin?.canonicalModel(routeId) === model.id) {
+      const canonicalBuiltin = this.builtin?.canonicalModel(routeId) ?? this.builtin?.canonicalDecisionModel(routeId);
+      if (builtinIds.has(key) && canonicalBuiltin === model.id) {
         return { ...model, xpod_route_id: routeId };
       }
+      const ownsBuiltin = Boolean(this.builtin?.owns(routeId) || this.builtin?.ownsDecision(routeId));
       return localIds.has(key)
         && this.registry.getProvider(model.owned_by)?.id === model.owned_by
-        && !this.builtin?.owns(routeId)
+        && !ownsBuiltin
         ? { ...model, xpod_route_id: routeId }
         : model;
     });

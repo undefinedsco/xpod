@@ -46,7 +46,8 @@ export function buildDecisionEndpointUrl(
   const parsed = new URL(baseUrl.trim());
   const trimmedPath = parsed.pathname.replace(/\/+$/u, '');
   const suffix = wireFormat === 'systemone' ? '/systemone' : '/decisions';
-  if (trimmedPath.endsWith('/systemone') || trimmedPath.endsWith('/decisions')) {
+  const lowerPath = trimmedPath.toLowerCase();
+  if (lowerPath.endsWith('/systemone') || lowerPath.endsWith('/decisions')) {
     parsed.pathname = trimmedPath;
     return parsed.toString();
   }

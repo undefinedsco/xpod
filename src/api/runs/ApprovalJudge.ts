@@ -158,14 +158,18 @@ export function createApprovalJudge({ models, answerMs = MODEL_ANSWER_MS, retryM
             const candidate = normalizeCandidate(rawCandidate);
             const attemptSignal = AbortSignal.any([ signal, AbortSignal.timeout(answerMs) ]);
             try {
-              if (candidate.kind === 'decision' && 'decide' in models && models.decide) {
-                cachedDecision ??= buildJudgeDecisionRequest(request);
-                const decision = await models.decide(candidate.model, cachedDecision, attemptSignal);
-                const opinion = parseJudgeDecisionOpinion(decision, request);
-                if (opinion) {
-                  return { opinion, model: candidate.model, switched: index > 0, substitute: false };
+              if (candidate.kind === 'decision') {
+                if (!('decide' in models) || !models.decide) {
+                  problem = 'unreachable';
+                } else {
+                  cachedDecision ??= buildJudgeDecisionRequest(request);
+                  const decision = await models.decide(candidate.model, cachedDecision, attemptSignal);
+                  const opinion = parseJudgeDecisionOpinion(decision, request);
+                  if (opinion) {
+                    return { opinion, model: candidate.model, switched: index > 0, substitute: false };
+                  }
+                  problem = 'unusable-answer';
                 }
-                problem = 'unusable-answer';
               } else {
                 cachedMessages ??= judgeMessages(request);
                 const answer = await models.ask(candidate.model, cachedMessages, attemptSignal);
