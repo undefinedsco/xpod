@@ -30,6 +30,17 @@ export function registerAgentWakeRoutes(server: ApiServer, options: AgentWakeHan
       sendFailure(response, error);
     }
   });
+  server.post('/v1/agent-wakes/say', async (request, response) => {
+    try {
+      const context = await options.resolveContext(request);
+      const body = await readBody(request);
+      for (const field of [ 'roomId', 'agent', 'body', 'txnId' ]) requireText(body, field);
+      if (body.replyTo !== undefined) requireText(body, 'replyTo');
+      sendResult(response, await options.service.say(body as unknown as Parameters<AgentWakeRuntimeService['say']>[0], context));
+    } catch (error) {
+      sendFailure(response, error);
+    }
+  });
   for (const operation of ['claim', 'renew', 'complete', 'fail'] as const) {
     server.post(`/v1/agent-wakes/${operation}`, async (request, response) => {
       try {
@@ -43,6 +54,11 @@ export function registerAgentWakeRoutes(server: ApiServer, options: AgentWakeHan
       }
     });
   }
+}
+
+function requireText(body: Record<string, unknown>, field: string): void {
+  const value = body[field];
+  if (typeof value !== 'string' || !value.trim()) throw new MatrixError(400, 'M_BAD_JSON', `${field} must be a non-empty string`);
 }
 
 function sendResult(response: ServerResponse, result: unknown): void {

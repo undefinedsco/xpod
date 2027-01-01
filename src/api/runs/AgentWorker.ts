@@ -11,6 +11,7 @@ import {
 } from './ApprovedNativeAcpReview';
 import { createApprovalJudge, type ApprovalJudge, type JudgeModels } from './ApprovalJudge';
 import { GroupAssistant } from './GroupAssistant';
+import { createGroupQuestions } from './GroupQuestions';
 import { createAssistantJudgeModels } from './AssistantJudgeModels';
 import { AgentProcessSupervisor } from './AgentProcessSupervisor';
 import { parseRunnerReference } from './AgentRuntimeTypes';
@@ -149,6 +150,7 @@ export class AgentWorker {
     });
     this.groupAssistant = new GroupAssistant({
       login, models: this.assistantModels, podFetch: this.podFetch, report: message => options.report(message),
+      questions: createGroupQuestions({ login, podFetch: this.podFetch }),
     });
   }
 

@@ -12,6 +12,7 @@ export interface AgentWakeRuntimeBackend {
   recover(roomId: string, context: MatrixStoreContext): Promise<void>;
   loadInput(roomId: string, job: SharedWakeAgentJob, context: MatrixStoreContext): Promise<{ content: string; [key: string]: unknown }>;
   commitResult(roomId: string, job: SharedWakeAgentJob, result: AgentWakeResult, context: MatrixStoreContext): Promise<{ eventId: string; run: string }>;
+  speak(roomId: string, agent: string, body: string, txnId: string, replyTo: string | undefined, context: MatrixStoreContext): Promise<{ eventId: string }>;
   recordFailure(roomId: string, job: SharedWakeAgentJob, failure: { error?: string; retry: boolean }, context: MatrixStoreContext): Promise<void>;
 }
 
@@ -89,6 +90,11 @@ export class AgentWakeRuntimeService {
         signal?.addEventListener('abort', done, { once: true });
       });
     }
+  }
+
+  /** An assistant speaks up by itself. Saying the same thing again under one `txnId` changes nothing. */
+  public async say(request: { roomId: string; agent: string; body: string; txnId: string; replyTo?: string }, context: MatrixStoreContext): Promise<{ eventId: string }> {
+    return this.backend.speak(request.roomId, request.agent, request.body, request.txnId, request.replyTo, context);
   }
 
   private async options(request: AgentWakeRequest, context: MatrixStoreContext): Promise<{

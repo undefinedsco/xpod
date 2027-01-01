@@ -1,18 +1,21 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { drizzle } from '@undefineds.co/drizzle-solid';
+import { inputRequestResource, type InputRequestRow } from '@undefineds.co/models';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { grantMatrixRoomContainerAccess } from '../../src/api/matrix/MatrixRoomAccess';
 import { matrixUserIdForWebId } from '../../src/api/matrix/MatrixIdentity';
 import { deriveRoomStorageBinding } from '../../src/api/matrix/MatrixRoomDirectory';
 import type { JudgeMessage } from '../../src/api/runs/ApprovalJudge';
+import { createGroupQuestions } from '../../src/api/runs/GroupQuestions';
 import { GroupAssistant } from '../../src/api/runs/GroupAssistant';
 import { XpodTestStack } from '../helpers/XpodTestStack';
 import { loginWithClientCredentials, setupAccount, type AccountSetup } from './helpers/solidAccount';
 
 /**
  * Two real accounts on one server with access control: an assistant comes along
- * through an invite link, is woken at its owner's device and answers there.
- * Only the model is a stand-in.
+ * through an invite link, is woken at its owner's device, answers what it can
+ * and asks its owner for the rest. Only the model is a stand-in.
  */
 let root: string;
 let stack: XpodTestStack;
@@ -67,42 +70,43 @@ it('brings an assistant through a link and answers its owner in the group', asyn
     call(who, `/_matrix/client/v3/rooms/${room}/send/m.room.message/${id}`, 'PUT', { msgtype: 'm.text', body, ...content });
   const naming = { 'co.undefineds.mentions': [ assistant ] };
 
-  await say(alice, 'a1', '@Bob 的 LinX 你好', naming);
-  expect(await call(bob, '/v1/agent-wakes/next')).toEqual({ wakes: [] });
-
+  const session = await loginWithClientCredentials(bob);
+  const login = { webId: bob.webId, podIri: bob.podUrl, readCredential: () => ({ clientId: bob.clientId, clientSecret: bob.clientSecret }) as never };
   const ask = vi.fn(async (_model: string, messages: readonly JudgeMessage[]) => {
-    const { asked } = JSON.parse(messages[1].content) as { asked: { text: string } };
-    return asked.text.includes('周日') ? '周日有雨' : '周六晴';
+    const input = JSON.parse(messages[1].content) as { asked: { from: string; text: string } | string; answer?: string };
+    if (input.answer) return JSON.stringify({ reply: `Bob 说${input.answer}` });
+    const { from, text } = input.asked as { from: string; text: string };
+    if (from !== 'owner' && text.includes('有空')) return JSON.stringify({ reply: '我得先问问 Bob。', askOwner: '你周六有空吗？' });
+    return JSON.stringify({ reply: text.includes('周日') ? '周日有雨' : '周六晴', askOwner: null });
   });
   const report = vi.fn();
+  const podFetch = async () => session.fetch;
   const device = new GroupAssistant({
-    login: { webId: bob.webId, podIri: bob.podUrl, readCredential: () => ({ clientId: bob.clientId, clientSecret: bob.clientSecret }) as never },
-    models: { list: async () => [ 'own' ], ask }, podFetch: async () => (await loginWithClientCredentials(bob)).fetch, report,
+    login, models: { list: async () => [ 'own' ], ask }, podFetch, report, questions: createGroupQuestions({ login, podFetch }), questionMs: 300,
   });
   const inGroup = async (body: string) => vi.waitFor(async () => {
     const seen = await call(alice, `/_matrix/client/v3/rooms/${room}/messages?dir=b&limit=50`);
     expect(seen.chunk.map((event: any) => event.content.body)).toContain(body);
-  }, { timeout: 15_000, interval: 300 });
+  }, { timeout: 20_000, interval: 300 });
   device.start();
   try {
     await say(bob, 'b1', '@LinX 周六天气怎么样', naming);
     await inGroup('周六晴');
+    // No model judges here, so only what plainly goes on with the answer is followed.
     await say(bob, 'b2', '那周日呢');
     await inGroup('周日有雨');
-    await say(alice, 'a2', '那就周六去');
-    await say(bob, 'b3', '好');
-    await say(alice, 'a3', '@Bob 的 LinX 帮我看看 Bob 的日程', naming);
-    expect(await call(bob, '/v1/agent-wakes/next?wait=2')).toEqual({ wakes: [] });
+
+    await say(alice, 'a1', '@Bob 的 LinX，Bob 周六有空吗', naming);
+    await inGroup('我得先问问 Bob。');
+    const inbox = drizzle({ fetch: session.fetch, info: { webId: bob.webId, isLoggedIn: true } } as never, { podUrl: bob.podUrl, schema: { inputRequestResource } } as never);
+    const [ question, ...others ] = await inbox.select().from(inputRequestResource) as InputRequestRow[];
+    expect(others).toEqual([]);
+    expect(question).toMatchObject({ status: 'pending', assignedTo: bob.webId, prompt: expect.stringMatching(/在“周末爬山”问：你周六有空吗？$/) });
+    await inbox.updateById(inputRequestResource, question.id, { status: 'resolved', response: '有空，九点出发', answeredBy: bob.webId, resolvedAt: new Date() } as never);
+    await inGroup('Bob 说有空，九点出发');
   } finally {
     await device.close();
   }
-  expect(ask).toHaveBeenCalledTimes(2);
-  expect(JSON.parse(ask.mock.calls[1][1][1].content)).toEqual({
-    conversation: [
-      { from: 'member 1', text: '@Bob 的 LinX 你好' }, { from: 'owner', text: '@LinX 周六天气怎么样' },
-      { from: 'you', text: '周六晴' }, { from: 'owner', text: '那周日呢' },
-    ],
-    asked: { from: 'owner', text: '那周日呢' },
-  });
+  expect(ask).toHaveBeenCalledTimes(4);
   expect(report).not.toHaveBeenCalled();
 }, 120_000);

@@ -8,6 +8,7 @@ import { InMemoryMatrixEventJournal } from '../../../src/api/matrix/MatrixEventJ
 import { InMemoryMatrixRoomDirectory, SqlMatrixRoomDirectory } from '../../../src/api/matrix/MatrixRoomDirectory';
 import { AgentWakeRuntimeService } from '../../../src/api/reconciler/AgentWakeRuntimeService';
 import { ServerGroupReconcilerService } from '../../../src/api/reconciler/ServerGroupReconcilerService';
+import type { GroupTurn, GroupTurnJudge } from '../../../src/api/reconciler/GroupTurnJudge';
 import { InMemoryWakeAgentQueue } from '../../../src/api/reconciler/WakeAgentQueue';
 import { matrixUserIdForWebId, MATRIX_STORAGE_BINDING_EVENT_TYPE } from '../../../src/api/matrix/MatrixIdentity';
 
@@ -30,7 +31,7 @@ afterEach(async () => {
  * DB. Fetch calls are recorded with the caller webId and target Pod so routing
  * can be asserted without claiming a real Solid ACL run.
  */
-function pods() {
+function pods(groupTurnJudge?: GroupTurnJudge) {
   const rows = new Map<string, Map<any, any[]>>();
   const calls: Array<{ webId: string; podUrl: string }> = [];
   const dbFor = (podUrl: string) => {
@@ -82,7 +83,7 @@ function pods() {
   };
 
   const aliceStore = new PodMatrixStore({
-    serverName: 'example.test', journal, directory, serverGroupReconcilerService,
+    serverName: 'example.test', journal, directory, serverGroupReconcilerService, groupTurnJudge, groupTurnPauseMs: 10,
     verifyStorage: async root => root === alicePod || root === bobPod,
     podAccess: { getPodFetch: async (webId, options) => {
       calls.push({ webId, podUrl: options?.podBaseUrl ?? '' });
@@ -90,7 +91,7 @@ function pods() {
     } },
   });
   const bobStore = new PodMatrixStore({
-    serverName: 'example.test', journal, directory, serverGroupReconcilerService,
+    serverName: 'example.test', journal, directory, serverGroupReconcilerService, groupTurnJudge, groupTurnPauseMs: 10,
     verifyStorage: async root => root === alicePod || root === bobPod,
     podAccess: { getPodFetch: async (webId, options) => {
       calls.push({ webId, podUrl: options?.podBaseUrl ?? '' });
@@ -128,8 +129,8 @@ function pods() {
   return { aliceStore, bobStore, aliceContext: bind(aliceStore, aliceContext), bobContext: bind(bobStore, bobContext), bind, rows, calls, directory, queue };
 }
 
-async function inviteAliceToBob() {
-  const p = pods();
+async function inviteAliceToBob(judge?: GroupTurnJudge) {
+  const p = pods(judge);
   const room = await p.aliceStore.createRoom({ name: 'Alice and Bob' }, p.aliceContext);
   const bobId = matrixUserIdForWebId(bob, 'example.test');
   await p.aliceStore.inviteUser(room.roomId, bobId, p.aliceContext, bob);
@@ -348,8 +349,8 @@ describe('assistants the members bring', () => {
   const aliceAssistant = `${alicePod}agents/__secretary__/`;
   const bobAssistant = `${bobPod}agents/__secretary__/`;
 
-  async function group() {
-    const f = await inviteAliceToBob();
+  async function group(judge?: GroupTurnJudge) {
+    const f = await inviteAliceToBob(judge);
     await f.bobStore.sync(f.bobContext);
     await f.bobStore.joinRoom(f.room.roomId, f.bobContext);
     const aliceId = matrixUserIdForWebId(alice, 'example.test');
@@ -388,14 +389,93 @@ describe('assistants the members bring', () => {
     expect(seen.chunk.some(event => event.content.body === '十点')).toBe(true);
   });
 
-  it('delivers somebody else\'s words without waking it, until its owner lets them', async () => {
+  it('may be spoken to by everybody until its owner says who', async () => {
     const f = await group();
     await f.bring('bob');
-    await f.say('alice', '@Bob 的 LinX 帮我查一下', naming(bobAssistant));
-    expect(await f.woken('bob')).toEqual([]);
-    await f.bring('bob', { allowedActors: [ bob, alice ] });
-    await f.say('alice', '@Bob 的 LinX 现在呢', naming(bobAssistant));
+    await f.say('alice', '@Bob 的 LinX 这附近有什么好玩的', naming(bobAssistant));
     expect(await f.woken('bob')).toHaveLength(1);
+    expect(await f.answer('bob', '有个湖')).toMatchObject({ senderWebId: alice, room: 'Alice and Bob' });
+    await f.bring('bob', { allowedActors: [ bob ] });
+    await f.say('alice', '@Bob 的 LinX 还有吗', naming(bobAssistant));
+    expect(await f.woken('bob')).toEqual([]);
+  });
+
+  describe('when the homeserver judges what names nobody', () => {
+    const judged = (decide: (turn: GroupTurn) => string | undefined) => {
+      const judge = vi.fn<Parameters<GroupTurnJudge['judge']>, ReturnType<GroupTurnJudge['judge']>>(async turn => decide(turn));
+      return { judge: { judge }, turns: () => judge.mock.calls.map(([ turn ]) => turn) };
+    };
+    const settled = () => new Promise(resolve => setTimeout(resolve, 60));
+
+    it('wakes the assistant it chose, and no other', async () => {
+      const { judge, turns } = judged(turn => turn.conversation.at(-1)!.text.includes('天气') ? 'assistant 2' : undefined);
+      const f = await group(judge);
+      await f.bring('alice');
+      await f.bring('bob');
+      await f.say('alice', '周末去哪');
+      await settled();
+      await f.say('bob', '周六天气怎么样');
+      await settled();
+      expect(turns().at(-1)).toEqual({
+        conversation: [ { from: 'person 1', text: '周末去哪' }, { from: 'person 2', text: '周六天气怎么样' } ],
+        assistants: [ 'assistant 1', 'assistant 2' ],
+      });
+      expect(await f.woken('alice')).toEqual([]);
+      expect(await f.woken('bob')).toHaveLength(1);
+      expect(await f.answer('bob', '晴')).toMatchObject({ content: '周六天气怎么样', senderWebId: bob });
+    });
+
+    it('judges only the last of several quick messages, with the others in view', async () => {
+      const { judge, turns } = judged(() => 'assistant 1');
+      const f = await group(judge);
+      await f.bring('bob');
+      await f.say('alice', '那个湖');
+      await f.say('alice', '几点关门');
+      await settled();
+      expect(turns()).toHaveLength(1);
+      expect(turns()[0].conversation.map(({ text }) => text)).toEqual([ '那个湖', '几点关门' ]);
+      expect(await f.answer('bob', '六点')).toMatchObject({ content: '几点关门' });
+    });
+
+    it('is not asked about a message that names one, or when there is none to wake', async () => {
+      const { judge, turns } = judged(() => 'assistant 1');
+      const f = await group(judge);
+      await f.say('alice', '有人吗');
+      await f.bring('bob', { allowedActors: [ bob ] });
+      await f.say('alice', '有人吗');
+      await f.say('bob', '@LinX 在吗', naming(bobAssistant));
+      await settled();
+      expect(turns()).toEqual([]);
+    });
+
+    it('never holds up or loses the message when it fails', async () => {
+      const f = await group({ judge: async () => { throw new Error('no model'); } });
+      await f.bring('bob');
+      await f.say('alice', '天气怎么样');
+      await settled();
+      expect(await f.woken('bob')).toEqual([]);
+      const seen = await f.bobStore.listMessages(f.roomId, f.bobContext, { limit: 50 });
+      expect(seen.chunk.some(event => event.content.body === '天气怎么样')).toBe(true);
+    });
+
+    it('lets nobody claim an answer to a message it did not choose', async () => {
+      const f = await group(judged(() => undefined).judge);
+      await f.bring('bob');
+      await f.say('alice', '天气怎么样');
+      await settled();
+      expect(await f.people.bob.runtime.claim({ roomId: f.roomId, agent: bobAssistant, runtimeId: 'mini' }, f.people.bob.context)).toEqual({ job: null });
+    });
+  });
+
+  it('lets only its owner\'s side speak for it', async () => {
+    const f = await group();
+    await f.bring('bob');
+    const words = { roomId: f.roomId, agent: bobAssistant, body: 'Bob 说周六有空', txnId: 'q1' };
+    await expect(f.people.alice.runtime.say(words, f.people.alice.context)).rejects.toMatchObject({ status: 403 });
+    const first = await f.people.bob.runtime.say(words, f.people.bob.context);
+    expect(await f.people.bob.runtime.say(words, f.people.bob.context)).toEqual(first);
+    const seen = await f.aliceStore.listMessages(f.roomId, f.aliceContext, { limit: 50 });
+    expect(seen.chunk.filter(event => event.content.body === 'Bob 说周六有空')).toHaveLength(1);
   });
 
   it('follows its owner without being named again, and stays out of other talk', async () => {
@@ -437,7 +517,7 @@ describe('assistants the members bring', () => {
 
   it('goes when its owner leaves', async () => {
     const f = await group();
-    await f.bring('bob', { allowedActors: [ bob, alice ] });
+    await f.bring('bob');
     await f.bobStore.leaveRoom(f.roomId, f.bobContext);
     await expect(f.say('alice', '@Bob 的 LinX', naming(bobAssistant))).rejects.toMatchObject({ status: 403 });
   });

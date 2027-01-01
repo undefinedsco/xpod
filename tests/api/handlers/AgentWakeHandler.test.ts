@@ -9,7 +9,7 @@ function fixture() {
   const routes: Record<string, Function> = {};
   const register = (path: string, handler: Function) => { routes[path] = handler; };
   const server = { get: vi.fn(register), post: vi.fn(register) } as unknown as ApiServer;
-  const service = { claim: vi.fn(async () => ({ job: null })), renew: vi.fn(async () => ({ ok: true })), complete: vi.fn(async () => ({ eventId: '$result', run: 'run' })), fail: vi.fn(async () => ({ ok: true })),
+  const service = { claim: vi.fn(async () => ({ job: null })), renew: vi.fn(async () => ({ ok: true })), complete: vi.fn(async () => ({ eventId: '$result', run: 'run' })), fail: vi.fn(async () => ({ ok: true })), say: vi.fn(async () => ({ eventId: '$said' })),
     next: vi.fn(async () => ({ wakes: [{ roomId: '!room', agent: 'https://pod/agent' }] })) };
   const resolveContext = vi.fn(async () => ({ webId: 'https://alice/#me' }));
   registerAgentWakeRoutes(server, { service: service as unknown as AgentWakeRuntimeService, resolveContext });
@@ -37,9 +37,16 @@ describe('AgentWakeHandler', () => {
     for (const query of [ '?wait=31', '?wait=-1', '?wait=x' ]) expect((await wait(query)).status).toBe(400);
   });
 
-  it('registers four authenticated routes and passes resolved context', async () => {
+  it('lets an assistant speak up, with something to say', async () => {
     const f = fixture();
-    expect(f.server.post).toHaveBeenCalledTimes(4);
+    const words = { roomId: '!room', agent: 'https://pod/agent', body: 'done', txnId: 'q1' };
+    expect(await f.invoke('say', words)).toEqual({ status: 200, body: { eventId: '$said' } });
+    for (const field of [ 'body', 'txnId' ]) expect((await f.invoke('say', { ...words, [field]: ' ' })).status).toBe(400);
+  });
+
+  it('registers its authenticated routes and passes resolved context', async () => {
+    const f = fixture();
+    expect(f.server.post).toHaveBeenCalledTimes(5);
     expect(await f.invoke('claim', request)).toEqual({ status: 200, body: { job: null } });
     expect(f.service.claim).toHaveBeenCalledWith(request, { webId: 'https://alice/#me' });
     for (const call of vi.mocked(f.server.post).mock.calls) { expect(call[2]).toBeUndefined(); }
