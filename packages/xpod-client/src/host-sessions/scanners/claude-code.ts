@@ -40,6 +40,17 @@ const SKIPPED_TYPES = new Set([
   'file-history-snapshot',
 ]);
 
+const INTERNAL_HARNESS_XML_BLOCK_RE = /<(task-notification|system-reminder)(?:\s[^>]*)?>[\s\S]*?<\/\1>/giu;
+const ORPHAN_HARNESS_XML_TAG_RE = /<\/?(?:task-notification|system-reminder)(?:\s[^>]*)?>/giu;
+
+function stripInternalHarnessTags(text: string): string {
+  if (!text) return '';
+  return text
+    .replace(INTERNAL_HARNESS_XML_BLOCK_RE, '')
+    .replace(ORPHAN_HARNESS_XML_TAG_RE, '')
+    .trim();
+}
+
 export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
   readonly id = 'claude-code';
   readonly displayName = 'Claude Code';
@@ -174,7 +185,8 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       const rawKey = asNonEmptyString(record.uuid) ?? asNonEmptyString(message.id) ?? `${role}:${i}`;
       if (seenKeys.has(rawKey)) continue;
 
-      const content = extractTextFromContent(message.content, new Set(['text']));
+      const rawContent = extractTextFromContent(message.content, new Set(['text']));
+      const content = role === 'user' ? stripInternalHarnessTags(rawContent) : rawContent;
       const activities: HostHarnessMessageActivity[] = [];
       if (role === 'assistant' && Array.isArray(message.content)) {
         for (let bIdx = 0; bIdx < message.content.length; bIdx += 1) {

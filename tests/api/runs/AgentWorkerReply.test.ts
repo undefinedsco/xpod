@@ -26,6 +26,15 @@ describe('the reason an executor reply is missing', () => {
     expect(reply.body).toEqual([ 'real answer' ]);
   });
 
+  it('ignores Codex [features] deprecation warning banners when selecting the last reply', async () => {
+    const warning = 'Warning: [features].multi_agent is deprecated. It still controls the V1 fallback.\n[agents].enabled = false disables subagent tools even when the model selects a subagent version, unless [features].multi_agent_v2 is enabled.';
+    const { reply } = await read({ status: 'complete', items: [ text('AGY is running.'), text(warning) ] });
+    expect(reply.body).toEqual([ 'AGY is running.' ]);
+
+    const { reply: inline } = await read({ status: 'complete', items: [ text(`${warning}\n\nAGY is stopped.`) ] });
+    expect(inline.body).toEqual([ 'AGY is stopped.' ]);
+  });
+
   it('cuts a long reply at 4000 characters', async () => {
     const { reply } = await read({ status: 'truncated', items: [ text('x'.repeat(5_000)) ] });
     expect(reply.body[0]).toBe(`${'x'.repeat(4_000)}…`);

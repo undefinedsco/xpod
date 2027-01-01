@@ -635,6 +635,52 @@ export interface CodexContinuationAdapterOptions {
 }
 
 const CODEX_QUEUED_OUTPUT_RE = /^Queued message\s+(\S+)\s+for thread\s+([^\s.]+)\.?$/iu;
+const CLI_DEPRECATION_WARNING_BANNER_RE = /^Warning:\s+\[features\]\.[^\n]*(?:\n(?!\s*\n)[^\n]*)*\n*/gmu;
+
+function stripCliDeprecationWarnings(text: string): string {
+  return text.replace(CLI_DEPRECATION_WARNING_BANNER_RE, '').trim();
+}
+
+const DEFAULT_EXTRA_CLI_BIN_DIRS = [
+  '.local/bin',
+  '.bun/bin',
+  '.npm-global/bin',
+];
+const SYSTEM_EXTRA_CLI_BIN_DIRS = ['/opt/homebrew/bin', '/usr/local/bin'];
+
+/**
+ * Returns an env copy whose PATH appends standard user/system CLI bin directories
+ * (`~/.local/bin`, `~/.bun/bin`, `~/.npm-global/bin`, `/opt/homebrew/bin`, `/usr/local/bin`)
+ * when not already present, so launchd/daemon workers can locate `claude`, `codex`, `agy`, etc.
+ */
+export function buildAugmentedCliEnv(
+  baseEnv: NodeJS.ProcessEnv = process.env,
+  homeDir: string = os.homedir(),
+): NodeJS.ProcessEnv {
+  const delimiter = path.delimiter || ':';
+  const current = (baseEnv.PATH ?? '').split(delimiter).filter(Boolean);
+  const seen = new Set(current);
+  const additions: string[] = [];
+  for (const rel of DEFAULT_EXTRA_CLI_BIN_DIRS) {
+    if (!homeDir) continue;
+    const candidate = path.join(homeDir, rel);
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      additions.push(candidate);
+    }
+  }
+  for (const candidate of SYSTEM_EXTRA_CLI_BIN_DIRS) {
+    if (!seen.has(candidate)) {
+      seen.add(candidate);
+      additions.push(candidate);
+    }
+  }
+  if (additions.length === 0) return baseEnv;
+  return {
+    ...baseEnv,
+    PATH: [...current, ...additions].join(delimiter),
+  };
+}
 const CODEX_SOCKET_CACHE_TTL_MS = 2_000;
 const CODEX_QUEUE_HELP_TIMEOUT_MS = 3_000;
 const CODEX_QUEUE_RESUME_FLAG_RE = /(?:^|[\s,])--resume(?:\s|$)/mu;
@@ -657,6 +703,7 @@ async function defaultProbeCodexQueueResume(): Promise<boolean> {
       encoding: 'utf8',
       maxBuffer: 256 * 1024,
       timeout: CODEX_QUEUE_HELP_TIMEOUT_MS,
+      env: buildAugmentedCliEnv(),
     });
     return CODEX_QUEUE_RESUME_FLAG_RE.test(result.stdout);
   } catch {
@@ -790,7 +837,7 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
   parseOutput(stdout: string): ParsedContinueOutput {
     const records = parseJsonLines(stdout);
     if (records.length === 0) {
-      const trimmed = stdout.trim();
+      const trimmed = stripCliDeprecationWarnings(stdout.trim());
       const queuedMatch = trimmed.match(CODEX_QUEUED_OUTPUT_RE);
       if (queuedMatch?.[1] && queuedMatch[2]) {
         return {
@@ -997,6 +1044,7 @@ async function defaultListAgyModels(): Promise<HostHarnessModelOption[]> {
       encoding: 'utf8',
       maxBuffer: 1024 * 1024,
       timeout: ANTIGRAVITY_MODELS_TIMEOUT_MS,
+      env: buildAugmentedCliEnv(),
     });
     return parseAgyModelsOutput(result.stdout);
   } catch {
@@ -1309,6 +1357,7 @@ export function createDefaultContinueRunner(): ContinueCommandRunner {
   return (input: ContinueRunnerInput) => new Promise<ContinueRunnerOutput>((resolve, reject) => {
     const child = spawn(input.executable, input.args, {
       cwd: input.cwd,
+      env: buildAugmentedCliEnv(),
       shell: false,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
