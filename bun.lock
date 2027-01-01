@@ -132,7 +132,7 @@
       "dependencies": {
         "@undefineds.co/ai-connections-runtime": "workspace:*",
         "@undefineds.co/extension-sdk": "workspace:*",
-        "@undefineds.co/models": "0.2.69",
+        "@undefineds.co/models": "0.2.70",
         "@undefineds.co/pod-collections": "workspace:*",
         "@undefineds.co/shared-ui": "workspace:*",
         "lucide-react": "^0.525.0",
@@ -156,7 +156,7 @@
       "version": "0.1.16",
       "dependencies": {
         "@undefineds.co/extension-host-contracts": "workspace:*",
-        "@undefineds.co/models": "0.2.69",
+        "@undefineds.co/models": "0.2.70",
       },
       "devDependencies": {
         "@types/node": "^24.10.1",
@@ -178,7 +178,7 @@
       "dependencies": {
         "@inrupt/solid-client": "^3.0.0",
         "@undefineds.co/extension-host-contracts": "workspace:*",
-        "@undefineds.co/models": "0.2.69",
+        "@undefineds.co/models": "0.2.70",
         "@undefineds.co/pod-collections": "workspace:*",
         "@undefineds.co/shared-ui": "workspace:*",
         "@undefineds.co/solid-sdk": "workspace:*",
@@ -202,7 +202,7 @@
         "@tanstack/db": "0.9.0",
         "@tanstack/react-db": "0.3.8",
         "@undefineds.co/drizzle-solid": "0.3.29",
-        "@undefineds.co/models": "0.2.69",
+        "@undefineds.co/models": "0.2.70",
       },
       "devDependencies": {
         "@types/react": "^19.2.14",
@@ -290,7 +290,7 @@
       "name": "@undefineds.co/xpod-afs",
       "version": "0.1.0-preview.2",
       "dependencies": {
-        "@undefineds.co/models": "0.2.69",
+        "@undefineds.co/models": "0.2.70",
         "@undefineds.co/xpod-client": "workspace:*",
         "drizzle-orm": "^0.45.1",
         "yargs": "^17.7.2",
@@ -425,7 +425,7 @@
         "@undefineds.co/ai-connections": "workspace:*",
         "@undefineds.co/drizzle-solid": "catalog:api-producer",
         "@undefineds.co/extension-sdk": "workspace:*",
-        "@undefineds.co/models": "0.2.69",
+        "@undefineds.co/models": "0.2.70",
         "@undefineds.co/pod-settings": "workspace:*",
         "@undefineds.co/shared-ui": "workspace:*",
         "@undefineds.co/solid-sdk": "workspace:*",
@@ -484,7 +484,7 @@
     "@inrupt/solid-client-authn-browser": "^3.1.1",
     "@inrupt/solid-client-authn-core": "^3.1.1",
     "@undefineds.co/drizzle-solid": "0.3.29",
-    "@undefineds.co/models": "file:./vendor/models-without-comunica-0.2.69.tgz",
+    "@undefineds.co/models": "file:./vendor/models-without-comunica-0.2.70.tgz",
     "oidc-provider": "9.5.1",
   },
   "catalogs": {
@@ -503,7 +503,7 @@
       "@types/semver": "7.7.1",
       "@types/yauzl": "2.10.3",
       "@undefineds.co/drizzle-solid": "0.3.29",
-      "@undefineds.co/models": "0.2.69",
+      "@undefineds.co/models": "0.2.70",
       "acme-client": "^5.1.3",
       "ai": "^6.0.6",
       "arrayify-stream": "2.0.1",
@@ -2127,7 +2127,7 @@
 
     "@undefineds.co/extensions": ["@undefineds.co/extensions@github:undefinedsco/extensions#4979425", {}, "undefinedsco-extensions-4979425", "sha512-v/VsHBbohPzlx5PisiKKXDS6fHd5htJ8+OQT3b8tn1V1UUoUO72kSkDpTf1Txd7ianMey/wuDt8wpPm6AOjb1w=="],
 
-    "@undefineds.co/models": ["@undefineds.co/models@./vendor/models-without-comunica-0.2.69.tgz", { "dependencies": { "@inrupt/vocab-common-rdf": "^1.0.5", "@undefineds.co/drizzle-solid": "^0.3.14", "n3": "^1.26.0", "zod": "^3.22.4" }, "peerDependencies": { "@undefineds.co/drizzle-solid": "^0.3.14" }, "bin": { "udfs": "./dist/bin/udfs.js" } }, "sha512-PN19tS7ARpFo1X0VByVS8Fd8rD3iYbQnkwAn0JkEq5m5G2pBky3oVj0vK5TY+tvkvNgBTGilQeG6xKy64yxAOQ=="],
+    "@undefineds.co/models": ["@undefineds.co/models@./vendor/models-without-comunica-0.2.70.tgz", { "dependencies": { "@inrupt/vocab-common-rdf": "^1.0.5", "@undefineds.co/drizzle-solid": "^0.3.14", "n3": "^1.26.0", "zod": "^3.22.4" }, "peerDependencies": { "@undefineds.co/drizzle-solid": "^0.3.14" }, "bin": { "udfs": "./dist/bin/udfs.js" } }, "sha512-3UqadonG8T2RafOfHOnWDdpQK4VfXsEYPTu6xieUzISXLzk7rI18En0fQJuT7bjcGTG2uSHIM5SHwl1jZaKXxA=="],
 
     "@undefineds.co/pod-collections": ["@undefineds.co/pod-collections@workspace:packages/pod-collections"],
 
