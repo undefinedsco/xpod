@@ -347,7 +347,11 @@ it.each(['complete', 'truncated', 'wrong-body', 'rejected'] as const)('checks a 
     const request = acceptMountedFirstChat(page, { gateway: 'http://127.0.0.1:41234/',
       podUrl: 'https://pod.example/a/', key: 'sk-owned-credential', model: 'reasoning-model', marker });
     if (outcome === 'complete') await expect(request).resolves.toEqual({ status: 200, bodyMatches: true, dispatches: 1 });
-    else await expect(request).rejects.toThrow('Actual Chat');
+    else {
+      await expect(request).rejects.toMatchObject({
+        condition: { truncated: 'first-chat:unfinished', 'wrong-body': 'first-chat:other-answer', rejected: 'first-chat:status' }[outcome],
+      });
+    }
     expect(fetch).toHaveBeenCalledTimes(1);
     const body = JSON.parse(String(fetch.mock.calls[0][1].body));
     expect(body.max_tokens).toBeGreaterThanOrEqual(512);
