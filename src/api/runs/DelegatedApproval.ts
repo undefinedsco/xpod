@@ -1,8 +1,7 @@
-import type { AcpPermissionRequest } from '../chatkit/runtime/AcpAgentRuntime';
 import {
   DECISION_KINDS, type ApprovalJudge, type DecisionKind, type JudgeConfidence, type JudgeLean, type JudgeProblem, type JudgeResult, type JudgeTrouble,
 } from './ApprovalJudge';
-import { buildApprovalDetail } from './ApprovalRequestDetail';
+import type { DecisionMaterial } from './DecisionMaterial';
 
 /**
  * How long the owner has to step in before the assistant's opinion counts.
@@ -38,6 +37,8 @@ export interface AssistantDecisionState {
   readonly lean?: JudgeLean;
   readonly confidence?: JudgeConfidence;
   readonly reason?: string;
+  /** The model that gave this opinion. */
+  readonly model?: string;
   /** The assistant's own model did not answer; another one judged. */
   readonly switched?: true;
   /** The owner said to always be asked about this kind. */
@@ -60,6 +61,8 @@ export interface DelegatedApprovalRow {
 /** The approval record of one request, as the device may read and write it. */
 export interface ApprovalDelegation {
   read(approvalId: string, signal: AbortSignal): Promise<DelegatedApprovalRow | undefined>;
+  /** Keeps what the request is decided on. Writing the same request again changes nothing. */
+  record(approvalId: string, material: DecisionMaterial, signal: AbortSignal): Promise<void>;
   /** Writes only while the request is still open. */
   report(approvalId: string, state: AssistantDecisionState, decideAt: number | undefined, signal: AbortSignal): Promise<void>;
   /** Decides in the assistant's name. False when somebody else already did. */
@@ -71,8 +74,8 @@ export interface ApprovalDelegation {
 export interface DelegatedApprovalOptions {
   judge: ApprovalJudge;
   goal: string;
+  material: DecisionMaterial;
   approvalId: string;
-  request: AcpPermissionRequest;
   signal: AbortSignal;
   now?: () => number;
 }
@@ -91,8 +94,8 @@ export class DelegatedApproval {
   private attempted?: JudgeLean;
 
   public constructor(private readonly options: DelegatedApprovalOptions) {
-    const { judge, goal, request, signal } = options;
-    judge.judge({ goal, detail: buildApprovalDetail(request) }, signal, trouble => { this.trouble = trouble; })
+    const { judge, goal, material, signal } = options;
+    judge.judge({ goal, material }, signal, trouble => { this.trouble = trouble; })
       .then(result => { this.result = result; }, () => undefined);
   }
 
@@ -108,7 +111,7 @@ export class DelegatedApproval {
     const { opinion } = result;
     const opened: Omit<AssistantDecisionState, 'phase'> = {
       v: 1, question: opinion.question, why: opinion.why, action: opinion.action, kind: opinion.kind,
-      kindLabel: DECISION_KINDS[opinion.kind].label, lean: opinion.lean, confidence: opinion.confidence, reason: opinion.reason,
+      kindLabel: DECISION_KINDS[opinion.kind].label, lean: opinion.lean, confidence: opinion.confidence, reason: opinion.reason, model: result.model,
       ...(result.switched && { switched: true as const }),
     };
     const row = await delegation.read(approvalId, signal);

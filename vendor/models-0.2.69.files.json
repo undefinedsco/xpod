@@ -1,5 +1,5 @@
 {
-  "upstreamIntegrity": "sha512-NaSVVKKbXmKCndOwfQFEf0Ya2KFNZDXKRhtIhAvsDVavc2oBGcTZf2J0lv9e+hz7+f8EvYvGvnQ+Tn/g44gJKQ==",
+  "upstreamIntegrity": "sha512-3n775Ip2envRw1jsDoXPeNIdSUmVnmuFNhQb/1kMOVO04xgC7VEVF3rCmmAe308tHVO/+MD2u3Qg9IkgpoOrqQ==",
   "allowedChanges": [
     "package.json",
     "dist/comunica-patches.js"
@@ -78,8 +78,8 @@
     "dist/discovery/providers.json": "e2c142d100346c396997e6e8a29ebc41e970c296a4a456571ce6eab8fdca42a1",
     "dist/discovery/types.d.ts": "aca1d922e6a05897e1ebe2be175f3f40e42ff75bc8b886e0a6acbf0afdac5b52",
     "dist/discovery/types.js": "45d2380009c8a69fcc2ae3b2ae8ff4e6fab8b97f6c1fcf73768dd6937c49c11f",
-    "dist/evidence.schema.d.ts": "448e46f01668e6c57ef5f8bcd6032e8fcbb3e76788b75dfafa574c5e27727393",
-    "dist/evidence.schema.js": "2ef9460d8ada3277894dc6939e3ec7e5ccc364611279ab7e6fb8f631c3294a09",
+    "dist/evidence.schema.d.ts": "4d2f942e993c828cf53b4e7fbc380e3e72a508c659b97a6189ee2ea61eadac67",
+    "dist/evidence.schema.js": "e40c34892a56ffcb81790a0c6dba4dacac23e9144483b4f7af540b55b3ed23d5",
     "dist/extension/extension.schema.d.ts": "713a6f2b1b5a1e1526d3035c4d5fc37523953a33b705141a22c3d36b0d82cfcb",
     "dist/extension/extension.schema.js": "aea7c325018c7050c4cbf7974c25008c61764244ee188e298730abbcc8635d64",
     "dist/extension/index.d.ts": "4e1a905fbbd36f7466e1106ea601dd8b29b0eae6219fdb7abf254e9a78beceb8",

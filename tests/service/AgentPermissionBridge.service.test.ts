@@ -1,6 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { OWNER_PERMISSION_WAIT_MS, type AcpPermissionRequest } from '../../src/api/chatkit/runtime/AcpAgentRuntime';
 import { createAgentPermissionBridge } from '../../src/api/runs/AgentPermissionBridge';
+import type { ApprovalJudge } from '../../src/api/runs/ApprovalJudge';
+import type { ApprovalDelegation } from '../../src/api/runs/DelegatedApproval';
 import type { ApprovalDetailStore } from '../../src/api/runs/ApprovalDetailStore';
 import type { ApprovedApprovalRecord, LocalPendingApproval } from '../../src/api/runs/PiDurableToolRecovery';
 import type { RunApprovalSource } from '../../src/api/runs/RunApprovalDelivery';
@@ -224,4 +226,31 @@ it('still asks the owner, with the fixed wording only, when the detail cannot be
   prompt.abort();
   expect(await result).toEqual({ outcome: 'cancelled' });
   expect(f.store.delete).not.toHaveBeenCalled();
+});
+
+it('keeps what a request is decided on before the assistant looks at it, and never holds the owner up for it', async () => {
+  const f = fixture();
+  const order: string[] = [];
+  const record = vi.fn<Parameters<ApprovalDelegation['record']>, ReturnType<ApprovalDelegation['record']>>()
+    .mockRejectedValueOnce(new Error('offline')).mockImplementation(async () => { order.push('recorded'); });
+  const judge = vi.fn<Parameters<ApprovalJudge['judge']>, ReturnType<ApprovalJudge['judge']>>(() => {
+    order.push('judged');
+    return new Promise(() => undefined);
+  });
+  const delegation: ApprovalDelegation = {
+    record, read: vi.fn(async () => undefined), report: vi.fn(async () => undefined), decide: vi.fn(async () => false), takenBack: vi.fn(async () => new Set<string>()),
+  };
+  const bridge = createAgentPermissionBridge({
+    attemptId: 'attempt', target: 'https://pod.example.invalid/.data/run', deviceSignal: new AbortController().signal,
+    resolveSource: async () => ({ publishPending: f.publishPending, feed: { listDecided: f.listDecided }, receipts: { writeDeliveryReceipt: f.writeDeliveryReceipt }, delegation }),
+    setWaiting: f.setWaiting, pollMs: 5, approvalMs: 2_000, assistant: { judge: { judge }, goal: '修登录页' },
+  });
+  const pending = bridge.requestPermission(request, new AbortController().signal);
+  await vi.waitFor(() => expect(f.listDecided.mock.calls.length).toBeGreaterThan(3));
+  expect(order).toEqual([ 'recorded', 'judged' ]);
+  expect(record).toHaveBeenCalledTimes(2);
+  expect(record.mock.calls[1][1]).toBe(judge.mock.calls[0][0].material);
+  expect(judge.mock.calls[0][0]).toMatchObject({ goal: '修登录页' });
+  f.listDecided.mockResolvedValue([ f.approve(f.published()) ]);
+  expect(await pending).toMatchObject({ outcome: 'selected' });
 });
