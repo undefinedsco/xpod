@@ -3,7 +3,7 @@ import path from 'node:path';
 import { Parser } from 'n3';
 import { expect, it, vi } from 'vitest';
 import { drizzle, eq } from '@undefineds.co/drizzle-solid';
-import { approvalResource, reportResource, runResource } from '@undefineds.co/models';
+import { approvalResource, reportResource, runResource, sessionResource } from '@undefineds.co/models';
 import { listHandoffReports, saveHandoffReport } from '../../ui/src/pages/tasks/run-handoff-reports';
 import { BACKGROUND_CONTEXT } from '@earendil-works/chord/context';
 import { createModels } from '@earendil-works/pi-ai';
@@ -856,6 +856,29 @@ async function verifyLostProjection(baseUrl: string, root: string, hasSibling: b
     expect(await next.isProjectedRunCancellationRequested(approvalRun.runId, approvalScope, freshContext)).toBe(true);
     expect(await next.isProjectedRunCancellationRequested(approvalRun.runId,
       { ...approvalScope, attemptId: 'someone-elses-attempt' }, freshContext)).toBe(false);
+
+    // A Stop that lands while the device publishes its request leaves nothing for the owner to answer.
+    const stoppedRun = { ...approvalRun, requestId: 'fixture-stopped-dispatch', runId: 'task/work/2026/11/25/runs.ttl#run_stopped_approval' };
+    const stoppedScope = { ...scope, attemptId: nextTarget.accept(stoppedRun, scope).attemptId };
+    await next.initializeAcceptedRun(nextTarget, stoppedRun.runId, scope, freshContext);
+    const stoppedApprovals = next.createRunApprovalSource({ runId: stoppedRun.runId, scope: stoppedScope }, freshContext);
+    const writeApproval = next.writeTaskApproval.bind(next);
+    const stopAfterWrite = vi.spyOn(next, 'writeTaskApproval').mockImplementationOnce(async (...args) => {
+      const written = await writeApproval(...args);
+      await next.projectRunStatus({ runId: stoppedRun.runId, version: 1, status: 'cancelled', updatedAt: Date.now() / 1000 }, stoppedScope, freshContext);
+      return written;
+    });
+    await stoppedApprovals.publishPending({ ...approval, approvalId: 'fixture-stopped-approval' }, signal);
+    await stoppedApprovals.publishPending({ ...approval, approvalId: 'fixture-late-approval' }, signal);
+    expect(stopAfterWrite).toHaveBeenCalledOnce();
+    stopAfterWrite.mockRestore();
+    const requestsNamed = (toolCallId: string) => decisionDb.select().from(approvalResource).where(eq(approvalResource.toolCallId, toolCallId));
+    expect(await requestsNamed('fixture-late-approval')).toEqual([]);
+    const [ closed ] = await requestsNamed('fixture-stopped-approval');
+    expect(closed).toMatchObject({ status: 'cancelled' });
+    expect(await drizzle({ fetch: session.fetch, info: { webId: scope.webId, isLoggedIn: true } },
+      { podUrl: scope.podIri, schema: { sessionResource } }).findByIri(sessionResource, closed.session!)).toMatchObject({ status: 'completed' });
+    expect(await stoppedApprovals.feed.listDecided(stoppedScope.attemptId)).toEqual([]);
 
     const installedApprovalTarget = new URL('work/installed-runtime-document', scope.podIri).href;
     const gatewayModel = 'fixture-device-model';
