@@ -1,9 +1,11 @@
 import { randomBytes } from 'node:crypto';
 import {
   createDefaultContinuationRegistry,
+  sanitizeMessageActivities,
   validateModelName,
   type ContinueMode,
   type HostHarnessContinuationRegistry,
+  type HostHarnessMessageActivity,
   type HostHarnessModelOption,
 } from '@undefineds.co/xpod-client';
 import { isSolidAuth } from '../../auth/AuthContext';
@@ -31,6 +33,7 @@ export interface HostSessionMessagePageItem {
   content: string;
   createdAt: string;
   senderName?: string;
+  activities?: HostHarnessMessageActivity[];
 }
 
 export interface HostSessionReadMessagesResult {
@@ -344,7 +347,15 @@ export class HostSessionDataPlane {
         { timeoutMs: this.defaultReadTimeoutMs },
       );
 
-      const messages = Array.isArray(routed.result.messages) ? routed.result.messages : [];
+      const rawMessages = Array.isArray(routed.result.messages) ? routed.result.messages : [];
+      const messages: HostSessionMessagePageItem[] = rawMessages.map((msg) => {
+        const { activities: rawActivities, ...rest } = msg;
+        const activities = sanitizeMessageActivities(rawActivities);
+        return {
+          ...rest,
+          ...(activities ? { activities } : {}),
+        };
+      });
       const result: HostSessionReadMessagesResult = {
         sessionKey: entry.sessionKey,
         harnessId: entry.harnessId,

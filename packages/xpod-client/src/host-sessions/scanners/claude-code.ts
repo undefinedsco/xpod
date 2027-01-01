@@ -17,10 +17,17 @@ import {
 } from '../fs-utils.js';
 import type {
   HostHarnessScanOptions,
+  HostHarnessMessageActivity,
   HostHarnessSessionMessage,
   HostHarnessSessionScanner,
   HostHarnessSessionSummary,
 } from '../types.js';
+import {
+  buildActivityLabel,
+  classifyActivityKind,
+  extractActivityDetail,
+  isToolOutputError,
+} from './activity-utils.js';
 
 const SKIPPED_TYPES = new Set([
   'queue-operation',
@@ -107,6 +114,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
     let summaryTitle: string | undefined;
     const messages: HostHarnessSessionMessage[] = [];
     const seenKeys = new Set<string>();
+    const activityById = new Map<string, HostHarnessMessageActivity>();
 
     for (let i = 0; i < records.length; i += 1) {
       const record = records[i]!;
@@ -148,8 +156,44 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       if (messageModel) model = messageModel;
 
       const role = recordType;
+      if (role === 'user' && Array.isArray(message.content)) {
+        for (const block of message.content) {
+          if (!isRecord(block) || block.type !== 'tool_result') continue;
+          const toolUseId = asNonEmptyString(block.tool_use_id);
+          if (!toolUseId) continue;
+          const activity = activityById.get(toolUseId);
+          if (!activity) continue;
+          const failed = isToolOutputError(block.content, block.is_error === true);
+          activity.status = failed ? 'failed' : 'completed';
+          const detail = extractActivityDetail(block.content, failed);
+          if (detail) activity.detail = detail;
+        }
+      }
+
       const content = extractTextFromContent(message.content, new Set(['text']));
-      if (!content) continue;
+      const activities: HostHarnessMessageActivity[] = [];
+      if (role === 'assistant' && Array.isArray(message.content)) {
+        for (let bIdx = 0; bIdx < message.content.length; bIdx += 1) {
+          const block = message.content[bIdx];
+          if (!isRecord(block) || block.type !== 'tool_use') continue;
+          const toolName = asNonEmptyString(block.name) ?? 'tool';
+          const rawId = asNonEmptyString(block.id)
+            ?? `${asNonEmptyString(record.uuid) ?? asNonEmptyString(message.id) ?? i}:tool:${bIdx}`;
+          const activity: HostHarnessMessageActivity = {
+            id: rawId,
+            kind: classifyActivityKind(toolName),
+            toolName,
+            label: buildActivityLabel(toolName, block.input),
+            status: 'running',
+          };
+          activities.push(activity);
+          if (asNonEmptyString(block.id)) {
+            activityById.set(rawId, activity);
+          }
+        }
+      }
+
+      if (!content && activities.length === 0) continue;
 
       const rawKey = asNonEmptyString(record.uuid) ?? asNonEmptyString(message.id) ?? `${role}:${i}`;
       if (seenKeys.has(rawKey)) continue;
@@ -161,6 +205,7 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
         content,
         createdAt: normalizedTs ?? fallbackIso,
         senderName: role === 'user' ? 'User' : this.displayName,
+        ...(activities.length > 0 ? { activities } : {}),
       });
     }
 

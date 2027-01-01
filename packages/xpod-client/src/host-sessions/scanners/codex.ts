@@ -15,11 +15,18 @@ import {
   resolveScanLimit,
 } from '../fs-utils.js';
 import type {
+  HostHarnessMessageActivity,
   HostHarnessScanOptions,
   HostHarnessSessionMessage,
   HostHarnessSessionScanner,
   HostHarnessSessionSummary,
 } from '../types.js';
+import {
+  buildActivityLabel,
+  classifyActivityKind,
+  extractActivityDetail,
+  isToolOutputError,
+} from './activity-utils.js';
 
 const INJECTED_USER_BLOCK_RE = /^(?:<(?:environment_context|permissions instructions|INSTRUCTIONS|system-reminder|AGENTS\.md|collaboration_mode|user_instructions)\b|#\s+AGENTS\.md\s+instructions\b)/iu;
 const MAX_SESSION_INDEX_BYTES = 4 * 1024 * 1024;
@@ -122,6 +129,7 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
     const eventMessages: HostHarnessSessionMessage[] = [];
     const seenResponseKeys = new Set<string>();
     const seenEventKeys = new Set<string>();
+    const activityByCallId = new Map<string, HostHarnessMessageActivity>();
 
     for (let i = 0; i < records.length; i += 1) {
       const record = records[i]!;
@@ -157,6 +165,47 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
         if (turnModel) model = turnModel;
         const turnCwd = asNonEmptyString(payload.cwd);
         if (turnCwd) cwd = turnCwd;
+        continue;
+      }
+
+      if (recordType === 'response_item' && (payload.type === 'function_call' || payload.type === 'custom_tool_call')) {
+        const callId = asNonEmptyString(payload.call_id) ?? asNonEmptyString(payload.id) ?? `call:${record.ordinal ?? i}`;
+        const toolName = asNonEmptyString(payload.name) ?? 'tool';
+        const input = payload.type === 'custom_tool_call' ? payload.input : payload.arguments;
+        const key = asNonEmptyString(payload.id) ?? `resp:tool:${callId}:${record.ordinal ?? i}`;
+        if (seenResponseKeys.has(key)) continue;
+        seenResponseKeys.add(key);
+
+        const activity: HostHarnessMessageActivity = {
+          id: callId,
+          kind: classifyActivityKind(toolName),
+          toolName,
+          label: buildActivityLabel(toolName, input),
+          status: 'running',
+        };
+        if (asNonEmptyString(payload.call_id)) {
+          activityByCallId.set(callId, activity);
+        }
+        responseMessages.push({
+          key,
+          role: 'assistant',
+          content: '',
+          createdAt: normalizedTs ?? fallbackIso,
+          senderName: this.displayName,
+          activities: [activity],
+        });
+        continue;
+      }
+
+      if (recordType === 'response_item' && (payload.type === 'function_call_output' || payload.type === 'custom_tool_call_output')) {
+        const callId = asNonEmptyString(payload.call_id);
+        if (!callId) continue;
+        const activity = activityByCallId.get(callId);
+        if (!activity) continue;
+        const failed = isToolOutputError(payload.output);
+        activity.status = failed ? 'failed' : 'completed';
+        const detail = extractActivityDetail(payload.output, failed);
+        if (detail) activity.detail = detail;
         continue;
       }
 

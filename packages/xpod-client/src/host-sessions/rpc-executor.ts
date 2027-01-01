@@ -11,6 +11,7 @@ import {
 } from './continue.js';
 import { redactSecrets } from './redaction.js';
 import type { HostHarnessScannerRegistry } from './registry.js';
+import { sanitizeMessageActivities } from './scanners/activity-utils.js';
 import type { HostHarnessSessionMessage } from './types.js';
 import { executeReadMessagesJob } from './worker.js';
 
@@ -89,13 +90,17 @@ export async function executeHostRpc(
       return {
         ok: true,
         result: {
-          messages: page.messages.map((msg) => ({
-            key: msg.key,
-            role: msg.role,
-            content: redactSecrets(msg.content),
-            createdAt: msg.createdAt,
-            ...(msg.senderName ? { senderName: redactSecrets(msg.senderName) } : {}),
-          })),
+          messages: page.messages.map((msg) => {
+            const activities = sanitizeMessageActivities(msg.activities);
+            return {
+              key: msg.key,
+              role: msg.role,
+              content: redactSecrets(msg.content),
+              createdAt: msg.createdAt,
+              ...(msg.senderName ? { senderName: redactSecrets(msg.senderName) } : {}),
+              ...(activities ? { activities } : {}),
+            };
+          }),
           nextCursor: page.nextCursor,
           hasMore: page.hasMore,
         },

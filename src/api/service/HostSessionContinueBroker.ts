@@ -3,7 +3,9 @@ import {
   createDefaultContinuationRegistry,
   defaultPiSessionRoots,
   executeContinuation,
+  sanitizeMessageActivities,
   type ContinueExecutionResult,
+  type HostHarnessMessageActivity,
   type HostSessionActionCapabilities,
 } from '@undefineds.co/xpod-client';
 import { getLoggerFor } from 'global-logger-factory';
@@ -82,6 +84,7 @@ export interface HostSessionReadMessagesItem {
   content: string;
   createdAt: string;
   senderName?: string;
+  activities?: HostHarnessMessageActivity[];
 }
 
 export type HostSessionContinueJobOutcome =
@@ -643,13 +646,17 @@ export class HostSessionContinueBroker {
       if (input.outcome.ok && 'messages' in input.outcome) {
         const sanitizedMessages = input.outcome.messages
           .slice(0, 200)
-          .map((msg) => ({
-            key: sanitizeHostSessionText(msg.key, 256),
-            role: msg.role,
-            content: sanitizeHostSessionText(msg.content, 4_000),
-            createdAt: msg.createdAt,
-            ...(msg.senderName ? { senderName: sanitizeHostSessionText(msg.senderName, 160) } : {}),
-          }));
+          .map((msg) => {
+            const activities = sanitizeMessageActivities(msg.activities);
+            return {
+              key: sanitizeHostSessionText(msg.key, 256),
+              role: msg.role,
+              content: sanitizeHostSessionText(msg.content, 4_000),
+              createdAt: msg.createdAt,
+              ...(msg.senderName ? { senderName: sanitizeHostSessionText(msg.senderName, 160) } : {}),
+              ...(activities ? { activities } : {}),
+            };
+          });
         record.result = {
           messages: sanitizedMessages,
           nextCursor: typeof input.outcome.nextCursor === 'string' ? input.outcome.nextCursor : null,

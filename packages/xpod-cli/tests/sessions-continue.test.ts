@@ -162,7 +162,7 @@ describe('all 5 built-in continuation adapters', () => {
     });
     expect(codexResume.strategy).toBe('native-resume');
     expect(codexResume.executable).toBe('codex');
-    expect(codexResume.args).toEqual(['exec', 'resume', 'cx-1', '--json', '--', injectedPrompt]);
+    expect(codexResume.args).toEqual(['exec', 'resume', 'cx-1', '--json', '--skip-git-repo-check', '--', injectedPrompt]);
 
     const codexFork = codex.buildCommand({
       nativeSessionId: 'cx-1',

@@ -1,4 +1,5 @@
 import type { ServerResponse } from 'node:http';
+import { sanitizeMessageActivities } from '@undefineds.co/xpod-client';
 import type { ApiServer, RouteHandler } from '../ApiServer';
 import { isSolidAuth } from '../auth/AuthContext';
 import type { NodeTokenAuthenticator } from '../auth/NodeTokenAuthenticator';
@@ -105,6 +106,7 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
           const role: 'user' | 'assistant' | 'system' = item.role === 'user' || item.role === 'assistant' || item.role === 'system'
             ? item.role
             : 'user';
+          const activities = sanitizeMessageActivities(item.activities);
           return {
             key: typeof item.key === 'string' ? item.key : '',
             role,
@@ -113,6 +115,7 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
             ...(typeof item.senderName === 'string' && item.senderName.trim()
               ? { senderName: item.senderName.trim().slice(0, 160) }
               : {}),
+            ...(activities ? { activities } : {}),
           };
         });
       return {

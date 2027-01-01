@@ -1,3 +1,4 @@
+import { sanitizeMessageActivities } from './scanners/activity-utils.js';
 import { DEFAULT_MAX_MESSAGE_CHARS, type HostHarnessSessionSummary } from './types.js';
 
 const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu;
@@ -44,11 +45,16 @@ export function sanitizeSessionSummary(
   const lastMessagePreview = session.lastMessagePreview
     ? sanitizeSingleLine(session.lastMessagePreview, MAX_PREVIEW_CHARS)
     : undefined;
-  const messages = session.messages?.map((message) => ({
-    ...message,
-    content: sanitizeText(message.content, maxMessageChars),
-    ...(message.senderName ? { senderName: sanitizeSingleLine(message.senderName, 80) } : {}),
-  }));
+  const messages = session.messages?.map((message) => {
+    const { activities: rawActivities, ...rest } = message;
+    const activities = sanitizeMessageActivities(rawActivities);
+    return {
+      ...rest,
+      content: sanitizeText(rest.content, maxMessageChars),
+      ...(rest.senderName ? { senderName: sanitizeSingleLine(rest.senderName, 80) } : {}),
+      ...(activities ? { activities } : {}),
+    };
+  });
   return {
     ...session,
     title,
