@@ -5,7 +5,8 @@ import {
 } from '../chatkit/runtime/AcpAgentRuntime';
 import type { ApprovalDetailStore } from './ApprovalDetailStore';
 import type { ApprovalJudge } from './ApprovalJudge';
-import { buildApprovalDetail } from './ApprovalRequestDetail';
+import { buildApprovalDetail, type ApprovalDetail } from './ApprovalRequestDetail';
+import { buildDecisionMaterial } from './DecisionMaterial';
 import { DelegatedApproval } from './DelegatedApproval';
 import type { LocalPendingApproval } from './PiDurableToolRecovery';
 import type { RunApprovalSource } from './RunApprovalDelivery';
@@ -67,10 +68,13 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
       const signal = AbortSignal.any([promptSignal, deviceSignal, AbortSignal.timeout(approvalMs)]);
       const createdAt = Date.now();
       // Stored before the Pod record exists, so the owner never sees a request whose detail is not yet readable.
-      const detailStore = options.detail && storeDetail(options.detail, request, attemptId, createdAt + approvalMs);
+      const detail = requestDetail(request);
+      const detailStore = options.detail && detail && storeDetail(options.detail, detail, approvalIdFor(request, attemptId), attemptId, createdAt + approvalMs);
+      const material = detail && buildDecisionMaterial(detail);
       const approval = pendingApproval(request, attemptId, options.target, createdAt, approvalMs, detailStore !== undefined);
       if (++pending === 1) options.setWaiting(true);
       let published = false;
+      let recorded = false;
       let delegated: DelegatedApproval | undefined;
       // Ends the assistant's judging together with the request.
       const settled = new AbortController();
@@ -97,6 +101,10 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
                 await write;
                 published = true;
               }
+              if (material && source.delegation && !recorded) {
+                // The owner can answer without it; the assistant cannot.
+                recorded = await source.delegation.record(approval.approvalId, material, signal).then(() => true, () => false);
+              }
               const decisions = await source.feed.listDecided(attemptId, signal);
               const decision = decisions.find(item => item.attemptId === attemptId && item.approvalId === approval.approvalId)?.decision;
               if (decision && !signal.aborted && Date.now() < approval.expiresAt) {
@@ -104,8 +112,8 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
                     decision.decidedAt < createdAt || decision.decidedAt >= approval.expiresAt) return CANCELLED;
                 return answer(decision.outcome);
               }
-              if (options.assistant && source.delegation) {
-                delegated ??= new DelegatedApproval({ ...options.assistant, approvalId: approval.approvalId, request,
+              if (options.assistant && material && recorded && source.delegation) {
+                delegated ??= new DelegatedApproval({ ...options.assistant, material, approvalId: approval.approvalId,
                   signal: AbortSignal.any([ signal, settled.signal ]) });
                 const decided = await delegated.step(source.delegation, signal);
                 // Written already, so it is the answer even if the prompt's time ends now.
@@ -158,17 +166,20 @@ export function createAgentPermissionBridge(options: AgentPermissionOptions): Ac
   };
 }
 
-/**
- * Keep the private detail of one request on the device. A request whose detail
- * cannot be built or stored still reaches the owner, with the fixed wording only.
- */
-function storeDetail(target: NonNullable<AgentPermissionOptions['detail']>, request: AcpPermissionRequest,
+/** A request whose detail cannot be built still reaches the owner, with the fixed wording only. */
+function requestDetail(request: AcpPermissionRequest): ApprovalDetail | undefined {
+  try {
+    return buildApprovalDetail(request);
+  } catch {
+    return undefined;
+  }
+}
+
+/** Keep the private detail of one request on the device. One that cannot be stored is not announced. */
+function storeDetail(target: NonNullable<AgentPermissionOptions['detail']>, detail: ApprovalDetail, approvalId: string,
   attemptId: string, expiresAt: number): Pick<ApprovalDetailStore, 'delete'> | undefined {
   try {
-    target.store.put({
-      approvalId: approvalIdFor(request, attemptId), runId: target.runId, attemptId,
-      detail: buildApprovalDetail(request), expiresAt,
-    });
+    target.store.put({ approvalId, runId: target.runId, attemptId, detail, expiresAt });
     return target.store;
   } catch {
     return undefined;

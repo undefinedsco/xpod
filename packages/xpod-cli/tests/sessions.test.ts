@@ -67,6 +67,35 @@ afterEach(async () => {
 });
 
 describe('host harness secret redaction & truncation', () => {
+  it.each([
+    ['PGPASSWORD=hunter2hunter2 psql', 'hunter2'],
+    ['+DB_PASSWORD="s3cret pass"', 's3cret'],
+    ['password: hunter2', 'hunter2'],
+    ['{"clientSecret":"abc123def"}', 'abc123def'],
+    ['AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG', 'wJalr'],
+    ['aws AKIAIOSFODNN7EXAMPLE', 'AKIAIOSFODNN7EXAMPLE'],
+    ['cookie eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.c2lnbmF0dXJl', 'eyJzdWIi'],
+    ['Authorization: Basic dXNlcjpwYXNz', 'dXNlcjpwYXNz'],
+    ['postgres://app:hunter2@db/x', 'hunter2'],
+    ['curl -u me:hunter2 https://x.test', 'hunter2'],
+    ['deploy --token hunter2', 'hunter2'],
+    ['-----BEGIN PRIVATE KEY-----\nMIICut', 'MIICut'],
+  ])('redacts %s', (text, secret) => {
+    const redacted = redactSecrets(text);
+    expect(redacted).not.toContain(secret);
+    expect(redacted).toContain('[REDACTED');
+    expect(redactSecrets(redacted)).toBe(redacted);
+  });
+
+  it.each([ 'max_tokens: 2000', 'token: string;', 'echo $GITHUB_TOKEN', 'TOKEN=$CI_TOKEN', 'npm install jsdom', 'Basic setup of the tokenizer' ])(
+    'keeps %s', text => expect(redactSecrets(text)).toBe(text));
+
+  it('stays fast on one long line', () => {
+    const started = performance.now();
+    redactSecrets('a'.repeat(200_000) + ' ' + 'token'.repeat(40_000));
+    expect(performance.now() - started).toBeLessThan(1_000);
+  });
+
   it('redacts bearer tokens, api keys, github tokens, slack tokens, PEM blocks, and query secrets', () => {
     const pem = [
       '-----BEGIN RSA PRIVATE KEY-----',

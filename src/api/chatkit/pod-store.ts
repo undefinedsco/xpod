@@ -84,6 +84,7 @@ import {
 import { normalizeVerifiedPodRoot } from '../ai-gateway/pod/PodBaseUrlResolver';
 import { assistantAgentIri, assistantModelOf } from '../runs/AssistantJudgeModels';
 import { DECISION_KINDS, decisionKindIri, type DecisionKind } from '../runs/ApprovalJudge';
+import type { DecisionMaterial } from '../runs/DecisionMaterial';
 import { ASSISTANT_DECISION_LEASE, writeAssistantDecision, type ApprovalDelegation } from '../runs/DelegatedApproval';
 import { updateConditionalResource, resourceLiteral } from '../runs/ConditionalResourceDocument';
 import {
@@ -2865,6 +2866,34 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     });
   }
 
+  /** What one request is decided on, written once before anybody decides. The verdict stays on the Approval alone. */
+  private async publishDecisionMaterial(input: {
+    approval: string; thread?: string | null; createdAt: Date; runId: string; material: DecisionMaterial;
+  }, context: StoreContext, signal: AbortSignal): Promise<void> {
+    const db = await this.getDb(context);
+    const fetchDocument = this.runDocumentFetch(context, signal);
+    const key = `material_${createHash('sha256').update(input.approval).digest('hex').slice(0, 32)}`;
+    const id = evidenceResource.buildId({ id: key, createdAt: input.createdAt });
+    const iri = evidenceResource.buildIriForDatabase(db, id);
+    const source = `${iri.slice(0, iri.indexOf('.ttl#'))}/${key}.json`;
+    const body = await fetchDocument(source, {
+      method: 'PUT', headers: { 'content-type': 'application/json', 'if-none-match': '*' },
+      body: JSON.stringify(input.material), redirect: 'error',
+    });
+    await body.arrayBuffer();
+    // 412: written before, when only the reply was lost.
+    if (!body.ok && body.status !== 412) throw new Error(`Decision material write failed: HTTP ${body.status}`);
+    await updateConditionalResource<void>({
+      iri, resourceName: 'Evidence', allowCreate: true,
+      fetch: fetchDocument, columns: evidenceResource.columns,
+      serialize: fields => db.insert(evidenceResource).values({ id, ...fields }).toSPARQL().query,
+      update: quads => quads.some(quad => quad.subject.value === iri) ? { result: undefined } : { result: undefined, values: {
+        evidenceKind: 'decision_material', about: input.approval, run: input.runId, source, createdAt: input.createdAt,
+        ...(input.thread && { thread: input.thread }),
+      } },
+    });
+  }
+
   /** Read the attempt-bound delivery marker without failing the Run projection on unrelated malformed data. */
   private readStoredRunApprovalDelivery(value: string | undefined): RunApprovalDeliveryMarker | undefined {
     if (value === undefined) return undefined;
@@ -3848,6 +3877,14 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
           ...(decideAt !== undefined && { leaseOwner: ASSISTANT_DECISION_LEASE, leaseExpiresAt: new Date(decideAt) }),
         },
       } : { result: undefined }),
+      record: async (approvalId, material, signal) => {
+        const { iri } = await bound(approvalId, signal);
+        const approval = await this.readTaskApproval(iri, context);
+        if (!approval?.createdAt) throw new Error('Approval was not found in the current Pod');
+        await this.publishDecisionMaterial({
+          approval: iri, thread: approval.thread, createdAt: new Date(approval.createdAt), runId, material,
+        }, context, signal);
+      },
       decide: async (approvalId, state, signal) => {
         const assistant = this.assistantIri(context);
         const resolvedAt = new Date();
