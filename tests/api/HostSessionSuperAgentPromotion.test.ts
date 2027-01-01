@@ -17,25 +17,19 @@ function createFakePodDb() {
   const store = new Map<string, Record<string, unknown>>();
   let initCalls = 0;
 
-  const extractIdFromWhere = (expr: any): string | undefined => {
-    if (!expr) return undefined;
-    if (typeof expr === 'string') return expr;
-    if (typeof expr.value === 'string') return expr.value;
-    if (typeof expr.right === 'string') return expr.right;
-    if (expr.right && typeof expr.right.value === 'string') return expr.right.value;
-    if (Array.isArray(expr.queryChunks)) {
-      for (const chunk of expr.queryChunks) {
-        if (chunk && typeof chunk === 'object' && 'value' in chunk && typeof chunk.value === 'string') {
-          return chunk.value;
-        }
-      }
-    }
-    return undefined;
-  };
-
   const db = {
     async init() {
       initCalls += 1;
+    },
+    async findById(table: unknown, id: string) {
+      expect(table).toBe(superAgentBindingResource);
+      const row = store.get(id);
+      return row ? { ...row } : null;
+    },
+    async updateById(table: unknown, id: string, updates: Record<string, unknown>) {
+      expect(table).toBe(superAgentBindingResource);
+      const existing = store.get(id) ?? { id };
+      store.set(id, { ...existing, ...updates });
     },
     select() {
       return {
@@ -44,16 +38,6 @@ function createFakePodDb() {
           return {
             async execute() {
               return Array.from(store.values(), (row) => ({ ...row }));
-            },
-            where(expr: any) {
-              return {
-                async execute() {
-                  const id = extractIdFromWhere(expr);
-                  if (!id) return [];
-                  const row = store.get(id);
-                  return row ? [{ ...row }] : [];
-                },
-              };
             },
           };
         },
@@ -66,25 +50,6 @@ function createFakePodDb() {
           return {
             async execute() {
               store.set(String(row.id), { ...row });
-            },
-          };
-        },
-      };
-    },
-    update(table: unknown) {
-      expect(table).toBe(superAgentBindingResource);
-      return {
-        set(updates: Record<string, unknown>) {
-          return {
-            where(expr: any) {
-              return {
-                async execute() {
-                  const id = extractIdFromWhere(expr);
-                  if (!id) return;
-                  const existing = store.get(id) ?? { id };
-                  store.set(id, { ...existing, ...updates });
-                },
-              };
             },
           };
         },

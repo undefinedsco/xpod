@@ -1801,7 +1801,7 @@ export async function executeContinuation(
       }
     }
 
-    const displayCommand = {
+    let displayCommand = {
       executable: spec.executable,
       args: redactCommandArgsForDisplay(spec.args, spec.prompt),
       ...(spec.note ? { note: spec.note } : {}),
@@ -1875,6 +1875,60 @@ export async function executeContinuation(
         activeCheck,
         command: displayCommand,
       };
+    }
+
+    if (
+      runResult.exitCode !== 0
+      && mode === 'resume'
+      && !sessionActive
+      && spec.strategy === 'native-resume'
+      && capabilities.canContinueWhileActive === true
+      && /thread-store conflict/iu.test(`${runResult.stderr}\n${runResult.stdout}`)
+    ) {
+      try {
+        const queueSpec = adapter.buildCommand({
+          nativeSessionId,
+          prompt: options.prompt,
+          mode: 'resume',
+          ...(options.model !== undefined ? { model: options.model } : {}),
+          sessionActive: true,
+          sourcePath: options.sourcePath,
+          cwd: validatedCwd,
+          allowedSessionRoots: options.allowedSessionRoots,
+          handoffContext: options.handoffContext,
+        });
+        if (queueSpec.strategy === 'native-queue') {
+          spec = queueSpec;
+          displayCommand = {
+            executable: spec.executable,
+            args: redactCommandArgsForDisplay(spec.args, spec.prompt),
+            ...(spec.note ? { note: spec.note } : {}),
+          };
+          runResult = await runner({
+            executable: spec.executable,
+            args: spec.args,
+            cwd: validatedCwd,
+            timeoutMs: options.timeoutMs ?? DEFAULT_CONTINUE_TIMEOUT_MS,
+            maxStdoutBytes: options.maxStdoutBytes ?? DEFAULT_MAX_STDOUT_BYTES,
+            maxStderrBytes: options.maxStderrBytes ?? DEFAULT_MAX_STDERR_BYTES,
+          });
+          if (runResult.timedOut) {
+            return {
+              ok: false,
+              code: 'execution_timeout',
+              status: 504,
+              message: `Continuation command "${spec.executable}" timed out`,
+              harnessId,
+              mode,
+              nativeSessionId,
+              activeCheck,
+              command: displayCommand,
+            };
+          }
+        }
+      } catch {
+        // Fall through to report the original exit failure cleanly.
+      }
     }
 
     if (runResult.exitCode !== 0) {

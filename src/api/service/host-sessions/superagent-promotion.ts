@@ -10,7 +10,6 @@ import {
   type SuperAgentBindingRow,
   type SuperAgentBindingStatusValue,
 } from '@undefineds.co/models';
-import { eq } from '@undefineds.co/drizzle-solid';
 import type { ContinueMode } from '@undefineds.co/xpod-client';
 import { getLoggerFor } from 'global-logger-factory';
 import type { HostSessionSyncContext, HostSessionSyncService } from '../HostSessionSyncService';
@@ -339,30 +338,27 @@ export class HostSessionSuperAgentService {
     resourceId: string,
     values: Record<string, unknown>,
   ): Promise<HostSessionSuperAgentRecord> {
-    const existingRows = await db
-      .select()
-      .from(superAgentBindingResource)
-      .where(eq(superAgentBindingResource.id, resourceId))
-      .execute();
-    const existing = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : undefined;
+    const existing = await db.findById(superAgentBindingResource, resourceId);
 
     if (existing) {
       const { id: _id, createdAt: _createdAt, ...updates } = values;
-      await db
-        .update(superAgentBindingResource)
-        .set(updates)
-        .where(eq(superAgentBindingResource.id, resourceId))
-        .execute();
+      await db.updateById(superAgentBindingResource, resourceId, updates);
       const merged = rowToRecord({ ...existing, ...updates, id: resourceId });
       if (!merged) throw new Error('Failed to materialize updated SuperAgentBinding record');
       return merged;
     }
 
+    const insertValues: Record<string, unknown> = { id: resourceId };
+    for (const [key, value] of Object.entries(values)) {
+      if (value !== null && value !== undefined) {
+        insertValues[key] = value;
+      }
+    }
     await db
       .insert(superAgentBindingResource)
-      .values({ id: resourceId, ...values })
+      .values(insertValues)
       .execute();
-    const created = rowToRecord({ id: resourceId, ...values });
+    const created = rowToRecord(insertValues);
     if (!created) throw new Error('Failed to materialize inserted SuperAgentBinding record');
     return created;
   }
@@ -541,12 +537,7 @@ export class HostSessionSuperAgentService {
 
     const { db } = await this.openInitializedDb(context);
     const resourceId = superAgentBindingResourceId(sessionKey);
-    const existingRows = await db
-      .select()
-      .from(superAgentBindingResource)
-      .where(eq(superAgentBindingResource.id, resourceId))
-      .execute();
-    const existing = Array.isArray(existingRows) && existingRows.length > 0 ? existingRows[0] : undefined;
+    const existing = await db.findById(superAgentBindingResource, resourceId);
     if (!existing) {
       return {
         statusCode: 404,
@@ -560,11 +551,7 @@ export class HostSessionSuperAgentService {
       demotedAt: now,
       updatedAt: now,
     };
-    await db
-      .update(superAgentBindingResource)
-      .set(updates)
-      .where(eq(superAgentBindingResource.id, resourceId))
-      .execute();
+    await db.updateById(superAgentBindingResource, resourceId, updates);
 
     const binding = rowToRecord({ ...existing, ...updates, id: resourceId });
     if (!binding) {

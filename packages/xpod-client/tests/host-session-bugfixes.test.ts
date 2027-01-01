@@ -6,6 +6,8 @@ import {
   buildAugmentedCliEnv,
   ClaudeCodeSessionScanner,
   CodexContinuationAdapter,
+  executeContinuation,
+  HostHarnessContinuationRegistry,
 } from '../src/host-sessions/index.js';
 
 const tempDirs: string[] = [];
@@ -116,5 +118,53 @@ describe('host-session mobile handoff bug fixes', () => {
 
     const plainReply = adapter.parseOutput(`${warning}\n\nAGY is not running.`);
     expect(plainReply.replyText).toBe('AGY is not running.');
+  });
+
+  it('falls back from native-resume to native-queue when an idle-looking session hits a thread-store conflict', async () => {
+    const adapter = new CodexContinuationAdapter({
+      isAppServerRunning: () => true,
+      probeQueueResume: () => true,
+    });
+    const registry = new HostHarnessContinuationRegistry();
+    registry.register(adapter);
+
+    const calls: string[][] = [];
+    const result = await executeContinuation({
+      registry,
+      harnessId: 'codex',
+      nativeSessionId: '01a27d70-8a63-7ca1-ad5e-5d73af831658',
+      prompt: 'Align with Pod',
+      mode: 'resume',
+      runner: async (input) => {
+        calls.push(input.args);
+        if (calls.length === 1) {
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: 'ERROR codex_core::session::session: failed to initialize thread persistence: thread-store conflict',
+            timedOut: false,
+            truncated: false,
+          };
+        }
+        return {
+          exitCode: 0,
+          stdout: 'Queued message msg_q1 for thread 01a27d70-8a63-7ca1-ad5e-5d73af831658.',
+          stderr: '',
+          timedOut: false,
+          truncated: false,
+        };
+      },
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]?.slice(0, 2)).toEqual(['exec', 'resume']);
+    expect(calls[1]?.[0]).toBe('queue');
+    expect(calls[1]).toContain('--resume');
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.strategy).toBe('native-queue');
+      expect(result.queued).toBe(true);
+      expect(result.queuedMessageId).toBe('msg_q1');
+    }
   });
 });
