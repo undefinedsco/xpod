@@ -23,14 +23,15 @@ import { mapGatewayFinishReasonToChat, mapGatewayTerminalToResponses } from './t
 import { classifyProviderStatus, normalizeRuntimeBaseUrl, type ProviderRuntimeCredential } from './providers/ProviderRuntimeAdapter';
 import { ProviderHttpTransport } from '../service/provider-http-transport';
 import {
-  buildAudioEndpointUrl,
-  MAX_TRANSCRIPTION_RESPONSE_BYTES,
   readBoundedResponseBytes,
-  resolveSpeechContentType,
   safeAudioUpstreamError,
-  serializeMultipartFormData,
   type SpeechRequest,
 } from './audio';
+import {
+  createDefaultAudioUpstreamAdapterRegistry,
+  type AudioUpstreamAdapterRegistry,
+  type AudioUpstreamHttpRequest,
+} from './audio-adapters';
 import {
   buildDecisionEndpointUrl,
   deriveDecisionWireFormat,
@@ -202,6 +203,8 @@ export interface AiGatewayServiceOptions {
   tierCircuitBreaker?: TierCircuitBreaker;
   /** Optional Tier-1 executor used by the outer cross-tier orchestrator. */
   tier1Executor?: Tier1ModelExecutor;
+  /** Optional pluggable registry for audio upstream protocol adapters (`openai`, `dashscope`, ...). */
+  audioAdapters?: AudioUpstreamAdapterRegistry;
 }
 
 export interface TierModelDirectorySnapshot {
@@ -357,6 +360,7 @@ export class AiGatewayService {
   private readonly tierModelDirectory?: TierModelDirectory;
   private readonly tierCircuitBreaker: TierCircuitBreaker;
   private readonly tier1Executor?: Tier1ModelExecutor;
+  private readonly audioAdapters: AudioUpstreamAdapterRegistry;
 
   public constructor(options: AiGatewayServiceOptions) {
     this.workloadAdmission = options.workloadAdmission;
@@ -375,6 +379,7 @@ export class AiGatewayService {
     this.tierModelDirectory = options.tierModelDirectory;
     this.tierCircuitBreaker = options.tierCircuitBreaker ?? new TierCircuitBreaker({ now: () => this.now().getTime() });
     this.tier1Executor = options.tier1Executor;
+    this.audioAdapters = options.audioAdapters ?? createDefaultAudioUpstreamAdapterRegistry();
     for (const frontend of options.frontends ?? [
       new ResponsesFrontend(),
       new MessagesFrontend(),
@@ -1215,39 +1220,46 @@ export class AiGatewayService {
     signal?: AbortSignal;
     invocationMetadata?: GatewayInvocationMetadata;
   }): Promise<{ status: number; contentType: string; body: Uint8Array; model: string }> {
+    if (this.builtin?.ownsStt(input.model)) {
+      return this.builtin.transcribeAudio({
+        auth: input.auth,
+        file: input.file,
+        fields: input.fields,
+        signal: input.signal,
+        invocationMetadata: input.invocationMetadata,
+      });
+    }
     const target = await this.resolveAudioTarget({
       auth: input.auth,
       model: input.model,
       signal: input.signal,
       invocationMetadata: input.invocationMetadata,
     });
-    const multipart = await serializeMultipartFormData({
-      file: input.file,
-      model: target.route.model,
-      fields: input.fields,
-    });
-    const headers: Record<string, string> = {
-      ...gatewayInvocationHeaders(target.invocationMetadata),
-      'content-type': multipart.contentType,
-      ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}),
-    };
-    const response = await this.dispatchAudioRequest(target, {
-      url: buildAudioEndpointUrl(target.baseUrl, '/audio/transcriptions'),
-      headers,
-      body: multipart.body,
-      signal: input.signal,
-      auth: input.auth,
-    });
-    let body: Uint8Array;
+    const adapter = this.audioAdapters.resolve(target.baseUrl);
+    let result: { status: number; contentType: string; body: Uint8Array };
     try {
-      body = await readBoundedResponseBytes(response, MAX_TRANSCRIPTION_RESPONSE_BYTES, { failOnTruncate: true });
+      result = await adapter.transcribe(
+        {
+          apiBase: target.baseUrl,
+          apiKey: target.apiKey,
+          model: target.route.model,
+          providerId: target.route.provider.id,
+          proxy: target.proxy,
+          allowPrivateNetwork: target.allowPrivateNetwork,
+          file: input.file,
+          fields: input.fields,
+          signal: input.signal,
+          invocationMetadata: target.invocationMetadata,
+        },
+        this.audioHttpRequest(),
+      );
     } catch (error) {
       if (input.signal?.aborted) {
         throw abortError();
       }
       const gatewayError = error instanceof GatewayProtocolError
         ? error
-        : new GatewayProtocolError('Provider audio response could not be read', {
+        : new GatewayProtocolError('Provider audio request failed', {
             code: 'provider_error',
             status: 502,
             details: { provider: target.route.provider.id },
@@ -1257,9 +1269,9 @@ export class AiGatewayService {
     }
     await this.recordAudioSuccess(target, input.auth);
     return {
-      status: response.status,
-      contentType: response.headers.get('content-type') ?? 'application/json',
-      body,
+      status: result.status,
+      contentType: result.contentType,
+      body: result.body,
       model: target.route.model,
     };
   }
@@ -1303,29 +1315,56 @@ export class AiGatewayService {
     signal?: AbortSignal;
     invocationMetadata?: GatewayInvocationMetadata;
   }): Promise<{ status: number; contentType: string; response: Response; model: string }> {
+    if (this.builtin?.ownsTts(input.request.model)) {
+      return this.builtin.synthesizeSpeech({
+        auth: input.auth,
+        request: input.request,
+        signal: input.signal,
+        invocationMetadata: input.invocationMetadata,
+      });
+    }
     const target = await this.resolveAudioTarget({
       auth: input.auth,
       model: input.request.model,
       signal: input.signal,
       invocationMetadata: input.invocationMetadata,
     });
-    const headers: Record<string, string> = {
-      ...gatewayInvocationHeaders(target.invocationMetadata),
-      'content-type': 'application/json',
-      ...(target.apiKey ? { authorization: `Bearer ${target.apiKey}` } : {}),
-    };
-    const response = await this.dispatchAudioRequest(target, {
-      url: buildAudioEndpointUrl(target.baseUrl, '/audio/speech'),
-      headers,
-      body: JSON.stringify({ ...input.request, model: target.route.model }),
-      signal: input.signal,
-      auth: input.auth,
-    });
+    const adapter = this.audioAdapters.resolve(target.baseUrl);
+    let result: { status: number; contentType: string; response: Response };
+    try {
+      result = await adapter.synthesize(
+        {
+          apiBase: target.baseUrl,
+          apiKey: target.apiKey,
+          model: target.route.model,
+          providerId: target.route.provider.id,
+          proxy: target.proxy,
+          allowPrivateNetwork: target.allowPrivateNetwork,
+          request: input.request,
+          signal: input.signal,
+          invocationMetadata: target.invocationMetadata,
+        },
+        this.audioHttpRequest(),
+      );
+    } catch (error) {
+      if (input.signal?.aborted) {
+        throw abortError();
+      }
+      const gatewayError = error instanceof GatewayProtocolError
+        ? error
+        : new GatewayProtocolError('Provider audio request failed', {
+            code: 'provider_error',
+            status: 502,
+            details: { provider: target.route.provider.id },
+          });
+      await this.recordRouteFailure(target.principal.webId, target.route, gatewayError, input.auth);
+      throw gatewayError;
+    }
     await this.recordAudioSuccess(target, input.auth);
     return {
-      status: response.status,
-      contentType: resolveSpeechContentType(response.headers.get('content-type'), input.request.response_format),
-      response,
+      status: result.status,
+      contentType: result.contentType,
+      response: result.response,
       model: target.route.model,
     };
   }
@@ -1345,6 +1384,9 @@ export class AiGatewayService {
       privacy: DEFAULT_PRIVACY_BOUNDARY,
     };
     const snapshot = await this.loadTierDirectorySnapshot(params.principal.webId, params.auth);
+    const tier2FreeOrBuiltin = params.modality === 'stt'
+      ? Boolean(this.builtin?.ownsStt(params.model))
+      : Boolean(this.builtin?.ownsTts(params.model));
     const plan = planTierCandidates({
       policy: routing.policy,
       privacy: routing.privacy,
@@ -1355,7 +1397,7 @@ export class AiGatewayService {
       availableRoutesByNodeId: snapshot.routesByNodeId,
       circuitBreaker: this.tierCircuitBreaker,
       now: this.now(),
-      tier2: { available: true, freeOrBuiltin: false },
+      tier2: { available: true, freeOrBuiltin: tier2FreeOrBuiltin },
     });
     const executableCandidates = plan.candidates.filter((candidate) =>
       candidate.tier === 'tier2'
@@ -1537,55 +1579,17 @@ export class AiGatewayService {
     };
   }
 
-  private async dispatchAudioRequest(
-    target: {
-      principal: { webId: string };
-      route: ModelRouteResult;
-      credential: StoredGatewayCredential;
-      apiKey: string;
-      proxy?: string;
-      allowPrivateNetwork: boolean;
-    },
-    input: {
-      url: string;
-      headers: Record<string, string>;
-      body: BodyInit;
-      signal?: AbortSignal;
-      auth: AuthContext;
-    },
-  ): Promise<Response> {
-    let response: Response;
-    try {
-      response = await this.transport.request({
-        url: input.url,
-        method: 'POST',
-        headers: input.headers,
-        body: input.body,
-        proxy: target.proxy,
-        allowPrivateNetwork: target.allowPrivateNetwork,
-        signal: input.signal,
-        redirect: 'manual',
-      });
-    } catch (error) {
-      if (input.signal?.aborted) {
-        throw abortError();
-      }
-      const gatewayError = error instanceof GatewayProtocolError
-        ? error
-        : new GatewayProtocolError('Provider audio request failed', {
-            code: 'provider_error',
-            status: 502,
-            details: { provider: target.route.provider.id },
-          });
-      await this.recordRouteFailure(target.principal.webId, target.route, gatewayError, input.auth);
-      throw gatewayError;
-    }
-    if (!response.ok) {
-      const error = await safeAudioUpstreamError(response, target.apiKey, target.route.provider.id);
-      await this.recordRouteFailure(target.principal.webId, target.route, error, input.auth);
-      throw error;
-    }
-    return response;
+  private audioHttpRequest(): AudioUpstreamHttpRequest {
+    return (input) => this.transport.request({
+      url: input.url,
+      method: input.method,
+      headers: input.headers,
+      ...(input.body !== undefined ? { body: input.body } : {}),
+      proxy: input.proxy,
+      allowPrivateNetwork: input.allowPrivateNetwork,
+      signal: input.signal,
+      redirect: input.redirect,
+    });
   }
 
   private async recordAudioSuccess(
@@ -1712,11 +1716,19 @@ export class AiGatewayService {
       // An existing opaque model ID or alias retains precedence over a qualified route.
       if (names.has(routeId) || this.registry.resolveAlias(routeId)) return model;
       const key = gatewayModelIdentity(model);
-      const canonicalBuiltin = this.builtin?.canonicalModel(routeId) ?? this.builtin?.canonicalDecisionModel(routeId);
+      const canonicalBuiltin = this.builtin?.canonicalModel(routeId)
+        ?? this.builtin?.canonicalDecisionModel(routeId)
+        ?? this.builtin?.canonicalSttModel(routeId)
+        ?? this.builtin?.canonicalTtsModel(routeId);
       if (builtinIds.has(key) && canonicalBuiltin === model.id) {
         return { ...model, xpod_route_id: routeId };
       }
-      const ownsBuiltin = Boolean(this.builtin?.owns(routeId) || this.builtin?.ownsDecision(routeId));
+      const ownsBuiltin = Boolean(
+        this.builtin?.owns(routeId)
+        || this.builtin?.ownsDecision(routeId)
+        || this.builtin?.ownsStt(routeId)
+        || this.builtin?.ownsTts(routeId),
+      );
       return localIds.has(key)
         && this.registry.getProvider(model.owned_by)?.id === model.owned_by
         && !ownsBuiltin

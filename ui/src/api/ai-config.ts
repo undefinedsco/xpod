@@ -99,7 +99,7 @@ export async function testAiConfigModel(
     ? {
         model: model.id,
         input: 'xpod readiness probe',
-        questions: [{ id: 'ready', type: 'noul', instructions: 'Is this readiness probe valid?' }],
+        questions: [{ name: 'ready', type: 'predicate', instructions: 'Is this readiness probe valid?' }],
       }
     : embedding
       ? { model: model.id, input: 'xpod readiness probe' }
@@ -119,11 +119,11 @@ export async function testAiConfigModel(
     error?: unknown;
     choices?: Array<{ message?: { content?: unknown } } | null>;
     data?: Array<{ embedding?: unknown } | null>;
-    answers?: Array<{ answer?: unknown; probability?: unknown } | null>;
+    answers?: Array<{ probability?: unknown } | null>;
   } | null | undefined;
   const valid = decision
     ? Array.isArray(result?.answers) && result.answers.some(item =>
-      typeof item?.answer === 'boolean' && typeof item?.probability === 'number' && Number.isFinite(item.probability))
+      typeof item?.probability === 'number' && Number.isFinite(item.probability))
     : embedding
       ? Array.isArray(result?.data) && result.data.some(item =>
         Array.isArray(item?.embedding) && item.embedding.length > 0 && item.embedding.every(Number.isFinite))
