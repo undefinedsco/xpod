@@ -43,7 +43,7 @@ export interface HostSessionStartJobRequest {
   nativeSessionId: string;
   deviceId: string;
   hostId: string;
-  cwd: string;
+  cwd?: string;
   prompt: string;
   model?: string;
 }
@@ -336,6 +336,7 @@ export class HostSessionContinueBroker {
         nativeSessionId: request.nativeSessionId,
         prompt: request.prompt,
         mode: request.mode,
+        ...(request.model ? { model: request.model } : {}),
         sourcePath: request.sourcePath,
         cwd: request.cwd,
         handoffContext: request.handoffContext,

@@ -60,6 +60,11 @@ const SAFE_NATIVE_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 const SAFE_MODEL_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}$/u;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/u;
 
+export interface HostHarnessModelOption {
+  id: string;
+  name: string;
+}
+
 export interface CreateSessionCommandInput {
   prompt: string;
   cwd: string;
@@ -70,6 +75,7 @@ export interface ContinueCommandInput {
   nativeSessionId: string;
   prompt: string;
   mode: ContinueMode;
+  model?: string;
   sessionActive?: boolean;
   sourcePath?: string;
   cwd?: string;
@@ -119,6 +125,8 @@ export interface HostHarnessSessionContinuationAdapter {
   resolveCapabilities?(input: { sourcePath?: string }): HostSessionCapabilities;
   /** Optional runtime probe merged over static capabilities (e.g. local daemon socket availability). */
   probeRuntimeCapabilities?(input: { sourcePath?: string }): Promise<Partial<HostSessionCapabilities>> | Partial<HostSessionCapabilities>;
+  /** Optional host-side discovery of models supported by this harness CLI. */
+  discoverModels?(): Promise<HostHarnessModelOption[]>;
   /** Resume must confirm the original native identity, including at Pod persistence. */
   readonly preservesNativeSessionIdentityOnResume?: boolean;
   readonly executorId?: string;
@@ -237,6 +245,7 @@ export interface ExecuteContinuationOptions {
   nativeSessionId: string;
   prompt: string;
   mode?: ContinueMode;
+  model?: string;
   sourcePath?: string;
   cwd?: string;
   handoffContext?: string;
@@ -295,7 +304,8 @@ export type CreateSessionExecutionResult =
 export interface ExecuteCreateSessionOptions {
   harnessId: string;
   prompt: string;
-  cwd: string;
+  cwd?: string;
+  defaultCwd?: string;
   model?: string;
   timeoutMs?: number;
   maxStdoutBytes?: number;
@@ -545,21 +555,28 @@ export class ClaudeCodeContinuationAdapter implements HostHarnessSessionContinua
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
     const sessionId = validateNativeSessionId(input.nativeSessionId);
     const prompt = assertPrompt(input.prompt);
+    const model = validateModelName(input.model);
     if (input.mode === 'fork') {
+      const args = ['--resume', sessionId, '--fork-session', '-p', '--output-format', 'stream-json', '--verbose'];
+      if (model) args.push('--model', model);
+      args.push('--', prompt);
       return {
         harnessId: this.harnessId,
         strategy: 'native-fork',
         executable: 'claude',
-        args: ['--resume', sessionId, '--fork-session', '-p', '--output-format', 'stream-json', '--verbose', '--', prompt],
+        args,
         prompt,
         usedHandoff: false,
       };
     }
+    const args = ['--resume', sessionId, '-p', '--output-format', 'stream-json', '--verbose'];
+    if (model) args.push('--model', model);
+    args.push('--', prompt);
     return {
       harnessId: this.harnessId,
       strategy: 'native-resume',
       executable: 'claude',
-      args: ['--resume', sessionId, '-p', '--output-format', 'stream-json', '--verbose', '--', prompt],
+      args,
       prompt,
       usedHandoff: false,
     };
@@ -714,11 +731,15 @@ export class CodexContinuationAdapter implements HostHarnessSessionContinuationA
         usedHandoff: false,
       };
     }
+    const model = validateModelName(input.model);
+    const args = ['exec', 'resume', sessionId, '--json'];
+    if (model) args.push('--model', model);
+    args.push('--', prompt);
     return {
       harnessId: this.harnessId,
       strategy: 'native-resume',
       executable: 'codex',
-      args: ['exec', 'resume', sessionId, '--json', '--', prompt],
+      args,
       prompt,
       usedHandoff: false,
     };
@@ -887,6 +908,58 @@ export class PiContinuationAdapter implements HostHarnessSessionContinuationAdap
 export interface AntigravityContinuationAdapterOptions {
   cliBrainRoots?: readonly string[];
   appBrainRoots?: readonly string[];
+  listModels?: () => Promise<HostHarnessModelOption[]>;
+}
+
+const ANTIGRAVITY_MODELS_CACHE_TTL_MS = 60_000;
+const ANTIGRAVITY_MODELS_TIMEOUT_MS = 5_000;
+
+export function sanitizeHarnessModelOptions(raw: readonly HostHarnessModelOption[]): HostHarnessModelOption[] {
+  const seen = new Set<string>();
+  const models: HostHarnessModelOption[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry.id !== 'string') continue;
+    let id: string | undefined;
+    try {
+      id = validateModelName(entry.id);
+    } catch {
+      continue;
+    }
+    if (!id || seen.has(id)) continue;
+    const rawName = typeof entry.name === 'string' ? entry.name : id;
+    const name = sanitizeSingleLine(rawName, 160) || id;
+    seen.add(id);
+    models.push({ id, name });
+  }
+  return models;
+}
+
+export function parseAgyModelsOutput(stdout: string): HostHarnessModelOption[] {
+  const parsed: HostHarnessModelOption[] = [];
+  for (const rawLine of stdout.split(/\r?\n/u)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const tabIdx = line.indexOf('\t');
+    if (tabIdx <= 0) continue;
+    const rawId = line.slice(0, tabIdx).trim();
+    const rawName = line.slice(tabIdx + 1).trim();
+    if (!rawId || !rawName) continue;
+    parsed.push({ id: rawId, name: rawName });
+  }
+  return sanitizeHarnessModelOptions(parsed);
+}
+
+async function defaultListAgyModels(): Promise<HostHarnessModelOption[]> {
+  try {
+    const result = await execFileAsync('agy', ['models'], {
+      encoding: 'utf8',
+      maxBuffer: 1024 * 1024,
+      timeout: ANTIGRAVITY_MODELS_TIMEOUT_MS,
+    });
+    return parseAgyModelsOutput(result.stdout);
+  } catch {
+    return [];
+  }
 }
 
 export type DefaultContinuationRegistryOptions =
@@ -926,7 +999,7 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
   readonly supportsResume = true;
   readonly supportsTakeover = true;
   readonly supportsFork = false;
-  readonly supportsCreate = false;
+  readonly supportsCreate = true;
   readonly supportsConcurrentContinue = true;
   readonly requiresExternalOwnerCheckWhenActive = true;
   readonly executableAliases = ['agy.real'] as const;
@@ -934,10 +1007,41 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
 
   private readonly cliBrainRoots: readonly string[];
   private readonly appBrainRoots: readonly string[];
+  private readonly listModelsFn: () => Promise<HostHarnessModelOption[]>;
+  private modelsCache?: { value: HostHarnessModelOption[]; expiresAt: number };
+  private modelsPromise?: Promise<HostHarnessModelOption[]>;
 
   constructor(options: AntigravityContinuationAdapterOptions = {}) {
     this.cliBrainRoots = options.cliBrainRoots ?? defaultAntigravityCliBrainRoots();
     this.appBrainRoots = options.appBrainRoots ?? defaultAntigravityAppBrainRoots();
+    this.listModelsFn = options.listModels ?? defaultListAgyModels;
+  }
+
+  async discoverModels(): Promise<HostHarnessModelOption[]> {
+    const now = Date.now();
+    if (this.modelsCache && this.modelsCache.expiresAt > now) {
+      return this.modelsCache.value;
+    }
+    if (this.modelsPromise) {
+      return this.modelsPromise;
+    }
+    const pending = (async () => {
+      try {
+        const raw = await this.listModelsFn();
+        const models = Array.isArray(raw) ? sanitizeHarnessModelOptions(raw) : [];
+        this.modelsCache = { value: models, expiresAt: Date.now() + ANTIGRAVITY_MODELS_CACHE_TTL_MS };
+        return models;
+      } catch {
+        this.modelsCache = { value: [], expiresAt: Date.now() + ANTIGRAVITY_MODELS_CACHE_TTL_MS };
+        return [];
+      }
+    })();
+    this.modelsPromise = pending;
+    return pending.finally(() => {
+      if (this.modelsPromise === pending) {
+        this.modelsPromise = undefined;
+      }
+    });
   }
 
   private isAppOnlySession(sourcePath?: string): boolean {
@@ -956,17 +1060,32 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
     return { resumable: true, canTakeover: true, canFork: true, canContinueWhileActive: true };
   }
 
+  buildCreateCommand(input: CreateSessionCommandInput): ContinueCommandSpec {
+    const prompt = assertPrompt(input.prompt);
+    const model = validateModelName(input.model);
+    const args = [...(model ? ['--model', model] : []), `-p=${prompt}`, '--output-format', 'json'];
+    return {
+      harnessId: this.harnessId,
+      strategy: 'native-resume',
+      executable: 'agy',
+      args,
+      prompt,
+      usedHandoff: false,
+    };
+  }
+
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec {
     const sessionId = validateNativeSessionId(input.nativeSessionId);
     const prompt = assertPrompt(input.prompt);
     const isAppOnlySession = this.isAppOnlySession(input.sourcePath);
 
     if ((input.mode === 'resume' || input.mode === 'takeover') && !isAppOnlySession) {
+      const model = validateModelName(input.model);
       return {
         harnessId: this.harnessId,
         strategy: input.sessionActive ? 'serialized-resume' : 'native-resume',
         executable: 'agy',
-        args: ['--resume', sessionId, `-p=${prompt}`, '--output-format', 'json'],
+        args: ['--resume', sessionId, ...(model ? ['--model', model] : []), `-p=${prompt}`, '--output-format', 'json'],
         prompt,
         usedHandoff: false,
       };
@@ -1517,6 +1636,7 @@ export async function executeContinuation(
         nativeSessionId,
         prompt: options.prompt,
         mode: mode === 'takeover' ? 'resume' : mode,
+        ...(options.model !== undefined ? { model: options.model } : {}),
         sessionActive,
         sourcePath: options.sourcePath,
         cwd: validatedCwd,
@@ -1748,18 +1868,30 @@ export async function executeCreateSession(
     };
   }
 
-  if (typeof options.cwd !== 'string' || CONTROL_CHAR_RE.test(options.cwd) || !options.cwd.trim()) {
-    return {
-      ok: false,
-      code: 'invalid_request',
-      status: 400,
-      message: typeof options.cwd === 'string' && CONTROL_CHAR_RE.test(options.cwd)
-        ? 'Working directory must not contain control characters'
-        : 'cwd must be a non-empty absolute directory path',
-      harnessId,
-    };
+  let rawCwd: string;
+  if (options.cwd !== undefined) {
+    if (typeof options.cwd !== 'string') {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        status: 400,
+        message: 'cwd must be a non-empty absolute directory path',
+        harnessId,
+      };
+    }
+    if (CONTROL_CHAR_RE.test(options.cwd)) {
+      return {
+        ok: false,
+        code: 'invalid_request',
+        status: 400,
+        message: 'Working directory must not contain control characters',
+        harnessId,
+      };
+    }
+    rawCwd = options.cwd.trim() || options.defaultCwd?.trim() || process.cwd();
+  } else {
+    rawCwd = options.defaultCwd?.trim() || process.cwd();
   }
-  const rawCwd = options.cwd.trim();
 
   let validatedCwd: string | undefined;
   try {

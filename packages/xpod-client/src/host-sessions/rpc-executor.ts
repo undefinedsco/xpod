@@ -46,6 +46,7 @@ export interface HostRpcExecutorOptions {
   continuationRegistry?: HostHarnessContinuationRegistry;
   queue?: PerSessionContinuationQueue;
   homeDir?: string;
+  cwd?: string;
   allowedSessionRoots?: readonly string[];
   runner?: ContinueCommandRunner;
   timeoutMs?: number;
@@ -121,6 +122,7 @@ export async function executeHostRpc(
         nativeSessionId,
         prompt,
         mode,
+        ...(typeof payload.model === 'string' ? { model: payload.model } : {}),
         sourcePath: typeof payload.sourcePath === 'string' ? payload.sourcePath : undefined,
         cwd: typeof payload.cwd === 'string' ? payload.cwd : undefined,
         handoffContext: typeof payload.handoffContext === 'string' ? payload.handoffContext : undefined,
@@ -167,12 +169,19 @@ export async function executeHostRpc(
     if (op === 'start') {
       const harnessId = typeof payload.harnessId === 'string' ? payload.harnessId.trim() : '';
       const prompt = typeof payload.prompt === 'string' ? payload.prompt : '';
-      const cwd = typeof payload.cwd === 'string' ? payload.cwd : '';
-      const model = typeof payload.model === 'string' ? payload.model : undefined;
-      if (!harnessId || !prompt.trim() || !cwd.trim()) {
+      const hasCwd = payload.cwd !== undefined;
+      if (hasCwd && typeof payload.cwd !== 'string') {
         return {
           ok: false,
-          error: { code: 'invalid_request', message: 'harnessId, cwd, and prompt are required' },
+          error: { code: 'invalid_request', message: 'cwd must be a string' },
+        };
+      }
+      const cwd = typeof payload.cwd === 'string' ? payload.cwd : undefined;
+      const model = typeof payload.model === 'string' ? payload.model : undefined;
+      if (!harnessId || !prompt.trim()) {
+        return {
+          ok: false,
+          error: { code: 'invalid_request', message: 'harnessId and prompt are required' },
         };
       }
       const allowedSessionRoots = options.allowedSessionRoots ?? defaultPiSessionRoots();
@@ -182,7 +191,8 @@ export async function executeHostRpc(
       const execResult = await executeCreateSession({
         harnessId,
         prompt,
-        cwd,
+        ...(cwd !== undefined ? { cwd } : {}),
+        defaultCwd: options.cwd ?? process.cwd(),
         ...(model !== undefined ? { model } : {}),
         timeoutMs: options.timeoutMs,
         registry,
