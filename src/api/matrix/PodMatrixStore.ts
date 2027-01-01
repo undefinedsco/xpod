@@ -2041,9 +2041,9 @@ export class PodMatrixStore {
       throw new MatrixError(409,'M_CONFLICT','Execution is terminal or its retry budget is exhausted');
     }
     const run = await this.materializeRun(db,roomId,job,context,'running',undefined,undefined,grant.workspace);
-    return {content:typeof event.content.body==='string' ? event.content.body : '', thread:job.thread,
+    return {content:typeof event.content.body==='string' ? event.content.body : '', senderWebId:event.senderWebId, thread:job.thread,
       triggerMessage:job.triggerMessage, agent:job.agent, workspace:grant.workspace, run,
-      history:events.filter(e=>e.type==='m.room.message').slice(-50).map(e=>({role:e.role,body:e.content.body,eventId:e.eventId}))};
+      history:events.filter(e=>e.type==='m.room.message').slice(-50).map(e=>({role:e.role,body:e.content.body,eventId:e.eventId,senderWebId:e.senderWebId}))};
   }
 
   public async commitResult(roomId: string, job: SharedWakeAgentJob,

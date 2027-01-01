@@ -2,7 +2,7 @@
 
 > 状态：设计定稿 & 后端/前端首期实现（Branch: `feat/group-chat-verify-and-invite`）
 
-> **2027-01-01 更新**：群里的 AI 目前不会回话。§8 里的“SuperAgent 唤醒回复”由测试脚本代为领取和回复，没有真实的运行程序。唤醒与“携带助手”的后续设计见 [`group-ai-wake.md`](group-ai-wake.md)，LinX 暂时不提供这个入口。
+> **2027-01-01 更新**：携带 SuperAgent 的规则改以 [`group-ai-wake.md`](group-ai-wake.md) 为准：由成员自己声明，默认只有本人能叫醒，链接允许即可生效，不再记为 `pending_acl`。§8 里的“SuperAgent 唤醒回复”当时由测试脚本代为领取和回复。
 
 ## 1. 产品原则与成员边界
 

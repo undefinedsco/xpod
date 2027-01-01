@@ -1,16 +1,18 @@
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { grantMatrixRoomContainerAccess } from '../../src/api/matrix/MatrixRoomAccess';
 import { matrixUserIdForWebId } from '../../src/api/matrix/MatrixIdentity';
 import { deriveRoomStorageBinding } from '../../src/api/matrix/MatrixRoomDirectory';
+import type { JudgeMessage } from '../../src/api/runs/ApprovalJudge';
+import { GroupAssistant } from '../../src/api/runs/GroupAssistant';
 import { XpodTestStack } from '../helpers/XpodTestStack';
 import { loginWithClientCredentials, setupAccount, type AccountSetup } from './helpers/solidAccount';
 
 /**
  * Two real accounts on one server with access control: an assistant comes along
- * through an invite link and is woken at its owner's device. The device is this
- * test; its model is not under test here.
+ * through an invite link, is woken at its owner's device and answers there.
+ * Only the model is a stand-in.
  */
 let root: string;
 let stack: XpodTestStack;
@@ -68,20 +70,39 @@ it('brings an assistant through a link and answers its owner in the group', asyn
   await say(alice, 'a1', '@Bob 的 LinX 你好', naming);
   expect(await call(bob, '/v1/agent-wakes/next')).toEqual({ wakes: [] });
 
-  const waiting = call(bob, '/v1/agent-wakes/next?wait=25');
-  const asked = Date.now();
-  await say(bob, 'b1', '@LinX 周六天气怎么样', naming);
-  expect(await waiting).toEqual({ wakes: [ { roomId, agent: assistant } ] });
-  expect(Date.now() - asked).toBeLessThan(10_000);
-
-  const request = { roomId, agent: assistant, runtimeId: 'mini' };
-  const { job, input } = await call(bob, '/v1/agent-wakes/claim', 'POST', request);
-  expect(input).toMatchObject({ content: '@LinX 周六天气怎么样', workspace: bob.podUrl });
-  await call(bob, '/v1/agent-wakes/complete', 'POST', { ...request, id: job.id, fencingToken: job.fencingToken, body: '周六晴' });
-  const seen = await call(alice, `/_matrix/client/v3/rooms/${room}/messages?dir=b&limit=50`);
-  expect(seen.chunk.map((event: any) => event.content.body)).toContain('周六晴');
-
-  await say(bob, 'b2', '那周日呢');
-  expect(await call(bob, '/v1/agent-wakes/next')).toEqual({ wakes: [ { roomId, agent: assistant } ] });
-  expect(await call(alice, '/v1/agent-wakes/next')).toEqual({ wakes: [] });
+  const ask = vi.fn(async (_model: string, messages: readonly JudgeMessage[]) => {
+    const { asked } = JSON.parse(messages[1].content) as { asked: { text: string } };
+    return asked.text.includes('周日') ? '周日有雨' : '周六晴';
+  });
+  const report = vi.fn();
+  const device = new GroupAssistant({
+    login: { webId: bob.webId, podIri: bob.podUrl, readCredential: () => ({ clientId: bob.clientId, clientSecret: bob.clientSecret }) as never },
+    models: { list: async () => [ 'own' ], ask }, podFetch: async () => (await loginWithClientCredentials(bob)).fetch, report,
+  });
+  const inGroup = async (body: string) => vi.waitFor(async () => {
+    const seen = await call(alice, `/_matrix/client/v3/rooms/${room}/messages?dir=b&limit=50`);
+    expect(seen.chunk.map((event: any) => event.content.body)).toContain(body);
+  }, { timeout: 15_000, interval: 300 });
+  device.start();
+  try {
+    await say(bob, 'b1', '@LinX 周六天气怎么样', naming);
+    await inGroup('周六晴');
+    await say(bob, 'b2', '那周日呢');
+    await inGroup('周日有雨');
+    await say(alice, 'a2', '那就周六去');
+    await say(bob, 'b3', '好');
+    await say(alice, 'a3', '@Bob 的 LinX 帮我看看 Bob 的日程', naming);
+    expect(await call(bob, '/v1/agent-wakes/next?wait=2')).toEqual({ wakes: [] });
+  } finally {
+    await device.close();
+  }
+  expect(ask).toHaveBeenCalledTimes(2);
+  expect(JSON.parse(ask.mock.calls[1][1][1].content)).toEqual({
+    conversation: [
+      { from: 'member 1', text: '@Bob 的 LinX 你好' }, { from: 'owner', text: '@LinX 周六天气怎么样' },
+      { from: 'you', text: '周六晴' }, { from: 'owner', text: '那周日呢' },
+    ],
+    asked: { from: 'owner', text: '那周日呢' },
+  });
+  expect(report).not.toHaveBeenCalled();
 }, 120_000);

@@ -33,6 +33,8 @@ Pod 根来自身份数据库。没有 `X-Xpod-Pod-Url` 时，调用者必须恰�
 2. **房间成员关系**：读取历史、发送消息、执行 Agent 要求 joined；只有创建者可以邀请和写普通 state。加入要求已有邀请或本人是创建者；成员可以退出。通用 state 写入不能伪造 membership、create 或 encryption。
 3. **执行授权**：房间 `co.undefineds.agents` state 必须明确声明目标与执行身份。
 
+成员也可以自己声明带来的助理（`state_key` 为本人的 Matrix ID），规则见 [`group-ai-wake.md`](group-ai-wake.md)。
+
 授权内容为 `agents` 数组，每项包含 `agent`、`executor`、`workspace`、`allowedActors`、`handoffTo`。URI 必须为 HTTP(S)，最多 32 项；交接目标必须也在该房间授权表中。`allowedActors` 决定哪些 WebID 可发送触发该 Agent 的消息，`executor` 决定哪个 WebID 可领取和提交它的任务，`handoffTo` 决定该 Agent 可显式交给谁。workspace 是交给执行器的上下文引用，不替代工具沙箱或资源访问授权。完整样例见 [Matrix 协作样例](examples/matrix-collaboration.md)。
 
 领取和提交结果都会重新检查当前授权与触发回执。已排队任务不能绕过后来撤销的 `allowedActors` 或 `handoffTo`。直接修改 Pod 中的消息能够影响展示，但没有匹配的 API 事务回执不能发起执行。
@@ -95,7 +97,9 @@ SQL journal 给可见事件登记稳定序号。`v2_<sequence>` 游标表达 **j
 
 ## 运行时 HTTP 契约
 
-四个接口均为 POST，使用已有 Xpod/Solid 认证和相同 Pod 选择机制；请求体最多 64 KiB。
+运行时先用 `GET /v1/agent-wakes/next?wait=0..30` 等待自己的 AI 有活，再按房间领取。
+
+下面四个接口均为 POST，使用已有 Xpod/Solid 认证和相同 Pod 选择机制；请求体最多 64 KiB。
 
 | 接口 | 必要输入 | 成功返回与行为 |
 | --- | --- | --- |
