@@ -87,13 +87,16 @@ describe('host harness secret redaction & truncation', () => {
     expect(redactSecrets(redacted)).toBe(redacted);
   });
 
-  it.each([ 'max_tokens: 2000', 'token: string;', 'echo $GITHUB_TOKEN', 'TOKEN=$CI_TOKEN', 'npm install jsdom', 'Basic setup of the tokenizer' ])(
-    'keeps %s', text => expect(redactSecrets(text)).toBe(text));
+  it('keeps what only looks like one', () => {
+    for (const text of ['max_tokens: 2000', 'token: string;', 'echo $GITHUB_TOKEN', 'TOKEN=$CI_TOKEN', 'npm install jsdom', 'Basic setup of the tokenizer']) {
+      expect(redactSecrets(text)).toBe(text);
+    }
+  });
 
   it('stays fast on one long line', () => {
     const started = performance.now();
     redactSecrets('a'.repeat(200_000) + ' ' + 'token'.repeat(40_000));
-    expect(performance.now() - started).toBeLessThan(1_000);
+    expect(performance.now() - started < 1_000).toBe(true);
   });
 
   it('redacts bearer tokens, api keys, github tokens, slack tokens, PEM blocks, and query secrets', () => {

@@ -1,6 +1,6 @@
 # 判断材料与判例
 
-> 状态：**设计已获用户同意（2026-12-31）。第 6 节第 1 步的“判断前存材料”已实现，其余尚未实现。** 各步合入前，运行时仍按 [`worker-workspace-and-permissions.md`](worker-workspace-and-permissions.md) §3 执行。
+> 状态：**设计已获用户同意（2026-12-31）。第 6 节第 1 步已实现（xpod 存材料，LinX 显示材料、记原因和改判），其余尚未实现。** 各步合入前，运行时仍按 [`worker-workspace-and-permissions.md`](worker-workspace-and-permissions.md) §3 执行。
 > 范围：所有“停下来问”的请求由谁定、凭什么定、定完留下什么。worker 和云端任务相同；和助理聊天时怎么用还在讨论，不在本文。
 > 与 [`autonomy-approval-and-decision-model.md`](autonomy-approval-and-decision-model.md) 或 LinX 文档冲突时，以本文为准。
 
