@@ -8,7 +8,6 @@ import {
   contactResource,
   messageResource,
   sessionResource,
-  superAgentBindingResource,
   threadResource,
 } from '@undefineds.co/models';
 import { and, drizzle, eq } from '@undefineds.co/drizzle-solid';
@@ -51,7 +50,6 @@ const schema = {
   thread: threadResource,
   message: messageResource,
   session: sessionResource,
-  superAgentBinding: superAgentBindingResource,
 };
 
 export type HostSessionStatus = 'active' | 'waiting_input' | 'completed';
