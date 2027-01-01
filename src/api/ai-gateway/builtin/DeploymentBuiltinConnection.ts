@@ -33,7 +33,7 @@ export const DEPLOYMENT_BUILTIN_DECISION_MODEL_ID = 'linx-decision' as const;
 export const DEPLOYMENT_BUILTIN_STT_MODEL_ID = 'linx-stt' as const;
 /** The platform free default text-to-speech model id when TTS upstream is configured. */
 export const DEPLOYMENT_BUILTIN_TTS_MODEL_ID = 'linx-tts' as const;
-const DEFAULT_UPSTREAM_DECISION_MODEL = 'decision-model-stable';
+const DEFAULT_UPSTREAM_DECISION_MODEL = 'decision-model';
 const DEFAULT_UPSTREAM_STT_OPENAI_MODEL = 'whisper-large-v3-turbo';
 const DEFAULT_UPSTREAM_STT_DASHSCOPE_MODEL = 'qwen3-asr-flash';
 const DEFAULT_UPSTREAM_TTS_OPENAI_MODEL = 'gpt-4o-mini-tts';
@@ -113,7 +113,7 @@ export function resolveDeploymentBuiltinConfig(
  *
  * Enabled when:
  * 1. `DEFAULT_DECISION_API_BASE` is set (key: `DEFAULT_DECISION_API_KEY || DEFAULT_API_KEY`;
- *    upstream model: `DEFAULT_DECISION_MODEL || modelMap['linx-decision'] || 'decision-model-stable'`), OR
+ *    upstream model: `DEFAULT_DECISION_MODEL || modelMap['linx-decision'] || 'decision-model'`), OR
  * 2. `DEFAULT_API_BASE` + `DEFAULT_API_KEY` are set and `DEFAULT_API_MODEL_MAP` explicitly maps
  *    `'linx-decision'`.
  *

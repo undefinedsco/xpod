@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   createApprovalJudge, JudgeModelError, judgeMessages, parseJudgeOpinion,
-  type DecisionJudgeModels, type JudgeModels, type JudgeOpinion, type JudgeResult,
+  type DecisionJudgeModels, type JudgeDecisionResponse, type JudgeModels, type JudgeOpinion, type JudgeResult,
 } from '../../src/api/runs/ApprovalJudge';
 import type { ApprovalDetail } from '../../src/api/runs/ApprovalRequestDetail';
 import { buildDecisionMaterial } from '../../src/api/runs/DecisionMaterial';
@@ -132,22 +132,23 @@ describe('the owner\'s models', () => {
     expect(urls).toEqual(['https://pod.example/v1/models']);
   });
 
-  it('start with the assistant\'s model as a chat substitute only when no decision model exists', async () => {
+  it('start with the assistant\'s model when there is no decision model, and keep the others as spares', async () => {
     const urls: string[] = [];
     const list = decisionModels(url => { urls.push(url); return Response.json({ data: [ { id: 'a' }, { id: 'b' }, { id: 'a' } ] }); });
-    expect(await list.list(signal())).toEqual([ { model: 'b', kind: 'chat' } ]);
+    expect(await list.list(signal())).toEqual([ { model: 'b', kind: 'chat' }, { model: 'a', kind: 'chat' } ]);
     expect(urls).toEqual([ 'https://pod.example/v1/models' ]);
   });
 
-  it('prioritizes explicit BYOK decisionModel > linx-decision > other BYOK decision models > explicit assistantModel', async () => {
+  it('ask the chosen decision model, the one of the platform and the others, and chat models after them', async () => {
     const m = createDecisionJudgeModels({
       login,
       decisionModel: async () => 'decision-byok',
       assistantModel: async () => 'my-chat',
       fetch: (async () => Response.json({
         data: [
+          { id: 'spare', owned_by: 'openai', protocols: ['chatCompletions'] },
           { id: 'my-chat', owned_by: 'openai', protocols: ['chatCompletions'] },
-          { id: 'other-dec', owned_by: 'openai', protocols: ['decisions'] },
+          { id: 'both', owned_by: 'openai', protocols: ['chatCompletions', 'decisions'] },
           { id: 'linx-decision', owned_by: 'xpod-builtin', protocols: ['decisions'], capabilities: { decision: true } },
           { id: 'decision-byok', owned_by: 'bailian', protocols: ['decisions'], xpod_route_id: 'bailian/decision-byok' },
         ],
@@ -156,40 +157,56 @@ describe('the owner\'s models', () => {
     expect(await m.list(signal())).toEqual([
       { model: 'bailian/decision-byok', kind: 'decision' },
       { model: 'linx-decision', kind: 'decision' },
-      { model: 'other-dec', kind: 'decision' },
+      { model: 'both', kind: 'decision' },
+      { model: 'my-chat', kind: 'chat' },
+      { model: 'spare', kind: 'chat' },
+      { model: 'both', kind: 'chat' },
     ]);
   });
 
-  it('fails closed instead of substituting an arbitrary chat model when no decision or assistant model exists', async () => {
-    const list = decisionModels(() => Response.json({ data: [ { id: 'a' } ] }), async () => { throw new Error('offline'); });
-    await expect(list.list(signal())).rejects.toMatchObject({ problem: 'unreachable' });
+  it('are asked for a decision in the OpenAI format', async () => {
+    const sent: unknown[] = [];
+    const m = createDecisionJudgeModels({
+      login, assistantModel: async () => undefined,
+      fetch: (async (_url, init) => {
+        sent.push(JSON.parse(String(init?.body)));
+        return Response.json({ answers: [ { type: 'predicate', name: 'escalate', probability: 0.1 } ] });
+      }) as typeof fetch,
+    });
+    const answered = await m.decide!('linx-decision', { input: { goal: 'g' }, questions: [ { id: 'escalate', type: 'predicate', instructions: 'Ask?' } ] }, signal());
+    expect(sent).toEqual([ { model: 'linx-decision', input: '{"goal":"g"}', questions: [ { type: 'predicate', name: 'escalate', instructions: 'Ask?' } ] } ]);
+    expect(answered.answers).toEqual([ { id: 'escalate', type: 'predicate', probability: 0.1 } ]);
   });
 
-  it('judges via one parallel /v1/decisions call with zero chat calls and lowers confidence for lasting kinds', async () => {
-    const ask = vi.fn<Parameters<DecisionJudgeModels['ask']>, ReturnType<DecisionJudgeModels['ask']>>();
-    const decide = vi.fn<Parameters<NonNullable<DecisionJudgeModels['decide']>>, ReturnType<NonNullable<DecisionJudgeModels['decide']>>>().mockResolvedValueOnce({
-      answers: [
-        { id: 'kind', type: 'choice', answer: 'delete', probabilities: { delete: 0.9 }, confidence: 0.9 },
-        { id: 'lean', type: 'choice', answer: 'approved', probabilities: { approved: 0.95, rejected: 0.05 }, confidence: 0.95 },
-        { id: 'escalate', type: 'noul', answer: false, probability: 0.1, confidence: 0.9 },
-      ],
-    });
-    const judge = createApprovalJudge({
-      models: {
-        list: async () => [{ model: 'linx-decision', kind: 'decision' }],
-        ask,
-        decide,
-      },
-    });
-    const result = await judge.judge({ goal: '清理临时文件', material }, signal(), vi.fn());
+  const decided = (escalate: number): JudgeDecisionResponse => ({ answers: [
+    { id: 'kind', type: 'choice', choice: 'delete', probabilities: [], confidence: 0.9 },
+    { id: 'lean', type: 'choice', choice: 'approved', probabilities: [], confidence: 0.95 },
+    { id: 'escalate', type: 'predicate', probability: escalate },
+  ] });
+  function judging(decide: NonNullable<DecisionJudgeModels['decide']>, ask: JudgeModels['ask']) {
+    return createApprovalJudge({ models: {
+      list: async () => [ { model: 'linx-decision', kind: 'decision' }, { model: 'my-chat', kind: 'chat' } ], ask, decide,
+    } }).judge({ goal: '清理临时文件', material }, signal(), vi.fn());
+  }
+
+  it('let a sure decision model judge alone, less sure of what lasts', async () => {
+    const ask = vi.fn<Parameters<JudgeModels['ask']>, ReturnType<JudgeModels['ask']>>();
+    const decide = vi.fn<Parameters<NonNullable<DecisionJudgeModels['decide']>>, ReturnType<NonNullable<DecisionJudgeModels['decide']>>>().mockResolvedValue(decided(0.1));
+    const result = await judging(decide, ask);
     expect(ask).not.toHaveBeenCalled();
-    expect(decide).toHaveBeenCalledTimes(1);
-    expect(decide.mock.calls[0][1].questions.map((q) => q.id)).toEqual(['kind', 'lean', 'escalate']);
-    expect(result.substitute).toBe(false);
-    expect(result.model).toBe('linx-decision');
-    expect(result.opinion.kind).toBe('delete');
-    expect(result.opinion.lean).toBe('approved');
-    expect(result.opinion.confidence).toBe('medium');
+    expect(decide.mock.calls[0][1].questions.map((q) => q.id)).toEqual([ 'kind', 'lean', 'escalate' ]);
+    expect(result).toMatchObject({ model: 'linx-decision', substitute: false, opinion: { kind: 'delete', lean: 'approved', confidence: 'medium' } });
+  });
+
+  it('let a chat model think it over when the decision model is unsure or does not answer', async () => {
+    const ask = async () => answer();
+    expect(await judging(async () => decided(0.9), ask)).toMatchObject({ model: 'my-chat', substitute: true });
+    expect(await judging(async () => { throw new JudgeModelError('unreachable'); }, ask)).toMatchObject({ model: 'my-chat', substitute: true });
+  });
+
+  it('ask the owner when the decision model is unsure and no chat model answers', async () => {
+    const result = await judging(async () => decided(0.9), async () => { throw new JudgeModelError('quota'); });
+    expect(result).toMatchObject({ model: 'linx-decision', opinion: { confidence: 'low' } });
   });
 
   it('never falls through to chat ask when a decision candidate lacks decide()', async () => {

@@ -1,80 +1,92 @@
+/** `decisions` is the OpenAI format, `systemone` the one of Jev and Bailian. */
 export type DecisionWireFormat = 'decisions' | 'systemone';
 
-export type DecisionQuestionType = 'noul' | 'choice' | 'score';
-
-export interface DecisionNoulQuestion {
+export interface DecisionPredicateQuestion {
   id: string;
-  type: 'noul';
+  type: 'predicate';
   instructions: string;
-  criteria?: {
-    yes?: string;
-    no?: string;
-  };
+  /** What yes and no mean here. */
+  criteria?: { yes?: string; no?: string };
+}
+
+export interface DecisionChoice {
+  value: string | boolean;
+  description?: string;
 }
 
 export interface DecisionChoiceQuestion {
   id: string;
   type: 'choice';
   instructions: string;
-  options: string[];
-  criteria?: Record<string, string>;
+  choices: DecisionChoice[];
+}
+
+export interface DecisionLevel {
+  label: string;
+  description?: string;
 }
 
 export interface DecisionScoreQuestion {
   id: string;
   type: 'score';
   instructions: string;
-  min?: number;
-  max?: number;
-  levels?: number;
-  criteria?: string[] | Record<string, string>;
+  /** Lowest first. */
+  levels: DecisionLevel[];
 }
 
 export type DecisionQuestion =
-  | DecisionNoulQuestion
+  | DecisionPredicateQuestion
   | DecisionChoiceQuestion
   | DecisionScoreQuestion;
 
 export interface DecisionRequest {
   model: string;
+  /** Text, messages in the OpenAI format, or structured evidence of an internal caller. */
   input: unknown;
   questions: DecisionQuestion[];
   metadata?: Record<string, unknown>;
   explicitCredentialId?: string;
 }
 
-export interface DecisionNoulAnswer {
+export interface DecisionPredicateAnswer {
   id: string;
-  type: 'noul';
-  answer: boolean;
+  type: 'predicate';
+  /** That the answer is yes. */
   probability: number;
-  confidence: number;
 }
 
 export interface DecisionChoiceAnswer {
   id: string;
   type: 'choice';
-  answer: string;
-  probabilities: Record<string, number>;
+  choice: string | boolean;
+  probabilities: Array<{ value: string | boolean; probability: number }>;
   confidence: number;
 }
 
 export interface DecisionScoreAnswer {
   id: string;
   type: 'score';
-  answer: number;
-  probabilities: Record<string, number>;
+  /** The index of the level, weighted by probability. */
+  score: number;
+  probabilities: Array<{ value: number; label: string; probability: number }>;
   confidence: number;
 }
 
+/** The model would not answer this question. */
+export interface DecisionRefusal {
+  id: string;
+  type: 'refusal';
+}
+
 export type DecisionAnswer =
-  | DecisionNoulAnswer
+  | DecisionPredicateAnswer
   | DecisionChoiceAnswer
-  | DecisionScoreAnswer;
+  | DecisionScoreAnswer
+  | DecisionRefusal;
 
 export interface DecisionUsage {
   input_tokens: number;
-  output_tokens: 0;
+  output_tokens: number;
   total_tokens: number;
 }
 
