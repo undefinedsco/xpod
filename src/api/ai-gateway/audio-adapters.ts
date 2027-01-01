@@ -690,10 +690,19 @@ function extractDashScopeTranscriptionText(rawBytes: Uint8Array, providerId: str
   });
 }
 
+const AUDIO_MIME_TYPE_ALIASES: Readonly<Record<string, string>> = {
+  'audio/x-wav': 'audio/wav',
+  'audio/wave': 'audio/wav',
+  'audio/vnd.wave': 'audio/wav',
+  'audio/mp3': 'audio/mpeg',
+  'audio/x-mpeg': 'audio/mpeg',
+  'audio/x-m4a': 'audio/mp4',
+};
+
 function resolveAudioInputMimeType(rawType: string, filename: string): string {
   const mediaType = rawType.split(';', 1)[0]!.trim().toLowerCase();
   if (mediaType && mediaType !== 'application/octet-stream' && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/u.test(mediaType)) {
-    return mediaType;
+    return AUDIO_MIME_TYPE_ALIASES[mediaType] ?? mediaType;
   }
   const ext = extractExtension(filename);
   return (ext && EXTENSION_MIME_TYPES[ext]) || 'audio/wav';

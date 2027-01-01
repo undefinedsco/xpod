@@ -307,6 +307,37 @@ describe('DashScopeAudioUpstreamAdapter STT (qwen3-asr-flash)', () => {
     expect(JSON.parse(new TextDecoder().decode(emptyResult.body))).toEqual({ text: '' });
   });
 
+  it('normalizes non-canonical audio MIME aliases (e.g. Bun audio/x-wav) for DashScope STT', async () => {
+    const adapter = new DashScopeAudioUpstreamAdapter();
+    const audio = wavBytes();
+    const expectedB64 = Buffer.from(audio).toString('base64');
+    const cases: Array<[string, string, string]> = [
+      ['audio/x-wav', 'clip.wav', 'audio/wav'],
+      ['audio/wave', 'clip.wav', 'audio/wav'],
+      ['audio/vnd.wave', 'clip.wav', 'audio/wav'],
+      ['audio/mp3', 'clip.mp3', 'audio/mpeg'],
+      ['audio/x-mpeg', 'clip.mp3', 'audio/mpeg'],
+      ['audio/x-m4a', 'clip.m4a', 'audio/mp4'],
+    ];
+    for (const [rawType, filename, canonicalType] of cases) {
+      const http = vi.fn(async (req) => {
+        expect(JSON.parse(String(req.body)).messages[0].content[0].input_audio.data)
+          .toBe(`data:${canonicalType};base64,${expectedB64}`);
+        return Response.json({ choices: [{ message: { content: 'ok' } }] });
+      });
+      const result = await adapter.transcribe({
+        apiBase: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        apiKey: SYNTHETIC_KEY,
+        model: 'qwen3-asr-flash',
+        providerId: 'bailian',
+        file: new File([audio], filename, { type: rawType }),
+        fields: [],
+      }, http);
+      expect(result.status).toBe(200);
+      expect(http).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it('rejects oversized uploads with 413 and redacts API keys on error responses', async () => {
     const adapter = new DashScopeAudioUpstreamAdapter();
     const oversized = {
