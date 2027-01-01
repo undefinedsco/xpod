@@ -3,13 +3,14 @@ import path from 'node:path';
 import { credentialResource } from '@undefineds.co/models';
 import type { Page, Request, Response } from '@playwright/test';
 import type { AiConnectionsProvider, CreateApiKeyCredentialInput } from '@undefineds.co/ai-connections/client';
-import { CHAT_ACCEPTANCE_MAX_OUTPUT_TOKENS, chatCompletionBodyMatches } from './chat-acceptance';
+import { CHAT_ACCEPTANCE_MAX_OUTPUT_TOKENS, chatCompletionMismatch, type ChatMismatch } from './chat-acceptance';
 import type { MountedPodPermissionPhase } from './packaged-desktop-permissions';
 
 /** Closed boundary names are the only operation detail published by CI. */
 export type PackagedOperationCondition = 'provider-identity' | 'provider-collection'
   | 'provider-create' | 'provider-confirm' | 'provider-publication' | 'provider-cleanup'
-  | 'key-dialog' | 'key-cleanup' | 'held-credential' | 'first-chat';
+  | 'key-dialog' | 'key-cleanup' | 'held-credential' | 'first-chat'
+  | 'first-chat:status' | 'first-chat:dispatch-count' | `first-chat:${ChatMismatch}`;
 
 export class PackagedOperationError extends Error {
   override readonly cause: unknown;
@@ -329,8 +330,10 @@ export async function acceptMountedFirstChat(page: Page, input: {
         signal: AbortSignal.timeout(90_000) });
       return { status: response.status, body: await response.json() as unknown };
     }, { ...input, endpoint, maxOutputTokens: CHAT_ACCEPTANCE_MAX_OUTPUT_TOKENS });
-    if (result.status !== 200 || !chatCompletionBodyMatches(result.body, input.marker) || dispatches !== 1) {
-      throw new Error('Actual Chat status, body or first-dispatch count failed');
+    const mismatch = chatCompletionMismatch(result.body, input.marker);
+    const failed = result.status !== 200 ? 'status' : mismatch ?? (dispatches !== 1 ? 'dispatch-count' : undefined);
+    if (failed) {
+      throw new PackagedOperationError(`first-chat:${failed}`, new Error(`Actual Chat failed: HTTP ${result.status}, ${dispatches} dispatches`));
     }
     return { status: 200, bodyMatches: true, dispatches: 1 };
   } finally { page.off('request', observe); }

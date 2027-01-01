@@ -3,7 +3,7 @@ import { ChatCompletionsFrontend } from '../../src/api/ai-gateway/protocol/ChatC
 import { ResponsesFrontend } from '../../src/api/ai-gateway/protocol/ResponsesFrontend';
 import { MessagesFrontend } from '../../src/api/ai-gateway/protocol/MessagesFrontend';
 import type { GatewayEvent, GatewayProtocolFrontend } from '../../src/api/ai-gateway/types';
-import { CHAT_ACCEPTANCE_MAX_OUTPUT_TOKENS, chatCompletionBodyMatches, streamedChatBodyMatches } from '../../scripts/helpers/chat-acceptance';
+import { CHAT_ACCEPTANCE_MAX_OUTPUT_TOKENS, chatCompletionBodyMatches, chatCompletionMismatch, streamedChatBodyMatches } from '../../scripts/helpers/chat-acceptance';
 
 const marker = 'XPOD_OK';
 const protocols: GatewayProtocolFrontend[] = [new ChatCompletionsFrontend(), new ResponsesFrontend(), new MessagesFrontend()];
@@ -21,6 +21,15 @@ it('requires a completed JSON assistant response, not reasoning or a truncated a
   for (const value of [body(marker, 'length'), body(null, 'stop'), body('other', 'stop'), {}, { error: marker }]) {
     expect(chatCompletionBodyMatches(value, marker)).toBe(false);
   }
+});
+it('says why an answer was not accepted, without repeating it', () => {
+  const answer = (content: unknown, finish_reason = 'stop') => chatCompletionMismatch({ choices: [{ message: { content }, finish_reason }] }, marker);
+  expect(answer(` ${marker}\n`)).toBeUndefined();
+  expect(answer(`Sure: ${marker}`)).toBe('extra-words');
+  expect(answer('something else')).toBe('other-answer');
+  expect(answer('')).toBe('no-answer');
+  expect(answer(marker, 'length')).toBe('unfinished');
+  expect(chatCompletionMismatch({ error: marker }, marker)).toBe('error-body');
 });
 it.each(protocols)('checks actual $protocol serializer output without accepting reasoning or incomplete streams', frontend => {
   const started: GatewayEvent = { type: 'response.started', id: 'acceptance' };
