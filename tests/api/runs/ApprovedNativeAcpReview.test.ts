@@ -2,8 +2,8 @@ import { chmod, mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from
 import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  loadApprovedNativeAcpReview, loginApprovedNativeAcp, NATIVE_ACP_REVIEW_FILENAME, readNativeAcpReviewDocument,
-  writeNativeAcpReviewDocument, type NativeAcpReviewDocument,
+  approvedModelsForExecutor, loadApprovedNativeAcpReview, loginApprovedNativeAcp, NATIVE_ACP_REVIEW_FILENAME,
+  readNativeAcpReviewDocument, writeNativeAcpReviewDocument, type NativeAcpReviewDocument,
 } from '../../../src/api/runs/ApprovedNativeAcpReview';
 import { nativeAcpDeviceStorageRoot, nativeAcpScopeStorageDirectory } from '../../../src/api/runs/InstalledAcpDevices';
 import { LocalStorageLock } from '../../../src/api/runs/PiDurableStorageLock';
@@ -371,6 +371,75 @@ describe.skipIf(process.platform === 'win32')('approved native ACP installation 
     await expect(load({ ...codex, extra: true })).rejects.toThrow('unknown field');
     await expect(load({ ...codex, cli: { ...codex.cli, extra: true } })).rejects.toThrow('unknown field');
     await expect(load({ ...codex, cli: undefined })).rejects.toThrow('Invalid native ACP');
+  }));
+
+  it('deduplicates and orders approved models with model before models', () => {
+    expect(approvedModelsForExecutor({})).toEqual([]);
+    expect(approvedModelsForExecutor({ model: 'gpt-6.3-astra' })).toEqual([ 'gpt-6.3-astra' ]);
+    expect(approvedModelsForExecutor({ models: [ 'gpt-6.3-astra', 'gpt-6.1-terra' ] }))
+      .toEqual([ 'gpt-6.3-astra', 'gpt-6.1-terra' ]);
+    expect(approvedModelsForExecutor({
+      model: 'gpt-6.3-astra',
+      models: [ 'gpt-6.1-terra', 'gpt-6.3-astra', '  gpt-6.1-terra  ', 'gpt-6.2-sol' ],
+    })).toEqual([ 'gpt-6.3-astra', 'gpt-6.1-terra', 'gpt-6.2-sol' ]);
+    expect(approvedModelsForExecutor({ model: '   ', models: [ '', 'gemini-helium-medium' ] }))
+      .toEqual([ 'gemini-helium-medium' ]);
+  });
+
+  it('accepts multi-model declarations on codex, agy, dsh and claude and rejects invalid models lists', () => withReview(async f => {
+    const root = path.dirname(f.filename);
+    const base = path.dirname(f.directory);
+    const node = path.join(base, 'node');
+    const codexCli = path.join(base, 'codex');
+    const codexEntry = path.join(base, 'app', 'node_modules', '@agentclientprotocol', 'codex-acp', 'dist', 'index.js');
+    const dshEntry = path.join(base, 'app', 'node_modules', '@deepseek-ai', 'dsh', 'lib', 'bin.js');
+    const claudeAdapter = path.join(base, 'claude-agent-acp');
+    const claudeCli = path.join(base, 'claude');
+    await mkdir(path.dirname(codexEntry), { recursive: true });
+    await mkdir(path.dirname(dshEntry), { recursive: true });
+    for (const file of [ node, codexCli, codexEntry, dshEntry, claudeAdapter, claudeCli ]) {
+      await writeFile(file, '', { mode: 0o700 });
+    }
+    const pin = (executable: string) => ({ executable, sha256: 'd'.repeat(64) });
+    const codex = {
+      id: 'codex' as const, version: '1.0.0', node: pin(node), entry: pin(codexEntry), cli: pin(codexCli),
+      models: [ 'gpt-6.3-astra', 'gpt-6.1-terra' ],
+    };
+    const agy = { ...f.document.executors[0], model: 'gemini-helium-medium' };
+    const dsh = {
+      id: 'dsh' as const, version: '0.2.1-rc.2', node: pin(node), entry: pin(dshEntry),
+      model: 'deepseek-v4.1-flash',
+    };
+    const claude = {
+      id: 'claude' as const, version: '1.0.0', adapter: pin(claudeAdapter), cli: pin(claudeCli),
+      models: [ 'claude-sonnet-4', 'claude-opus-4' ],
+    };
+    const document = {
+      ...f.document,
+      executors: [ agy, codex, dsh, claude ],
+    } as NativeAcpReviewDocument;
+    await writeNativeAcpReviewDocument(root, document);
+    expect(await readNativeAcpReviewDocument(root)).toEqual(document);
+
+    for (const invalidModels of [
+      'gpt-6.3-astra',
+      [],
+      [ '' ],
+      [ '   ' ],
+      [ ' gpt-6.3-astra' ],
+      [ 'gpt-6.3-astra', 123 ],
+      [ 'gpt-6.3-astra', 'gpt-6.3-astra' ],
+    ]) {
+      for (const badExecutor of [
+        { ...codex, models: invalidModels },
+        { ...agy, models: invalidModels },
+        { ...dsh, models: invalidModels },
+        { ...claude, models: invalidModels },
+      ]) {
+        await f.write({ ...f.document, executors: [ badExecutor ] });
+        await expect(f.load(), `${badExecutor.id}: ${JSON.stringify(invalidModels)}`).rejects.toThrow();
+      }
+    }
   }));
 
   it('revokes one executor without disabling the other or its Pod projection context', () => withReview(async f => {

@@ -46,8 +46,12 @@ export function createPodAssistantTaskTools({ access, store, context, thread }: 
     return task;
   };
   const dispatch = async ({ instruction, title, device_id: deviceId, workspace, runner, model }: Record<string, any>): Promise<string> => {
+    const requestedModel = typeof model === 'string' && model.trim().length > 0 ? model.trim() : undefined;
     const targets = (await readTargets(access)).filter(target =>
-      (!deviceId || target.deviceId === deviceId || target.label === deviceId) && (!workspace || target.workspace === workspace) && (!runner || target.runner === runner));
+      (!deviceId || target.deviceId === deviceId || target.label === deviceId) &&
+      (!workspace || target.workspace === workspace) &&
+      (!runner || target.runner === runner) &&
+      (!requestedModel || target.model === requestedModel));
     if (targets.length === 0) throw new Error('No machine takes tasks for this. Call list_devices');
     const places = new Set(targets.map(target => `${target.deviceId} ${target.workspace}`));
     if (places.size > 1) throw new Error(`Several places fit. Choose device_id and workspace:\n${targets.map(describe).join('\n')}`);
@@ -58,7 +62,7 @@ export function createPodAssistantTaskTools({ access, store, context, thread }: 
       id, title: title?.trim() || instruction.slice(0, 60), prompt: instruction, thread, source: thread,
       workspace: target.workspace as TaskRecordData['workspace'], runner: target.runner,
       status: TaskStatus.ACTIVE, triggerKind: TaskTriggerKind.ONCE, createdAt: now, updatedAt: now,
-      metadata: { agentId: 'worker', runner: target.runner, executionDeviceId: target.deviceId, notifyOnFinish: true, ...((model ?? target.model) && { model: model ?? target.model }) },
+      metadata: { agentId: 'worker', runner: target.runner, executionDeviceId: target.deviceId, notifyOnFinish: true, ...((requestedModel ?? target.model) && { model: requestedModel ?? target.model }) },
     }, context);
     return `Task ${fragment(id)} was written for ${describe(target)}. It starts when the machine takes it. Its questions and its result appear in this chat.`;
   };
@@ -72,7 +76,7 @@ export function createPodAssistantTaskTools({ access, store, context, thread }: 
       device_id: { type: 'string' }, workspace: { type: 'string' }, runner: { type: 'string', description: 'For example acp:claude. As in list_devices.' }, model: { type: 'string' },
     }, [ 'instruction' ], (args) => {
       // A model may repeat a call; the same work is handed over once per turn.
-      const key = JSON.stringify([ args.instruction, args.device_id, args.workspace, args.runner ]);
+      const key = JSON.stringify([ args.instruction, args.device_id, args.workspace, args.runner, args.model ]);
       const task = sent.get(key) ?? dispatch(args);
       sent.set(key, task);
       task.catch(() => sent.delete(key));

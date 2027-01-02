@@ -58,20 +58,38 @@ interface ModuleAdapterApproval {
 }
 
 type ExecutorApproval =
-  | ({ id: 'agy'; version: string; proxy?: string } & AgentExecutablePin)
+  | ({ id: 'agy'; version: string; model?: string; models?: readonly string[]; proxy?: string } & AgentExecutablePin)
   | {
     id: 'claude'; version: string; adapter: AgentExecutablePin | ModuleAdapterApproval; cli: AgentExecutablePin;
     /** The reviewed Claude CLI is the separately installed absolute file, not the adapter sibling. */
     cliSource?: 'installed';
     /** The model this Claude starts with; its own default when absent. */
     model?: string;
+    /** Additional or full set of models this Claude is approved to run. */
+    models?: readonly string[];
     /** The owner's check that must pass before every start of this Claude. */
     startCheck?: AgentExecutablePin;
     /** The proxy this Claude connects through; the host's proxy settings when absent. */
     proxy?: string;
   }
-  | { id: 'codex' } & ReviewedCodexAcpBundle
-  | { id: 'dsh'; version: string; node: AgentExecutablePin; entry: AgentExecutablePin };
+  | ({ id: 'codex'; models?: readonly string[] } & ReviewedCodexAcpBundle)
+  | { id: 'dsh'; version: string; node: AgentExecutablePin; entry: AgentExecutablePin; model?: string; models?: readonly string[] };
+
+/** Deduplicated approved models for one executor, keeping `model` first followed by any entries in `models`. */
+export function approvedModelsForExecutor(executor: { model?: string; models?: readonly string[] }): string[] {
+  const ordered: string[] = [];
+  const seen = new Set<string>();
+  const add = (candidate: string | undefined) => {
+    if (typeof candidate !== 'string') return;
+    const value = candidate.trim();
+    if (!value || seen.has(value)) return;
+    seen.add(value);
+    ordered.push(value);
+  };
+  add(executor.model);
+  for (const model of executor.models ?? []) add(model);
+  return ordered;
+}
 
 interface DeviceReview {
   scopes: Map<string, ScopeApproval>;
@@ -129,7 +147,7 @@ export async function loginApprovedNativeAcp(input: {
 export interface NativeAcpReviewDocument {
   schemaVersion: 1;
   deviceId: string;
-  executors: Array<{ id: ApprovableNativeAcpExecutor; version: string; model?: string; proxy?: string } & Record<string, unknown>>;
+  executors: Array<{ id: ApprovableNativeAcpExecutor; version: string; model?: string; models?: readonly string[]; proxy?: string } & Record<string, unknown>>;
   scopes: Array<{
     webId: string;
     podIri: string;
@@ -156,7 +174,7 @@ export async function writeNativeAcpReviewDocument(storageRoot: string, document
 
 function reviewedExecutor(executor: ExecutorApproval, review: DeviceReview) {
   if (executor.id === 'agy') {
-    const { proxy, ...pinned } = executor;
+    const { proxy, model: _model, models: _models, ...pinned } = executor;
     const trusted = createTrustedAgyExecutable({
       ...pinned, writableRoots: [...review.scopes.values()].flatMap(scope => scope.workspaces.map(workspace => workspace.directory)),
     });
@@ -371,7 +389,7 @@ function parseExecutors(value: unknown): DeviceReview['executors'] {
     if (!isApprovableNativeAcpExecutor(id)) throw new Error('Unsupported native ACP executor review');
     if (executors.has(id)) throw new Error('Duplicate native ACP executor review');
     const reviewed: ExecutorApproval = id === 'agy'
-      ? { id, ...pin(row), version, ...(row.proxy !== undefined && { proxy: proxyAddress(row.proxy) }) }
+      ? { id, ...pin(row), version, ...approvedModelFields(row), ...(row.proxy !== undefined && { proxy: proxyAddress(row.proxy) }) }
       : id === 'dsh' ? parseDshReview(row, version)
         : id === 'codex' ? parseCodexReview(row, version) : parseClaudeReview(row, version);
     executors.set(id, reviewed);
@@ -380,18 +398,33 @@ function parseExecutors(value: unknown): DeviceReview['executors'] {
 }
 
 function parseDshReview(row: Record<string, unknown>, version: string): ExecutorApproval {
-  closedShape(row, [ 'id', 'version', 'node', 'entry' ]);
-  return { id: 'dsh', node: closedPin(row.node), entry: closedPin(row.entry), version };
+  closedShape(row, [ 'id', 'version', 'node', 'entry', 'model', 'models' ]);
+  return { id: 'dsh', node: closedPin(row.node), entry: closedPin(row.entry), version, ...approvedModelFields(row) };
 }
 
 function parseCodexReview(row: Record<string, unknown>, version: string): ExecutorApproval {
-  closedShape(row, [ 'id', 'version', 'node', 'entry', 'cli', 'model', 'startCheck', 'proxy' ]);
+  closedShape(row, [ 'id', 'version', 'node', 'entry', 'cli', 'model', 'models', 'startCheck', 'proxy' ]);
   return {
     id: 'codex', node: closedPin(row.node), entry: closedPin(row.entry), cli: closedPin(row.cli), version,
-    ...(row.model !== undefined && { model: text(row.model) }),
+    ...approvedModelFields(row),
     ...(row.startCheck !== undefined && { startCheck: closedPin(row.startCheck) }),
     ...(row.proxy !== undefined && { proxy: proxyAddress(row.proxy) }),
   };
+}
+
+function approvedModelFields(row: Record<string, unknown>): { model?: string; models?: string[] } {
+  return {
+    ...(row.model !== undefined && { model: text(row.model) }),
+    ...(row.models !== undefined && { models: modelList(row.models) }),
+  };
+}
+
+function modelList(value: unknown): string[] {
+  const items = asList(value);
+  if (items.length === 0) throw new Error('Invalid native ACP review models');
+  const models = items.map(item => text(item));
+  if (new Set(models).size !== models.length) throw new Error('Duplicate native ACP review model');
+  return models;
 }
 
 /** A new field must be reviewed explicitly rather than silently ignored. */
@@ -411,7 +444,7 @@ function parseClaudeReview(row: Record<string, unknown>, version: string): Execu
   if (hasCliSource && row.cliSource !== 'installed') throw new Error('Invalid native ACP Claude executable source');
   const adapter = asRecord(row.adapter);
   const start = {
-    ...(row.model !== undefined && { model: text(row.model) }),
+    ...approvedModelFields(row),
     ...(row.startCheck !== undefined && { startCheck: pin(row.startCheck) }),
     ...(row.proxy !== undefined && { proxy: proxyAddress(row.proxy) }),
   };
