@@ -192,7 +192,8 @@ export class AgentWorker {
     const { root, login, report } = this.options;
     const deviceId = this.opened!.scope.deviceId;
     this.superAgentBindingSync = new SuperAgentBindingSync({
-      login, deviceId, podFetch: this.podFetch, report: message => report(message),
+      login, root: path.join(root, 'superagent-binding-sync'), deviceId, podFetch: this.podFetch,
+      report: message => report(message),
     });
     this.superAgentBindingSync.start();
     this.superAgentUpdates = new SuperAgentUpdates({
