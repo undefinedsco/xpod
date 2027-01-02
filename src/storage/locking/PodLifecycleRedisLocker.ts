@@ -20,6 +20,7 @@ export class PodLifecycleRedisLocker extends UrlAwareRedisLocker implements Expi
       ...options,
       fencingEnabled: false,
       writerLeaseTtlMs: 0,
+      readerLeaseTtlMs: 0,
       namespacePrefix: `${options.namespacePrefix ?? ''}pod-lifecycle:`,
     });
   }
