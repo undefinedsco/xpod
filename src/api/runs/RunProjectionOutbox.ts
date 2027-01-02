@@ -1,3 +1,4 @@
+import { validateRunModelReceipt, type RunModelReceipt } from './RunModelReceipt';
 import type { SqliteDatabase } from '../../storage/SqliteRuntime';
 import { assertCanonicalRunId, runExecutionScopeKey, type RunProjectionScope } from './RunProjectionIdentity';
 import { RunStatus } from './schema';
@@ -11,6 +12,7 @@ export interface RunProjectionSnapshot {
   startedAt?: number;
   completedAt?: number;
   updatedAt: number;
+  modelReceipt?: RunModelReceipt;
 }
 
 /** A version is assigned by the execution device for the lifetime of this Run. */
@@ -66,6 +68,7 @@ export class RunProjectionOutbox {
     const payload = JSON.stringify(validated);
     return this.db.transaction(() => {
       const existing = this.head(snapshot.runId);
+      if (existing && existing.version < version) assertReceiptUnchanged(snapshot, JSON.parse(existing.payload));
       if (existing && existing.version >= version) {
         if (existing.version === version && !sameSnapshot(snapshot, JSON.parse(existing.payload))) {
           throw new Error('Run projection version is already bound to another snapshot');
@@ -82,6 +85,7 @@ export class RunProjectionOutbox {
     const current = validatedSnapshot(snapshot);
     this.db.transaction(() => {
       const existing = this.head(current.runId);
+      if (existing) assertReceiptUnchanged(current, JSON.parse(existing.payload));
       if (existing && sameSnapshot(current, JSON.parse(existing.payload))) return;
       this.writeNext(current, existing);
     })();
@@ -94,7 +98,7 @@ export class RunProjectionOutbox {
 
   /** Append to the outbox inside the caller's launch/finish transaction on this database. */
   public reconcileNativeStatusInTransaction(snapshot: RunProjectionSnapshot): boolean {
-    const next = validatedSnapshot(snapshot);
+    const next = validatedSnapshot({ ...snapshot, ...(isTerminalProjection(snapshot.status) ? { completedAt: snapshot.updatedAt } : {}) });
     const existing = this.head(next.runId);
     const previous = existing && (JSON.parse(existing.payload) as RunProjection);
     if (previous && (isTerminalProjection(previous.status) ||
@@ -199,10 +203,22 @@ function validatedSnapshot(snapshot: RunProjectionSnapshot): RunProjectionSnapsh
       (completedAt !== undefined && !Number.isFinite(completedAt))) {
     throw new Error('Invalid versioned Run projection');
   }
-  return { runId, status, startedAt, completedAt, updatedAt };
+  const modelReceipt = snapshot.modelReceipt === undefined ? undefined : validateRunModelReceipt(snapshot.modelReceipt);
+  if (modelReceipt && (status !== 'completed' || modelReceipt.runId !== runId || completedAt === undefined ||
+      modelReceipt.confirmedAt > completedAt || (startedAt !== undefined && modelReceipt.confirmedAt < startedAt))) {
+    throw new Error('Run model receipt is not bound to this completed execution');
+  }
+  return { runId, status, startedAt, completedAt, updatedAt, ...(modelReceipt ? { modelReceipt } : {}) };
 }
 
 function sameSnapshot(left: RunProjectionSnapshot, right: RunProjectionSnapshot): boolean {
   return left.runId === right.runId && left.status === right.status && left.updatedAt === right.updatedAt &&
-    left.startedAt === right.startedAt && left.completedAt === right.completedAt;
+    left.startedAt === right.startedAt && left.completedAt === right.completedAt &&
+    JSON.stringify(left.modelReceipt) === JSON.stringify(right.modelReceipt);
+}
+
+function assertReceiptUnchanged(next: RunProjectionSnapshot, previous: RunProjectionSnapshot): void {
+  if (previous.modelReceipt && JSON.stringify(next.modelReceipt) !== JSON.stringify(previous.modelReceipt)) {
+    throw new Error('A completed Run model receipt cannot be replaced or removed');
+  }
 }

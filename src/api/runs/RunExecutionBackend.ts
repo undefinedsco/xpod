@@ -1,3 +1,4 @@
+import type { AcpModelObservation } from './RunModelReceipt';
 import type { ToolDefinition } from '@earendil-works/pi-coding-agent';
 import type {
   AgentRole,
@@ -113,7 +114,7 @@ export interface RunExecutionInput {
     /** This Run's model relay, for executors that use the owner's Xpod models. */
     modelAccess?: RunModelAccess;
     /** Confirms the native agent returned a successful terminal prompt result for this attempt. */
-    confirmTurnCompleted?: () => void;
+    confirmTurnCompleted?: (observation?: AcpModelObservation) => void;
   }>;
   runId: string;
   threadId: string;

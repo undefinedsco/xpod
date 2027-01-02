@@ -7,6 +7,7 @@ import {
   type CliAuthContext,
 } from '@undefineds.co/xpod-client';
 import { CliCommandError } from './output';
+import { readRunModelReceipt, type ModelReceiptResult } from './run-model-receipt';
 
 export type TaskTriggerKind = 'event' | 'cron' | 'interval';
 export type TaskAgentRole = 'superagent' | 'worker';
@@ -249,4 +250,19 @@ export async function executeTaskRunCommand(
     ...(started.run ? { run: started.run } : {}),
     requestId,
   };
+}
+
+/** Read persisted execution evidence using the same human session and Pod selection as task run. */
+export async function executeTaskModelReceiptCommand(
+  runId: string, options: TaskRunClientOptions & { expectedModel?: string } = {},
+): Promise<ModelReceiptResult> {
+  if (!runId.trim() || runId !== runId.trim()) {
+    throw new CliCommandError('invalid_argument', 'A Run resource ID is required.', 2);
+  }
+  const auth = await (options.requireAuthImpl ?? requireAuthContext)({});
+  const podRoot = normalizePodBaseUrl(options.podUrl?.trim() || auth.podRoot);
+  const data = await callTaskApi<{ run?: unknown }>(auth,
+    `${resolveApiOrigin(auth, options.url)}/v1/runs/${encodeURIComponent(runId)}?committed=true`, podRoot,
+    { method: 'GET', cache: 'no-store' }, options.fetchImpl);
+  return readRunModelReceipt(data.run, { runId, webId: auth.webId, podIri: podRoot }, options.expectedModel);
 }

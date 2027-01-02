@@ -158,7 +158,12 @@ export function registerRunRoutes(server: ApiServer, options: RunHandlerOptions)
 
   server.get('/v1/runs/:runId', async (request, response, params) => {
     try {
-      const run = await runStore.loadRun(decodeURIComponent(params.runId), buildStoreContext(request));
+      const url = new URL(request.url ?? '', `http://${request.headers.host ?? 'localhost'}`);
+      const committed = url.searchParams.get('committed') === 'true';
+      if (committed && !runStore.loadCommittedRun) throw new Error('Committed Run reads are unavailable');
+      const load = committed ? runStore.loadCommittedRun! : runStore.loadRun;
+      const run = await load.call(runStore, decodeURIComponent(params.runId), buildStoreContext(request));
+      if (committed) response.setHeader('Cache-Control', 'no-store');
       sendJson(response, 200, { run: projectRunForApi(run) });
     } catch (error) {
       logger.error(`Failed to load run: ${error}`);

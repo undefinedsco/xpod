@@ -1,3 +1,4 @@
+import type { RunProjection } from './RunProjectionOutbox';
 import type { WorkspaceRef } from '../workspace/types';
 import type { RunStatusType, RunStepTypeValue } from './schema';
 
@@ -5,6 +6,8 @@ export interface RunRecordData {
   /** Base-relative Solid resource id, e.g. `chat/default/2026/05/18/runs.ttl#run_x`. */
   id: string;
   task?: string;
+  /** Absolute Task relation derived by the Pod reader through the shared resource model. */
+  taskIri?: string;
   /** Shared Pod resource URIs linking the Run to its dispatch and input. */
   delivery?: string;
   trigger?: string;
@@ -18,6 +21,8 @@ export interface RunRecordData {
   executionDeviceId?: string;
   /** Exact accepted execution attempt recorded by that same committed projection. */
   executionAttemptId?: string;
+  /** Same-document projection evidence; absent snapshots are legacy/unverified. */
+  executionProjection?: { version: number; digest: string; deviceId: string; attemptId: string; snapshot?: RunProjection };
   runner: string;
   prompt?: string;
   externalRunId?: string;

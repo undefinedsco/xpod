@@ -398,3 +398,20 @@ describe('RunHandler', () => {
     });
   });
 });
+
+it('reads model evidence through the committed Run entry and never falls back to cache', async () => {
+  const { server, routes } = createMockServer();
+  const runStore = { loadRun: vi.fn(), loadCommittedRun: vi.fn(async () => localRun({ executionProjection: { version: 2 } })) };
+  registerRunRoutes(server, { runStore: runStore as never });
+  const result = createResponse();
+  await routes['GET /v1/runs/:runId'].handler(createRequest('/v1/runs/id?committed=true'), result.response, { runId: LOCAL_RUN_ID });
+  expect(runStore.loadCommittedRun).toHaveBeenCalledOnce();
+  expect(runStore.loadRun).not.toHaveBeenCalled();
+  expect(result.response.headers['Cache-Control']).toBe('no-store');
+  expect(result.body()).toMatchObject({ run: { executionProjection: { version: 2 } } });
+  const unavailable = createResponse();
+  registerRunRoutes(server, { runStore: { loadRun: runStore.loadRun } as never });
+  await routes['GET /v1/runs/:runId'].handler(createRequest('/v1/runs/id?committed=true'), unavailable.response, { runId: LOCAL_RUN_ID });
+  expect(unavailable.response.statusCode).toBe(404);
+  expect(runStore.loadRun).not.toHaveBeenCalled();
+});

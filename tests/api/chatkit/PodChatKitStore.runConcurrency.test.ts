@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { Parser } from 'n3';
 import { createSqliteRuntime } from '../../../packages/xpod-afs/src/sqlite/SqliteRuntime';
-import { RunProjectionOutbox } from '../../../src/api/runs/RunProjectionOutbox';
+import { RunProjectionOutbox, validateRunProjection } from '../../../src/api/runs/RunProjectionOutbox';
 import { drizzle } from '@undefineds.co/drizzle-solid';
 import { sessionResource } from '@undefineds.co/models';
 import { PodChatKitStore } from '../../../src/api/chatkit/pod-store';
@@ -213,6 +214,51 @@ describe('local Run status projection', () => {
     await writer.store.initializeAcceptedRun(dispatchFor(), runId, scope, writer.context);
     return { server, writer, initialPuts: server.puts };
   }
+
+  it('preserves precise receipt times and exposes the shared-model Task IRI without changing legacy times', () => {
+    const writer = client(documentServer(seed()).makeFetch());
+    const taskId = `${pod}.data/task/index.ttl#task_one`;
+    const modelReceipt = { schemaVersion: 1 as const, requestedModel: 'model-1', reportedModel: 'model-1',
+      nativeSessionId: 'native-1', confirmationMethod: 'session-state' as const, adapter: 'acp-exact-model' as const,
+      confirmedAt: 2.5, lifecycle: 'turn-completed' as const, runId, ...scope, workspace: run().workspace,
+      executor: 'claude', taskId };
+    const snapshot = validateRunProjection({ runId, status: 'completed' as const, startedAt: 2.123, completedAt: 3.456,
+      updatedAt: 3.456, modelReceipt, version: 2 });
+    const marker = { version: 2, digest: createHash('sha256').update(JSON.stringify(snapshot)).digest('hex'),
+      deviceId: scope.deviceId, attemptId: scope.attemptId, snapshot };
+    const row = { ...run('completed'), task: taskId, startedAt: new Date(2123), completedAt: new Date(3456), updatedAt: new Date(3456) };
+    expect(writer.store['runRecordToData'](row as never, writer.context)).toMatchObject({ startedAt: 2, completedAt: 3, updatedAt: 3 });
+    expect(writer.store['runRecordToData']({ ...row, metadata: { xpodRunProjection: marker } } as never, writer.context))
+      .toMatchObject({ startedAt: 2.123, completedAt: 3.456, updatedAt: 3.456,
+        task: 'index.ttl#task_one', taskIri: taskId, executionProjection: marker });
+  });
+
+  it('writes receipt with status under the same ETag and validates replay content and identity', async () => {
+    const server = documentServer(seed('queued'));
+    const writer = client(server.makeFetch());
+    const acp = { ...run('queued'), runner: 'acp:claude' };
+    await writer.store.saveRun(acp, writer.context);
+    await writer.store.initializeAcceptedRun(dispatchFor(acp), runId, scope, writer.context);
+    const modelReceipt = { schemaVersion: 1 as const, requestedModel: 'model-1', reportedModel: 'model-1',
+      nativeSessionId: 'native-1', confirmationMethod: 'session-state' as const, adapter: 'acp-exact-model' as const,
+      confirmedAt: 2.5, lifecycle: 'turn-completed' as const, runId, ...scope, workspace: acp.workspace, executor: 'claude' };
+    for (const changed of [{ attemptId: 'other' }, { deviceId: 'other' }, { webId: 'https://other.test/#me' },
+      { podIri: 'https://other.test/' }, { workspace: `${pod}other/` }, { executor: 'codex' }, { taskId: 'task/other' }]) {
+      await expect(writer.store.projectRunStatus({ ...completed, modelReceipt: { ...modelReceipt, ...changed } }, scope, writer.context)).rejects.toThrow();
+    }
+    const snapshot = { ...completed, modelReceipt };
+    server.loseNextAcknowledgement();
+    await expect(writer.store.projectRunStatus(snapshot, scope, writer.context)).rejects.toThrow('lost the response');
+    const writes = server.puts;
+    await expect(writer.store.projectRunStatus(snapshot, scope, writer.context)).resolves.toEqual({ runId, version: 2 });
+    expect(server.puts).toBe(writes);
+    await expect(writer.store.projectRunStatus({ ...completed, version: 3 }, scope, writer.context))
+      .rejects.toThrow('cannot be replaced or removed');
+    expect(server.body).toContain('modelReceipt');
+    expect(server.values(iri, Run.columns.externalRunId.options.predicate!)).toEqual(['native-1']);
+    await expect(writer.store.projectRunStatus({ ...snapshot, modelReceipt: { ...modelReceipt, nativeSessionId: 'other' } }, scope, writer.context)).rejects.toThrow();
+    await expect(writer.store.projectRunStatus({ ...snapshot, modelReceipt: { ...modelReceipt, confirmedAt: 2.6 } }, scope, writer.context)).rejects.toThrow('another state');
+  });
 
   it('preserves an active legacy Run and requires a receipt before applying a projection', async () => {
     const server = documentServer(seed());
