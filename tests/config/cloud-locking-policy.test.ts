@@ -46,6 +46,10 @@ describe('CSS locking policy', () => {
       expect(cloudLocker.fencingEnabled).toBe(true);
       expect(cloudLocker.writerLeaseTtlMs).toBe(DEFAULT_WRITER_LEASE_TTL_MS);
       expect(cloudLocker.writerLeaseTtlMs).toBeGreaterThan(0);
+      expect(cloudLocker.readerLeaseTtlMs).toBeGreaterThan(0);
+      // A request waits 30 s at most; the lock of a dead process has to be gone well before.
+      expect(cloudLocker.writerLeaseTtlMs).toBeLessThanOrEqual(15_000);
+      expect(cloudLocker.readerLeaseTtlMs).toBeLessThanOrEqual(15_000);
     } finally {
       await cloudLocker.finalize();
     }
