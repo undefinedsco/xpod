@@ -250,17 +250,13 @@ export async function executeReadMessagesJob(
 ): Promise<ExecuteReadMessagesJobResult> {
   const scannerRegistry = options.scannerRegistry ?? createDefaultScannerRegistry();
   const limit = Math.max(1, Math.min(200, Math.floor(request.limit ?? 50)));
-  const sessions = await scannerRegistry.scan({
-    homeDir: options.homeDir,
-    harnessIds: [ request.harnessId ],
+  const target = await scannerRegistry.findSession({
+    harnessId: request.harnessId,
     nativeSessionId: request.nativeSessionId,
+    homeDir: options.homeDir,
     withMessages: true,
     maxMessages: 200,
-    limit: 1,
   });
-  const target = sessions.find(
-    (s) => s.harnessId === request.harnessId && s.nativeSessionId === request.nativeSessionId,
-  );
   if (!target || !Array.isArray(target.messages)) {
     return { messages: [], nextCursor: null, hasMore: false };
   }

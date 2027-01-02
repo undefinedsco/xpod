@@ -6,6 +6,7 @@ import { CodexSessionScanner } from './scanners/codex.js';
 import { OpenCodeSessionScanner } from './scanners/opencode.js';
 import { PiSessionScanner } from './scanners/pi.js';
 import type {
+  HostHarnessFindSessionOptions,
   HostHarnessScanOptions,
   HostHarnessScanReport,
   HostHarnessSessionScanner,
@@ -154,6 +155,45 @@ export class HostHarnessScannerRegistry {
       truncatedHarnesses: [...truncatedSet],
       failedHarnesses,
     };
+  }
+
+  async findSession(options: HostHarnessFindSessionOptions): Promise<HostHarnessSessionSummary | null> {
+    const { harnessId, nativeSessionId, ...scanOptions } = options;
+    const normalizedHarnessId = normalizeHarnessId(harnessId);
+    const targetId = nativeSessionId.trim();
+    if (!normalizedHarnessId || !targetId) {
+      return null;
+    }
+    const scanner = this.get(normalizedHarnessId);
+    if (!scanner) {
+      return null;
+    }
+
+    const baseOptions: HostHarnessScanOptions = {
+      ...scanOptions,
+      harnessIds: [normalizedHarnessId],
+      nativeSessionId: targetId,
+    };
+    const matchesTarget = (session: HostHarnessSessionSummary): boolean => (
+      normalizeHarnessId(session.harnessId) === normalizedHarnessId
+      && session.nativeSessionId === targetId
+    );
+
+    const firstPass = await scanner.scan({ ...baseOptions, limit: 1 });
+    const exactMatch = firstPass.find(matchesTarget);
+    if (exactMatch) {
+      return sanitizeSessionSummary(exactMatch, options.maxMessageChars);
+    }
+
+    // Defense-in-depth for custom/third-party scanners that ignore nativeSessionId
+    // and only honor limit: 1, returning an unrelated newer session.
+    if (firstPass.length > 0) {
+      const fallbackPass = await scanner.scan({ ...baseOptions, limit: 200 });
+      const fallbackMatch = fallbackPass.find(matchesTarget);
+      return fallbackMatch ? sanitizeSessionSummary(fallbackMatch, options.maxMessageChars) : null;
+    }
+
+    return null;
   }
 
   async scan(options: HostHarnessScanOptions = {}): Promise<HostHarnessSessionSummary[]> {

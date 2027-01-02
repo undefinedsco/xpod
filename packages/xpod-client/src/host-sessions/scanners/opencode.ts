@@ -5,13 +5,12 @@ import {
   finalizeSession,
   isRecord,
   listFilesByMtime,
-  matchesCwdFilter,
   normalizeIsoTimestamp,
   readJsonFileSafe,
   resolveDiscoveryCap,
   resolveHomeDir,
   resolveMaxMessages,
-  resolveScanLimit,
+  scanSessionCandidates,
 } from '../fs-utils.js';
 import type {
   HostHarnessScanOptions,
@@ -35,18 +34,10 @@ export class OpenCodeSessionScanner implements HostHarnessSessionScanner {
     );
     if (files.length === 0) return [];
 
-    const limit = resolveScanLimit(options);
-    const results: HostHarnessSessionSummary[] = [];
-
-    for (const file of files) {
-      if (results.length >= limit) break;
-      const summary = await this.parseSessionFile(storageRoot, file.path, file.mtimeMs, options);
-      if (!summary) continue;
-      if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
-      results.push(summary);
-    }
-
-    return results;
+    return scanSessionCandidates(files, options, {
+      matchesHint: (file, id) => path.basename(file.path, '.json') === id || path.basename(file.path).includes(id),
+      parse: (file) => this.parseSessionFile(storageRoot, file.path, file.mtimeMs, options),
+    });
   }
 
   private async parseSessionFile(

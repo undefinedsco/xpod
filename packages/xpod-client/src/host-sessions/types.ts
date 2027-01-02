@@ -60,6 +60,12 @@ export interface HostHarnessScanOptions {
   harnessIds?: string[];
 }
 
+export type HostHarnessFindSessionOptions =
+  Omit<HostHarnessScanOptions, 'harnessIds' | 'limit' | 'perHarnessLimit'> & {
+    harnessId: string;
+    nativeSessionId: string;
+  };
+
 export interface HostHarnessSessionScanner {
   readonly id: string;
   readonly displayName: string;

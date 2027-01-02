@@ -5,14 +5,13 @@ import {
   finalizeSession,
   isRecord,
   listFilesByMtime,
-  matchesCwdFilter,
   normalizeIsoTimestamp,
   parseJsonLines,
   readBoundedJsonl,
   resolveDiscoveryCap,
   resolveHomeDir,
   resolveMaxFileBytes,
-  resolveScanLimit,
+  scanSessionCandidates,
 } from '../fs-utils.js';
 import type {
   HostHarnessMessageActivity,
@@ -78,32 +77,11 @@ export class CodexSessionScanner implements HostHarnessSessionScanner {
       loadCodexTitleIndex(homeDir),
     ]);
 
-    const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);
-    const targetSessionId = options.nativeSessionId?.trim() || undefined;
-    const results: HostHarnessSessionSummary[] = [];
-
-    if (targetSessionId) {
-      const prioritized = files.filter((file) => path.basename(file.path).includes(targetSessionId));
-      const fallback = files.filter((file) => !path.basename(file.path).includes(targetSessionId));
-      for (const file of [...prioritized, ...fallback]) {
-        const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options, titleById);
-        if (!summary || summary.nativeSessionId !== targetSessionId) continue;
-        if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
-        return [summary];
-      }
-      return [];
-    }
-
-    for (const file of files) {
-      if (results.length >= limit) break;
-      const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options, titleById);
-      if (!summary) continue;
-      if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
-      results.push(summary);
-    }
-
-    return results;
+    return scanSessionCandidates(files, options, {
+      matchesHint: (file, id) => path.basename(file.path).includes(id),
+      parse: (file) => this.parseFile(file.path, file.mtimeMs, maxBytes, options, titleById),
+    });
   }
 
   private async parseFile(
