@@ -77,6 +77,11 @@ export interface HostHarnessSyncCapability {
   models?: HostHarnessModelOption[];
 }
 
+export interface HostHarnessKeepSessionRef {
+  harnessId: string;
+  nativeSessionId: string;
+}
+
 export interface HostHarnessSyncBatch {
   hostId: string;
   hostName: string;
@@ -85,6 +90,7 @@ export interface HostHarnessSyncBatch {
   webrtcSupported?: boolean;
   pruneMissing?: boolean;
   scannedHarnesses?: string[];
+  keepSessions?: HostHarnessKeepSessionRef[];
   harnesses?: HostHarnessSyncCapability[];
   sessions: HostHarnessSessionSummary[];
 }

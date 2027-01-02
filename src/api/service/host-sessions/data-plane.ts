@@ -256,8 +256,13 @@ export class HostSessionDataPlane {
         && ((rawBatch as Record<string, unknown>).scannedHarnesses as unknown[]).length > 0,
       );
       const hasValidHarnesses = Boolean(batch.scannedHarnesses && batch.scannedHarnesses.length > 0);
-      if (!rawHarnessesProvided || hasValidHarnesses) {
+      if ((!rawHarnessesProvided || hasValidHarnesses) && !batch.keepSessionsInvalid) {
         const keepSessionKeys = new Set(entries.map((entry) => entry.sessionKey));
+        if (batch.keepSessions) {
+          for (const ref of batch.keepSessions) {
+            keepSessionKeys.add(deriveHostSessionCatalogKey(batch.deviceId, ref.harnessId, ref.nativeSessionId));
+          }
+        }
         const harnessScope = hasValidHarnesses ? new Set(batch.scannedHarnesses) : undefined;
         pruned = await this.catalog.pruneDeviceSessions(ownerWebId, batch.deviceId, keepSessionKeys, harnessScope);
       }

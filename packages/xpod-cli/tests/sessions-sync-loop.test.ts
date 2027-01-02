@@ -527,14 +527,14 @@ test('runHostSessionSyncLoop triggers immediate full resync when catalogEpoch ch
   expect(sleepCalls).toBe(2);
 });
 
-test('runHostSessionSyncLoop sends pruneMissing only on non-truncated single-batch full resyncs', async () => {
+test('runHostSessionSyncLoop sends pruneMissing and keepSessions on final chunk of non-truncated full resyncs', async () => {
   const baseMs = Date.parse('2026-12-30T05:00:00.000Z');
   const s1 = makeSession({ nativeSessionId: 'cx-prune-1', updatedAt: new Date(baseMs).toISOString() });
   const s2 = makeSession({ nativeSessionId: 'cx-prune-2', updatedAt: new Date(baseMs + 1_000).toISOString() });
 
-  // Case 1: Cycle 1 full resync -> pruneMissing: true + normalized scannedHarnesses
-  //         Cycle 2 incremental delta -> NO pruneMissing
-  //         Cycle 3 periodic full resync -> pruneMissing: true
+  // Case 1: Cycle 1 full resync -> pruneMissing: true + normalized scannedHarnesses + keepSessions
+  //         Cycle 2 incremental delta -> NO pruneMissing / keepSessions
+  //         Cycle 3 periodic full resync -> pruneMissing: true + keepSessions
   //         Cycle 4 periodic full resync with 0 sessions -> empty POST with pruneMissing: true
   const timestamps = [
     baseMs,
@@ -586,29 +586,43 @@ test('runHostSessionSyncLoop sends pruneMissing only on non-truncated single-bat
   expect(posted).toHaveLength(4);
   expect(posted[0].pruneMissing).toBe(true);
   expect(posted[0].scannedHarnesses).toEqual(['codex', 'claude-code']);
+  expect(posted[0].keepSessions).toEqual([
+    { harnessId: 'codex', nativeSessionId: 'cx-prune-2' },
+    { harnessId: 'codex', nativeSessionId: 'cx-prune-1' },
+  ]);
   expect(posted[1].pruneMissing).toBeUndefined();
   expect(posted[1].scannedHarnesses).toBeUndefined();
+  expect(posted[1].keepSessions).toBeUndefined();
   expect(posted[2].pruneMissing).toBe(true);
   expect(posted[2].scannedHarnesses).toEqual(['codex', 'claude-code']);
+  expect(posted[2].keepSessions).toEqual([{ harnessId: 'codex', nativeSessionId: 'cx-prune-2' }]);
   expect(posted[2].sessions.map((s: any) => s.nativeSessionId)).toEqual(['cx-prune-2']);
   expect(posted[3].pruneMissing).toBe(true);
   expect(posted[3].scannedHarnesses).toEqual(['codex', 'claude-code']);
+  expect(posted[3].keepSessions).toBeUndefined();
   expect(posted[3].sessions).toEqual([]);
 
-  // Case 2: harnessIds filter scopes scannedHarnesses
+  // Case 2: harnessIds filter scopes scannedHarnesses and keepSessions
   const filteredPosts: any[] = [];
   await runHostSessionSyncLoop({
     gatewayUrl: 'https://cloud.example.test',
     deviceId: 'dev-loop-prune-filter',
     auth: { type: 'node', nodeToken: 'node-secret' },
-    registry: new HostHarnessScannerRegistry().register({
-      id: 'codex',
-      displayName: 'Codex',
-      resumable: true,
-      scan: async () => [s1],
-    }),
+    registry: new HostHarnessScannerRegistry()
+      .register({
+        id: 'codex',
+        displayName: 'Codex',
+        resumable: true,
+        scan: async () => [s1],
+      })
+      .register({
+        id: 'claude-code',
+        displayName: 'Claude Code',
+        resumable: true,
+        scan: async () => [makeSession({ harnessId: 'claude-code', nativeSessionId: 'cc-skip' })],
+      }),
     continuationRegistry: new HostHarnessContinuationRegistry(),
-    harnessIds: [' Codex '],
+    harnessIds: ['codex'],
     limit: 50,
     batchSize: 5,
     once: true,
@@ -620,6 +634,7 @@ test('runHostSessionSyncLoop sends pruneMissing only on non-truncated single-bat
   expect(filteredPosts).toHaveLength(1);
   expect(filteredPosts[0].pruneMissing).toBe(true);
   expect(filteredPosts[0].scannedHarnesses).toEqual(['codex']);
+  expect(filteredPosts[0].keepSessions).toEqual([{ harnessId: 'codex', nativeSessionId: 'cx-prune-1' }]);
 
   // Case 3: Truncated scan (scanned.length >= limit) NEVER sends pruneMissing
   const truncatedPosts: any[] = [];
@@ -644,9 +659,11 @@ test('runHostSessionSyncLoop sends pruneMissing only on non-truncated single-bat
   });
   expect(truncatedPosts).toHaveLength(1);
   expect(truncatedPosts[0].pruneMissing).toBeUndefined();
+  expect(truncatedPosts[0].keepSessions).toBeUndefined();
 
-  // Case 4: Multi-batch full resync (totalBatches > 1) NEVER sends pruneMissing
-  const multiBatchSessions = Array.from({ length: 6 }, (_, i) => makeSession({
+  // Case 4: Multi-batch non-truncated full resync (12 sessions, batchSize=5, limit=50 -> 3 chunks)
+  // sends pruneMissing + full 12-item keepSessions ONLY on chunk 3 when chunks 1 & 2 succeed.
+  const multiBatchSessions = Array.from({ length: 12 }, (_, i) => makeSession({
     nativeSessionId: `cx-mb-${i}`,
     updatedAt: new Date(baseMs + i * 1_000).toISOString(),
   }));
@@ -671,6 +688,46 @@ test('runHostSessionSyncLoop sends pruneMissing only on non-truncated single-bat
       return new Response(JSON.stringify({ syncedCount: body.sessions.length, pruned: 0 }), { status: 200 });
     }) as typeof fetch,
   });
-  expect(multiPosts).toHaveLength(2);
-  expect(multiPosts.every((p) => p.pruneMissing === undefined)).toBe(true);
+  expect(multiPosts).toHaveLength(3);
+  expect(multiPosts.map((p) => p.sessions.length)).toEqual([5, 5, 2]);
+  expect(multiPosts[0].pruneMissing).toBeUndefined();
+  expect(multiPosts[0].keepSessions).toBeUndefined();
+  expect(multiPosts[1].pruneMissing).toBeUndefined();
+  expect(multiPosts[1].keepSessions).toBeUndefined();
+  expect(multiPosts[2].pruneMissing).toBe(true);
+  expect(multiPosts[2].scannedHarnesses).toEqual(['codex']);
+  expect(multiPosts[2].keepSessions).toHaveLength(12);
+  expect(multiPosts[2].keepSessions.map((k: any) => k.nativeSessionId).sort()).toEqual(
+    multiBatchSessions.map((s) => s.nativeSessionId).sort(),
+  );
+
+  // Case 5: Multi-batch full resync where an earlier chunk fails NEVER sends pruneMissing.
+  const failingMultiPosts: any[] = [];
+  let failingCall = 0;
+  await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-prune-mb-fail',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry: new HostHarnessScannerRegistry().register({
+      id: 'codex',
+      displayName: 'Codex',
+      resumable: true,
+      scan: async () => multiBatchSessions,
+    }),
+    continuationRegistry: new HostHarnessContinuationRegistry(),
+    limit: 50,
+    batchSize: 5,
+    once: true,
+    fetchImpl: (async (_url, init) => {
+      failingCall += 1;
+      const body = JSON.parse(String(init?.body));
+      failingMultiPosts.push(body);
+      if (failingCall === 2) {
+        return new Response('Gateway Timeout', { status: 504 });
+      }
+      return new Response(JSON.stringify({ syncedCount: body.sessions.length, pruned: 0 }), { status: 200 });
+    }) as typeof fetch,
+  });
+  expect(failingMultiPosts).toHaveLength(2);
+  expect(failingMultiPosts.every((p) => p.pruneMissing === undefined && p.keepSessions === undefined)).toBe(true);
 });

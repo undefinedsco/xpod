@@ -1099,4 +1099,148 @@ describe('HostSessionSyncService real drizzle-solid persistence & idempotency', 
     });
     expect(afterUnscoped.json.sessions.map((s: any) => s.nativeSessionId)).toEqual(['cx-other-dev']);
   });
+
+  it('supports multi-batch keepSessions on POST /api/host-sessions/sync and fails closed on malformed or oversized keepSessions', async () => {
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, {
+      dataPlane: new HostSessionDataPlane({ catalog, router: new HostTransportRouter([]) }),
+    });
+    const auth = { type: 'solid', webId: WEB_ID, requestedPodUrl: POD_URL };
+    const headers = { 'x-xpod-pod-url': POD_URL };
+    const postSync = routes.get('POST /api/host-sessions/sync')!;
+    const getSessions = routes.get('GET /api/host-sessions')!;
+
+    const makeItem = (harnessId: string, nativeSessionId: string) => ({
+      harnessId,
+      harnessName: harnessId,
+      nativeSessionId,
+      title: `${harnessId} ${nativeSessionId}`,
+      status: 'completed',
+      resumable: true,
+      createdAt: '2026-12-30T01:00:00.000Z',
+      updatedAt: '2026-12-30T01:00:00.000Z',
+      messageCount: 1,
+    });
+
+    // Seed vanished session + chunk1 session + chunk2 session + unrelated harness + unrelated device.
+    await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_mb_1',
+        deviceId: 'dev_mb_1',
+        sessions: [
+          makeItem('codex', 'cx-vanished-1'),
+          makeItem('codex', 'cx-vanished-2'),
+          makeItem('claude-code', 'cc-keep'),
+        ],
+      },
+    });
+    await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_mb_2',
+        deviceId: 'dev_mb_2',
+        sessions: [makeItem('codex', 'cx-other-dev')],
+      },
+    });
+
+    // Chunk 1 uploads cx-chunk-1 without pruneMissing.
+    const chunk1 = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_mb_1',
+        deviceId: 'dev_mb_1',
+        sessions: [makeItem('codex', 'cx-chunk-1')],
+      },
+    });
+    expect(chunk1.status).toBe(200);
+    expect(chunk1.json.pruned).toBe(0);
+
+    // Malformed keepSessions fails closed (pruned: 0, vanished sessions remain).
+    const malformed = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_mb_1',
+        deviceId: 'dev_mb_1',
+        pruneMissing: true,
+        scannedHarnesses: ['codex'],
+        keepSessions: [
+          { harnessId: 'codex', nativeSessionId: 'cx-chunk-1' },
+          { harnessId: 'codex', nativeSessionId: '   ' },
+        ],
+        sessions: [makeItem('codex', 'cx-chunk-2')],
+      },
+    });
+    expect(malformed.status).toBe(200);
+    expect(malformed.json.pruned).toBe(0);
+
+    // Oversized keepSessions (> 500 items) fails closed.
+    const oversized = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_mb_1',
+        deviceId: 'dev_mb_1',
+        pruneMissing: true,
+        scannedHarnesses: ['codex'],
+        keepSessions: Array.from({ length: 501 }, (_, i) => ({
+          harnessId: 'codex',
+          nativeSessionId: `cx-over-${i}`,
+        })),
+        sessions: [makeItem('codex', 'cx-chunk-2')],
+      },
+    });
+    expect(oversized.status).toBe(200);
+    expect(oversized.json.pruned).toBe(0);
+
+    // Chunk 2 with valid keepSessions (including chunk 1) keeps cx-chunk-1 & cx-chunk-2,
+    // preserves cc-keep and cx-other-dev, and prunes only cx-vanished-1 & cx-vanished-2.
+    const chunk2 = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_mb_1',
+        deviceId: 'dev_mb_1',
+        pruneMissing: true,
+        scannedHarnesses: ['codex'],
+        keepSessions: [
+          { harnessId: ' Codex ', nativeSessionId: ' cx-chunk-1 ' },
+          { harnessId: 'codex', nativeSessionId: 'cx-chunk-2' },
+        ],
+        sessions: [makeItem('codex', 'cx-chunk-2')],
+      },
+    });
+    expect(chunk2.status).toBe(200);
+    expect(chunk2.json.pruned).toBe(2);
+
+    const remaining = await invokeRoute(getSessions, {
+      method: 'GET',
+      url: '/api/host-sessions?limit=50',
+      auth,
+      headers,
+    });
+    expect(remaining.json.sessions.map((s: any) => s.nativeSessionId).sort()).toEqual([
+      'cc-keep',
+      'cx-chunk-1',
+      'cx-chunk-2',
+      'cx-other-dev',
+    ]);
+  });
 });

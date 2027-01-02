@@ -12,6 +12,7 @@ import {
 import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
 import type {
+  HostHarnessKeepSessionRef,
   HostHarnessSessionSummary,
   HostHarnessSyncBatch,
   HostHarnessSyncCapability,
@@ -161,6 +162,7 @@ export function buildHostSessionSyncPayload(params: {
   hostname?: string;
   pruneMissing?: boolean;
   scannedHarnesses?: string[];
+  keepSessions?: HostHarnessKeepSessionRef[];
   harnesses?: HostHarnessSyncCapability[];
   sessions: HostHarnessSessionSummary[];
 }): HostHarnessSyncBatch {
@@ -176,6 +178,7 @@ export function buildHostSessionSyncPayload(params: {
     syncedAt,
     ...(params.pruneMissing ? { pruneMissing: true } : {}),
     ...(params.scannedHarnesses && params.scannedHarnesses.length > 0 ? { scannedHarnesses: params.scannedHarnesses } : {}),
+    ...(params.keepSessions && params.keepSessions.length > 0 ? { keepSessions: params.keepSessions } : {}),
     ...(params.harnesses && params.harnesses.length > 0 ? { harnesses: params.harnesses } : {}),
     sessions: params.sessions,
   };
@@ -503,11 +506,16 @@ export async function runHostSessionSyncLoop(
       } else {
         const hostname = hostnameImpl();
         const chunks = changed.length > 0 ? chunkHostSessions(changed, batchSize) : [[]];
-        const shouldPruneMissing = isFullResync
+        const shouldPruneOnFinalChunk = isFullResync
           && scannedCount < limit
           && changed.length === scannedCount
-          && chunks.length === 1
           && scannedHarnesses.length > 0;
+        const keepSessions: HostHarnessKeepSessionRef[] | undefined = shouldPruneOnFinalChunk
+          ? enriched.map((session) => ({
+            harnessId: session.harnessId.trim().toLowerCase(),
+            nativeSessionId: session.nativeSessionId.trim(),
+          }))
+          : undefined;
         let cycleError: string | undefined;
         let cycleUnsupported404 = false;
         let epochResyncTriggered = false;
@@ -515,13 +523,21 @@ export async function runHostSessionSyncLoop(
         for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
           const chunk = chunks[chunkIndex]!;
           if (options.signal?.aborted) break;
+          const isFinalChunk = chunkIndex === chunks.length - 1;
+          const attachPrune = shouldPruneOnFinalChunk && isFinalChunk && !cycleError && !cycleUnsupported404;
           const payload = buildHostSessionSyncPayload({
             deviceId,
             hostId: options.hostId,
             hostName: options.hostName,
             hostname,
             syncedAt: nowImpl().toISOString(),
-            ...(shouldPruneMissing ? { pruneMissing: true, scannedHarnesses } : {}),
+            ...(attachPrune
+              ? {
+                pruneMissing: true,
+                scannedHarnesses,
+                ...(keepSessions && keepSessions.length > 0 ? { keepSessions } : {}),
+              }
+              : {}),
             ...(chunkIndex === 0 && harnesses.length > 0 ? { harnesses } : {}),
             sessions: chunk,
           });
