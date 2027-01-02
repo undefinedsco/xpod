@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import { afterEach, describe, expect, test } from 'bun:test';
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import * as path from 'node:path';
 import {
@@ -316,9 +316,148 @@ describe('Antigravity native App -> CLI migration', () => {
 
     // Summary row healed with app_data_dir = 'antigravity-cli'.
     const summaryDb = new Database(path.join(cliRoot, 'conversation_summaries.db'), { readonly: true });
-    const row = summaryDb.query('SELECT app_data_dir FROM conversation_summaries WHERE conversation_id = ?').get(sessionId) as { app_data_dir: string };
+    const row = summaryDb.query('SELECT app_data_dir, title FROM conversation_summaries WHERE conversation_id = ?').get(sessionId) as { app_data_dir: string; title: string };
     summaryDb.close();
     expect(row.app_data_dir).toBe('antigravity-cli');
+    expect(row.title).toBe('Desktop App Chat');
+
+    // Update CLI summary row to a newer title/step_count and rerun — INSERT OR IGNORE must NOT clobber it.
+    const updateSummaryDb = new Database(path.join(cliRoot, 'conversation_summaries.db'));
+    updateSummaryDb.prepare('UPDATE conversation_summaries SET title = ?, step_count = ? WHERE conversation_id = ?').run('Newer CLI Title', 42, sessionId);
+    updateSummaryDb.close();
+
+    const third = await migrateAntigravityAppSessionToCli({
+      nativeSessionId: sessionId,
+      sourcePath: appTranscriptPath,
+      appBrainRoots: [appBrainRoot],
+      cliBrainRoots: [cliBrainRoot],
+    });
+    expect(third.migrated).toBe(true);
+
+    const checkSummaryDb = new Database(path.join(cliRoot, 'conversation_summaries.db'), { readonly: true });
+    const keptSummary = checkSummaryDb.query('SELECT title, step_count, app_data_dir FROM conversation_summaries WHERE conversation_id = ?').get(sessionId) as {
+      title: string;
+      step_count: number;
+      app_data_dir: string;
+    };
+    checkSummaryDb.close();
+    expect(keptSummary).toEqual({
+      title: 'Newer CLI Title',
+      step_count: 42,
+      app_data_dir: 'antigravity-cli',
+    });
+  });
+
+  test('reads WAL-mode conversation_summaries.db without creating -shm in App dir', async () => {
+    const { appRoot, cliRoot, appBrainRoot, cliBrainRoot } = await makeTempHome();
+    const sessionId = 'wal-summary-session-1';
+    const { appTranscriptPath } = await seedAppSession(appRoot, appBrainRoot, sessionId, { withSummary: false });
+
+    const appSummaryDbPath = path.join(appRoot, 'conversation_summaries.db');
+    const appSummaryDb = new Database(appSummaryDbPath);
+    appSummaryDb.exec('PRAGMA journal_mode = WAL;');
+    appSummaryDb.exec('PRAGMA wal_autocheckpoint = 0;');
+    appSummaryDb.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL DEFAULT '',
+        preview TEXT NOT NULL DEFAULT '',
+        step_count INTEGER NOT NULL DEFAULT 0,
+        last_modified_time TEXT NOT NULL,
+        workspace_uris TEXT NOT NULL DEFAULT '',
+        app_data_dir TEXT NOT NULL DEFAULT ''
+      );
+    `);
+    appSummaryDb.prepare(
+      `INSERT INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, app_data_dir)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(sessionId, 'WAL Summary Title', 'WAL preview', 7, '2026-12-28T10:00:00.000Z', '["file:///repo"]', 'antigravity');
+    appSummaryDb.close(false);
+    await rm(`${appSummaryDbPath}-shm`, { force: true });
+
+    const beforeAppRootEntries = (await readdir(appRoot)).sort();
+    expect(beforeAppRootEntries).not.toContain('conversation_summaries.db-shm');
+
+    createCliSummaryDb(path.join(cliRoot, 'conversation_summaries.db'));
+    const result = await migrateAntigravityAppSessionToCli({
+      nativeSessionId: sessionId,
+      sourcePath: appTranscriptPath,
+      appBrainRoots: [appBrainRoot],
+      cliBrainRoots: [cliBrainRoot],
+    });
+    expect(result.migrated).toBe(true);
+
+    // Zero -shm file created inside App root.
+    expect((await readdir(appRoot)).sort()).toEqual(beforeAppRootEntries);
+
+    const cliSummaryDb = new Database(path.join(cliRoot, 'conversation_summaries.db'), { readonly: true });
+    const row = cliSummaryDb.query('SELECT title, step_count, app_data_dir FROM conversation_summaries WHERE conversation_id = ?').get(sessionId) as {
+      title: string;
+      step_count: number;
+      app_data_dir: string;
+    };
+    cliSummaryDb.close();
+    expect(row).toEqual({
+      title: 'WAL Summary Title',
+      step_count: 7,
+      app_data_dir: 'antigravity-cli',
+    });
+  });
+
+  test('rejects symlinked source DB, brain dir, and annotation files escaping or linking', async () => {
+    const { appRoot, cliRoot, appBrainRoot, cliBrainRoot } = await makeTempHome();
+    const outsideDir = await mkdtemp(path.join(tmpdir(), 'xpod-agy-outside-'));
+    tempDirs.push(outsideDir);
+    const outsideSecretDb = path.join(outsideDir, 'secret.db');
+    const outsideSecretBrain = path.join(outsideDir, 'secret-brain');
+    const outsideSecretNote = path.join(outsideDir, 'secret.pbtxt');
+    await writeFile(outsideSecretDb, 'secret-db', 'utf8');
+    await mkdir(path.join(outsideSecretBrain, '.system_generated', 'logs'), { recursive: true });
+    await writeFile(path.join(outsideSecretBrain, '.system_generated', 'logs', 'transcript.jsonl'), '{}\n', 'utf8');
+    await writeFile(outsideSecretNote, 'secret-note', 'utf8');
+
+    // 1. Symlinked conversations/<id>.db
+    const dbSymId = 'sym-db-1';
+    const dbSymTranscript = path.join(appBrainRoot, dbSymId, '.system_generated', 'logs', 'transcript.jsonl');
+    await mkdir(path.dirname(dbSymTranscript), { recursive: true });
+    await writeFile(dbSymTranscript, '{}\n', 'utf8');
+    await symlink(outsideSecretDb, path.join(appRoot, 'conversations', `${dbSymId}.db`));
+    await expect(migrateAntigravityAppSessionToCli({
+      nativeSessionId: dbSymId,
+      sourcePath: dbSymTranscript,
+      appBrainRoots: [appBrainRoot],
+      cliBrainRoots: [cliBrainRoot],
+    })).rejects.toThrow(/symlink/iu);
+
+    // 2. Symlinked brain/<id>
+    const brainSymId = 'sym-brain-1';
+    const brainSymPath = path.join(appBrainRoot, brainSymId);
+    await symlink(outsideSecretBrain, brainSymPath);
+    const srcDb = new Database(path.join(appRoot, 'conversations', `${brainSymId}.db`));
+    srcDb.exec('CREATE TABLE turns (id INTEGER PRIMARY KEY);');
+    srcDb.close();
+    await expect(migrateAntigravityAppSessionToCli({
+      nativeSessionId: brainSymId,
+      sourcePath: path.join(brainSymPath, '.system_generated', 'logs', 'transcript.jsonl'),
+      appBrainRoots: [appBrainRoot],
+      cliBrainRoots: [cliBrainRoot],
+    })).rejects.toThrow(/outside|symlink/iu);
+
+    // 3. Symlinked annotations/<id>.pbtxt
+    const noteSymId = 'sym-note-1';
+    const { appTranscriptPath: noteSymTranscript } = await seedAppSession(appRoot, appBrainRoot, noteSymId, { withSummary: false });
+    await rm(path.join(appRoot, 'annotations', `${noteSymId}.pbtxt`), { force: true });
+    await symlink(outsideSecretNote, path.join(appRoot, 'annotations', `${noteSymId}.pbtxt`));
+    await expect(migrateAntigravityAppSessionToCli({
+      nativeSessionId: noteSymId,
+      sourcePath: noteSymTranscript,
+      appBrainRoots: [appBrainRoot],
+      cliBrainRoots: [cliBrainRoot],
+    })).rejects.toThrow(/symlink/iu);
+
+    expect(await readdir(cliBrainRoot)).toEqual([]);
+    expect(await stat(outsideSecretNote)).toBeTruthy();
+    expect(cliRoot).toBeTruthy();
   });
 
   test('rejects path traversal and invalid nativeSessionId values', async () => {

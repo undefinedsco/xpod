@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto';
-import { chmod, copyFile, cp, mkdir, mkdtemp, rename, rm, stat } from 'node:fs/promises';
+import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, realpath, rename, rm, stat } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -84,6 +84,48 @@ function isStrictSubpath(candidatePath: string, rootDir: string): boolean {
   const resolvedCandidate = path.resolve(candidatePath);
   const prefix = resolvedRoot.endsWith(path.sep) ? resolvedRoot : `${resolvedRoot}${path.sep}`;
   return resolvedCandidate.startsWith(prefix);
+}
+
+async function canonicalizeExistingOrResolved(target: string): Promise<string> {
+  const resolved = path.resolve(target);
+  try {
+    return await realpath(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+/**
+ * Verify `targetPath` is not a symlink and, when it exists, resolves strictly
+ * inside `rootDir` via `realpath()`. Returns `true` when the path exists and
+ * matches `expectedKind`, `false` on `ENOENT`, and throws on symlinks or escapes.
+ */
+async function assertNotSymlinkAndContained(
+  targetPath: string,
+  rootDir: string,
+  expectedKind: 'file' | 'dir',
+): Promise<boolean> {
+  let info;
+  try {
+    info = await lstat(targetPath);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      return false;
+    }
+    throw error;
+  }
+  if (info.isSymbolicLink()) {
+    throw new Error(`Invalid migration path: symlinks are not allowed (${path.basename(targetPath)})`);
+  }
+  if (expectedKind === 'file' ? !info.isFile() : !info.isDirectory()) {
+    return false;
+  }
+  const realRoot = await canonicalizeExistingOrResolved(rootDir);
+  const realTarget = await realpath(targetPath);
+  if (!isStrictSubpath(realTarget, realRoot)) {
+    throw new Error(`Invalid migration path: resolved target escapes allowed root (${path.basename(targetPath)})`);
+  }
+  return true;
 }
 
 function validateMigrationSessionId(raw: string): string {
@@ -218,18 +260,16 @@ async function snapshotSqliteDbReadOnly(srcDbPath: string, tmpDestPath: string):
 async function openAppSummaryDbReadOnly(
   appSummaryDbPath: string,
 ): Promise<{ db: SqliteDatabase; cleanup: () => Promise<void> } | null> {
-  const direct = await openSqliteDatabase(appSummaryDbPath, { readonly: true });
-  if (direct) {
-    return { db: direct, cleanup: async () => undefined };
-  }
+  const walPresent = await hasNonEmptyWal(appSummaryDbPath);
+  const shmPresent = await fileExistsAsRegularFile(`${appSummaryDbPath}-shm`);
 
-  if (await hasNonEmptyWal(appSummaryDbPath)) {
+  const openIsolatedWalCopy = async (): Promise<{ db: SqliteDatabase; cleanup: () => Promise<void> } | null> => {
     const tempDir = await mkdtemp(path.join(os.tmpdir(), 'xpod-agy-summary-'));
     const tempCopyBase = path.join(tempDir, 'conversation_summaries.db');
     try {
       await copyFile(appSummaryDbPath, tempCopyBase);
       await copyFile(`${appSummaryDbPath}-wal`, `${tempCopyBase}-wal`);
-      if (await fileExistsAsRegularFile(`${appSummaryDbPath}-shm`)) {
+      if (shmPresent) {
         await copyFile(`${appSummaryDbPath}-shm`, `${tempCopyBase}-shm`);
       }
       const copyDb = await openSqliteDatabase(tempCopyBase, { readonly: false });
@@ -246,6 +286,21 @@ async function openAppSummaryDbReadOnly(
     }
     await rm(tempDir, { recursive: true, force: true });
     return null;
+  };
+
+  // Never open a WAL-mode DB without an existing -shm directly, or SQLite may
+  // attempt to create -shm inside the read-only App directory.
+  if (walPresent && !shmPresent) {
+    return openIsolatedWalCopy();
+  }
+
+  const direct = await openSqliteDatabase(appSummaryDbPath, { readonly: true });
+  if (direct) {
+    return { db: direct, cleanup: async () => undefined };
+  }
+
+  if (walPresent) {
+    return openIsolatedWalCopy();
   }
 
   const immutableUrl = pathToFileURL(appSummaryDbPath);
@@ -284,7 +339,20 @@ async function ensureSummaryRow(
   if (!isStrictSubpath(appSummaryDb, appRoot) || !isStrictSubpath(cliSummaryDb, cliRoot)) {
     return;
   }
-  if (!(await fileExistsAsRegularFile(appSummaryDb)) || !(await fileExistsAsRegularFile(cliSummaryDb))) {
+  let appExists = false;
+  let cliExists = false;
+  try {
+    appExists = await assertNotSymlinkAndContained(appSummaryDb, appRoot, 'file');
+    cliExists = await assertNotSymlinkAndContained(cliSummaryDb, cliRoot, 'file');
+    if (appExists) {
+      await assertNotSymlinkAndContained(`${appSummaryDb}-wal`, appRoot, 'file');
+      await assertNotSymlinkAndContained(`${appSummaryDb}-shm`, appRoot, 'file');
+    }
+  } catch {
+    // Summary DB sync is strictly best-effort; refuse symlinks/escapes quietly.
+    return;
+  }
+  if (!appExists || !cliExists) {
     return;
   }
 
@@ -319,7 +387,7 @@ async function ensureSummaryRow(
 
     getStmt(
       cliDb,
-      `INSERT OR REPLACE INTO conversation_summaries (${colSql}) VALUES (${placeholders})`,
+      `INSERT OR IGNORE INTO conversation_summaries (${colSql}) VALUES (${placeholders})`,
     ).run(...values);
   } catch {
     // Summary DB sync is strictly best-effort so missing tables/locks never block migration.
@@ -340,35 +408,45 @@ async function ensureSummaryRow(
   }
 }
 
-function resolveMatchingRoots(
+async function resolveMatchingRoots(
   sourcePath: string,
   appBrainRoots: readonly string[],
   cliBrainRoots: readonly string[],
-): { appBrainRoot: string; cliBrainRoot: string; appRoot: string; cliRoot: string } {
-  const normalizedSource = path.resolve(sourcePath);
+): Promise<{
+  appBrainRoot: string;
+  cliBrainRoot: string;
+  appRoot: string;
+  cliRoot: string;
+  configuredCliBrainRoot: string;
+}> {
+  const canonicalSource = await canonicalizeExistingOrResolved(sourcePath);
   let matchedIndex = -1;
+  let matchedCanonicalAppBrainRoot = '';
   for (let i = 0; i < appBrainRoots.length; i += 1) {
     const candidateRoot = appBrainRoots[i];
     if (!candidateRoot) continue;
-    if (isStrictSubpath(normalizedSource, candidateRoot)) {
+    const canonicalRoot = await canonicalizeExistingOrResolved(candidateRoot);
+    if (isStrictSubpath(canonicalSource, canonicalRoot)) {
       matchedIndex = i;
+      matchedCanonicalAppBrainRoot = canonicalRoot;
       break;
     }
   }
   if (matchedIndex === -1) {
     throw new Error('Antigravity session sourcePath is outside the configured Desktop App brain roots');
   }
-  const appBrainRoot = path.resolve(appBrainRoots[matchedIndex]!);
   const matchedCliBrainRoot = cliBrainRoots[matchedIndex] ?? cliBrainRoots[0];
   if (!matchedCliBrainRoot) {
     throw new Error('No Antigravity CLI brain root configured for session migration');
   }
-  const cliBrainRoot = path.resolve(matchedCliBrainRoot);
+  const configuredCliBrainRoot = path.resolve(matchedCliBrainRoot);
+  const cliBrainRoot = await canonicalizeExistingOrResolved(matchedCliBrainRoot);
   return {
-    appBrainRoot,
+    appBrainRoot: matchedCanonicalAppBrainRoot,
     cliBrainRoot,
-    appRoot: path.dirname(appBrainRoot),
+    appRoot: path.dirname(matchedCanonicalAppBrainRoot),
     cliRoot: path.dirname(cliBrainRoot),
+    configuredCliBrainRoot,
   };
 }
 
@@ -384,7 +462,7 @@ export async function migrateAntigravityAppSessionToCli(
   options: MigrateAntigravitySessionOptions,
 ): Promise<MigrateAntigravitySessionResult> {
   const sessionId = validateMigrationSessionId(options.nativeSessionId);
-  const { appBrainRoot, cliBrainRoot, appRoot, cliRoot } = resolveMatchingRoots(
+  const { appBrainRoot, cliBrainRoot, appRoot, cliRoot, configuredCliBrainRoot } = await resolveMatchingRoots(
     options.sourcePath,
     options.appBrainRoots,
     options.cliBrainRoots,
@@ -397,6 +475,7 @@ export async function migrateAntigravityAppSessionToCli(
   const srcBrainDir = path.join(appBrainRoot, sessionId);
   const dstBrainDir = path.join(cliBrainRoot, sessionId);
   const cliTranscriptPath = path.join(dstBrainDir, '.system_generated', 'logs', 'transcript.jsonl');
+  const returnedTranscriptPath = path.join(configuredCliBrainRoot, sessionId, '.system_generated', 'logs', 'transcript.jsonl');
 
   const srcAnnotationPath = path.join(appRoot, 'annotations', `${sessionId}.pbtxt`);
   const cliAnnotationsDir = path.join(cliRoot, 'annotations');
@@ -415,26 +494,49 @@ export async function migrateAntigravityAppSessionToCli(
     throw new Error('Invalid nativeSessionId: resolved migration path escapes allowed root');
   }
 
+  // Reject symlinks and verify realpath containment on source and destination entries.
+  const dstDbExists = await assertNotSymlinkAndContained(dstDbPath, cliRoot, 'file');
+  const dstBrainExists = await assertNotSymlinkAndContained(dstBrainDir, cliRoot, 'dir');
+  const cliTranscriptExists = dstBrainExists
+    ? await assertNotSymlinkAndContained(cliTranscriptPath, cliRoot, 'file')
+    : false;
+  const dstAnnotationExists = await assertNotSymlinkAndContained(dstAnnotationPath, cliRoot, 'file');
+
   // Idempotent fast path when both DB and brain transcript already exist in CLI root.
-  if (
-    (await fileExistsAsRegularFile(dstDbPath))
-    && (await fileExistsAsRegularFile(cliTranscriptPath))
-  ) {
+  if (dstDbExists && cliTranscriptExists) {
     await ensureSummaryRow(appRoot, cliRoot, sessionId);
     return {
       migrated: true,
-      sourcePath: cliTranscriptPath,
+      sourcePath: returnedTranscriptPath,
       note: ANTIGRAVITY_MIGRATION_NOTE,
     };
   }
 
+  // Pre-validate all source entries (no symlinks, strict realpath containment) before writing anything.
+  const srcDbExists = !dstDbExists
+    ? await assertNotSymlinkAndContained(srcDbPath, appRoot, 'file')
+    : false;
+  if (!dstDbExists) {
+    if (!srcDbExists) {
+      throw new Error(`Antigravity Desktop App conversation database not found for session "${sessionId}"`);
+    }
+    await assertNotSymlinkAndContained(`${srcDbPath}-wal`, appRoot, 'file');
+    await assertNotSymlinkAndContained(`${srcDbPath}-shm`, appRoot, 'file');
+  }
+  const srcBrainExists = !cliTranscriptExists
+    ? await assertNotSymlinkAndContained(srcBrainDir, appRoot, 'dir')
+    : false;
+  if (!cliTranscriptExists && !srcBrainExists) {
+    throw new Error(`Antigravity Desktop App brain directory not found for session "${sessionId}"`);
+  }
+  const srcAnnotationExists = !dstAnnotationExists
+    ? await assertNotSymlinkAndContained(srcAnnotationPath, appRoot, 'file')
+    : false;
+
   const nonce = randomBytes(6).toString('hex');
 
   // 1. Copy conversations/<id>.db atomically with mode 0600 (WAL-safe, read-only on App root).
-  if (!(await fileExistsAsRegularFile(dstDbPath))) {
-    if (!(await fileExistsAsRegularFile(srcDbPath))) {
-      throw new Error(`Antigravity Desktop App conversation database not found for session "${sessionId}"`);
-    }
+  if (!dstDbExists) {
     await mkdir(cliConversationsDir, { recursive: true, mode: 0o700 });
     const tmpDbPath = path.join(cliConversationsDir, `.${sessionId}.${nonce}.db.tmp`);
     try {
@@ -447,20 +549,18 @@ export async function migrateAntigravityAppSessionToCli(
     }
   }
 
-  // 2. Recursively copy brain/<id>/ via temp dir + atomic rename.
-  if (!(await fileExistsAsRegularFile(cliTranscriptPath))) {
-    if (!(await dirExists(srcBrainDir))) {
-      throw new Error(`Antigravity Desktop App brain directory not found for session "${sessionId}"`);
-    }
+  // 2. Recursively copy brain/<id>/ via temp dir + atomic rename (never follow symlinks).
+  if (!cliTranscriptExists) {
     await mkdir(cliBrainRoot, { recursive: true, mode: 0o700 });
     const tmpBrainDir = path.join(cliBrainRoot, `.${sessionId}.${nonce}.tmp`);
     try {
       await cp(srcBrainDir, tmpBrainDir, {
         recursive: true,
         preserveTimestamps: true,
+        dereference: false,
         force: true,
       });
-      if (await dirExists(dstBrainDir)) {
+      if (dstBrainExists) {
         await rm(dstBrainDir, { recursive: true, force: true });
       }
       await rename(tmpBrainDir, dstBrainDir);
@@ -471,7 +571,7 @@ export async function migrateAntigravityAppSessionToCli(
   }
 
   // 3. Copy annotations/<id>.pbtxt if present and not yet copied.
-  if ((await fileExistsAsRegularFile(srcAnnotationPath)) && !(await fileExistsAsRegularFile(dstAnnotationPath))) {
+  if (!dstAnnotationExists && srcAnnotationExists) {
     await mkdir(cliAnnotationsDir, { recursive: true, mode: 0o700 });
     const tmpAnnotationPath = path.join(cliAnnotationsDir, `.${sessionId}.${nonce}.pbtxt.tmp`);
     try {
@@ -484,12 +584,12 @@ export async function migrateAntigravityAppSessionToCli(
     }
   }
 
-  // 4. Best-effort upsert of conversation_summaries.db row with app_data_dir = 'antigravity-cli'.
+  // 4. Best-effort insert (non-clobbering) of conversation_summaries.db row with app_data_dir = 'antigravity-cli'.
   await ensureSummaryRow(appRoot, cliRoot, sessionId);
 
   return {
     migrated: true,
-    sourcePath: cliTranscriptPath,
+    sourcePath: returnedTranscriptPath,
     note: ANTIGRAVITY_MIGRATION_NOTE,
   };
 }

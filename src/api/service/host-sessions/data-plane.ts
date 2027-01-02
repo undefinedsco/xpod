@@ -585,6 +585,47 @@ export class HostSessionDataPlane {
         };
       }
 
+      if (mode === 'fork' && routed.result.migrated === true) {
+        const replyText = typeof routed.result.replyText === 'string' ? routed.result.replyText : undefined;
+        const nowIso = this.now().toISOString();
+        const migratedModel = typeof routed.result.model === 'string' && routed.result.model.trim()
+          ? routed.result.model.trim()
+          : entry.model;
+        const { sourcePath: _droppedAppSourcePath, ...entryWithoutSourcePath } = entry;
+
+        await this.catalog.upsertBatch(ownerWebId, [ {
+          ...entryWithoutSourcePath,
+          ...(migratedModel ? { model: migratedModel } : {}),
+          status: 'completed',
+          sessionStatus: 'completed',
+          resumable: true,
+          canTakeover: true,
+          canFork: true,
+          canMigrate: false,
+          canContinueWhileActive: true,
+          messageCount: entry.messageCount + 2,
+          ...(replyText ? { lastMessagePreview: sanitizeHostSessionText(replyText, 240) } : {}),
+          updatedAt: nowIso,
+          syncedAt: nowIso,
+        } ]);
+
+        return {
+          statusCode: 200,
+          payload: {
+            ...routed.result,
+            migrated: true,
+            sessionKey: entry.sessionKey,
+            sourceThreadId: entry.sessionKey,
+            sourceThreadIri,
+            threadId: entry.sessionKey,
+            threadIri: sourceThreadIri,
+            nativeSessionId: entry.nativeSessionId,
+            mode,
+            transportId: routed.transportId,
+          },
+        };
+      }
+
       if (mode === 'fork') {
         const forkedThreadId = `hs_fork_${randomBytes(8).toString('hex')}`;
         const rawNewNativeId = typeof routed.result.newNativeSessionId === 'string'
@@ -615,7 +656,7 @@ export class HostSessionDataPlane {
           ...(entry.cwd ? { cwd: entry.cwd } : {}),
           ...(entry.gitBranch ? { gitBranch: entry.gitBranch } : {}),
           ...(forkedModel ? { model: forkedModel } : {}),
-          ...(entry.sourcePath && routed.result.migrated !== true ? { sourcePath: entry.sourcePath } : {}),
+          ...(entry.sourcePath ? { sourcePath: entry.sourcePath } : {}),
           ...(entry.directUrl ? { directUrl: entry.directUrl } : {}),
           status: 'completed',
           sessionStatus: 'completed',
