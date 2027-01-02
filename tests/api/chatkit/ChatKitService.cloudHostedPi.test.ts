@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { ChatKitService } from '../../../src/api/chatkit/service';
+import { toThreadRef } from '../../../src/api/chatkit/types';
 import { InMemoryStore, type StoreContext } from '../../../src/api/chatkit/store';
 import type { RunExecutionBackend, RunExecutionInput } from '../../../src/api/runs/RunExecutionBackend';
 
@@ -116,6 +117,29 @@ describe('ChatKitService Cloud hosted Pi runtime', () => {
     });
     await collectSseEvents(service, { type: 'threads.create', params: { input: { content: [ { type: 'input_text', text: 'Hi' } ], inference_options: { model: 'linx' } } } }, ownerContext);
     expect(inputs[0].config.agentConfig).toMatchObject({ id: '__secretary__', model: 'linx', permissionMode: 'plan', allowedTools: [ 'pod_read' ], systemPrompt: 'You are Linx.' });
+  });
+
+  it('finishes the answer of the assistant when the page is closed', async () => {
+    const store = new InMemoryStore<StoreContext>();
+    let goOn = (): void => undefined;
+    const pageClosed = new Promise<void>((resolve) => { goOn = resolve; });
+    const service = new ChatKitService<StoreContext>({
+      store, enableAgentRuntime: true,
+      runExecutionBackend: { async *start() { yield { type: 'text', text: 'first ' }; await pageClosed; yield { type: 'text', text: 'second' }; } },
+      aiConnectionInvocationKeyIssuer: { issue: async () => issuedAiConnection },
+      hostedPiRuntime: { defaultModel: 'linx-lite', resolveDefaultWorkspace: async () => podWorkspace, resolveAgent: async () => ({ id: '__secretary__' }) },
+    });
+    const result = await service.process(JSON.stringify({ type: 'threads.create', params: { input: { content: [ { type: 'input_text', text: 'Hi' } ] } } }), ownerContext);
+    if (result.type !== 'streaming') throw new Error('expected a stream');
+    for await (const chunk of result.stream()) {
+      if (new TextDecoder().decode(chunk).includes('first ')) break;
+    }
+    goOn();
+    const answer = async () => {
+      const [ thread ] = (await store.loadThreads(1, undefined, 'desc', ownerContext)).data;
+      return (await store.loadThreadItems(toThreadRef({ thread_id: thread.id }), undefined, 10, 'asc', ownerContext)).data.find(item => item.type === 'assistant_message');
+    };
+    await vi.waitFor(async () => expect(await answer()).toMatchObject({ status: 'completed', content: [ { text: 'first second' } ] }));
   });
 
   it('allows explicit metadata.runtime Pi declaration without localStart when hostedPiRuntime is enabled', async () => {

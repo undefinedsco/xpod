@@ -65,6 +65,7 @@ import {
 import { isWorkspaceRef } from '../workspace/types';
 import type { WorkspaceRef } from '../workspace/types';
 import type { ResolvedAgentConfig } from '../../agents/config/types';
+import { ASSISTANT_AGENT_ID } from '../runs/PodAssistant';
 import {
   normalizeReconcilerOwner,
   reconcilerCoordinationMetadata,
@@ -750,14 +751,15 @@ export class ChatKitService<TContext = StoreContext> {
       ? applyInferenceOptionsToRuntimeConfig(resolvedRuntimeConfig, inferenceOptions)
       : null;
     if (runtimeConfig) {
-      for await (
-        const event of this.runStateCenter.startAgentRun({
-          thread,
-          userMessage,
-          context: executionContext,
-          runtimeConfig,
-        })
-      ) {
+      const events = this.runStateCenter.startAgentRun({
+        thread,
+        userMessage,
+        context: executionContext,
+        runtimeConfig,
+      });
+      // The assistant finishes its answer when the page is closed. Stopping it is a Run cancellation.
+      const outlivesClient = runtimeConfig.agentConfig?.id === ASSISTANT_AGENT_ID;
+      for await (const event of outlivesClient ? this.keepRunning(events) : events) {
         yield this.projectRunStateEvent(event);
       }
       return;
@@ -868,6 +870,38 @@ export class ChatKitService<TContext = StoreContext> {
         this.logger.warn(`Failed to auto-generate thread title: ${titleError.message}`);
         // Don't throw - title generation failure shouldn't affect the response
       }
+    }
+  }
+
+  /** Reads on to the end even when nobody takes the events any more. */
+  private async *keepRunning(events: AsyncIterable<RunStateEvent>): AsyncIterable<RunStateEvent> {
+    const pending: RunStateEvent[] = [];
+    let ended = false;
+    let left = false;
+    let failure: { error: unknown } | undefined;
+    let wake: (() => void) | undefined;
+    void (async () => {
+      try {
+        for await (const event of events) {
+          if (!left) pending.push(event);
+          wake?.();
+        }
+      } catch (error) {
+        failure = { error };
+        if (left) this.logger.error(`An answer failed after its client left: ${String(error)}`);
+      }
+      ended = true;
+      wake?.();
+    })();
+    try {
+      for (;;) {
+        while (pending.length > 0) yield pending.shift()!;
+        if (failure) throw failure.error;
+        if (ended) return;
+        await new Promise<void>((resolve) => { wake = resolve; });
+      }
+    } finally {
+      left = true;
     }
   }
 
