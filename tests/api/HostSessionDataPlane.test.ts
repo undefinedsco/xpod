@@ -1392,12 +1392,17 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
     const aliceRedisKey = redisCatalogKey(ALICE_WEB_ID);
     mockRedis.hashes.get(aliceRedisKey)!.set('corrupt_entry', '{not-json');
 
+    // Verify pruneDeviceSessions neither creates nor rotates catalogEpoch.
+    const epochKey = redisCatalogEpochKey();
+    const epochBefore = mockRedis.strings.get(epochKey);
+
     const keepSet = new Set([aliceKeep.sessionKey]);
     const harnessScope = new Set([' CODEX ']);
     const memPrunedScoped = await inMem.pruneDeviceSessions(ALICE_WEB_ID, 'dev_1', keepSet, harnessScope);
     const redisPrunedScoped = await redisStore.pruneDeviceSessions(ALICE_WEB_ID, 'dev_1', keepSet, harnessScope);
     expect(memPrunedScoped).toBe(2);
     expect(redisPrunedScoped).toBe(2);
+    expect(mockRedis.strings.get(epochKey)).toBe(epochBefore);
 
     const expectedAfterScoped = [
       aliceKeep.sessionKey,
@@ -1418,9 +1423,16 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
     const redisPrunedAll = await redisStore.pruneDeviceSessions(ALICE_WEB_ID, 'dev_1', keepSet);
     expect(memPrunedAll).toBe(1);
     expect(redisPrunedAll).toBe(1);
+    expect(mockRedis.strings.get(epochKey)).toBe(epochBefore);
 
-    const expectedAfterAll = [aliceKeep.sessionKey, aliceOtherDevice.sessionKey];
-    expect((await inMem.list(ALICE_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual(expectedAfterAll);
+    // Even when no epoch exists yet, pruneDeviceSessions must not create one.
+    mockRedis.strings.delete(epochKey);
+    const freshPruneCount = await redisStore.pruneDeviceSessions(ALICE_WEB_ID, 'dev_2', new Set());
+    expect(freshPruneCount).toBe(1);
+    expect(mockRedis.strings.has(epochKey)).toBe(false);
+
+    const expectedAfterAll = [aliceKeep.sessionKey];
+    expect((await inMem.list(ALICE_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual([aliceKeep.sessionKey, aliceOtherDevice.sessionKey]);
     expect((await redisStore.list(ALICE_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual(expectedAfterAll);
     expect((await redisStore.list(BOB_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual([bobSameDevice.sessionKey]);
     expect(await redisStore.listHarnesses(ALICE_WEB_ID, 'dev_1')).toHaveLength(1);

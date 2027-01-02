@@ -425,14 +425,29 @@ export async function runHostSessionSyncLoop(
         fullResyncInProgress = true;
       }
 
-      const scanned = await registry.scan({
-        homeDir: options.homeDir,
-        cwd: options.cwd,
-        limit,
-        withMessages,
-        maxMessages,
-        harnessIds: options.harnessIds,
-      });
+      let scanned: HostHarnessSessionSummary[];
+      let completeHarnesses: string[] = [];
+      if (typeof registry.scanWithReport === 'function') {
+        const report = await registry.scanWithReport({
+          homeDir: options.homeDir,
+          cwd: options.cwd,
+          limit,
+          withMessages,
+          maxMessages,
+          harnessIds: options.harnessIds,
+        });
+        scanned = report.sessions;
+        completeHarnesses = [...new Set(report.completeHarnesses.map((id) => id.trim().toLowerCase()).filter(Boolean))];
+      } else {
+        scanned = await registry.scan({
+          homeDir: options.homeDir,
+          cwd: options.cwd,
+          limit,
+          withMessages,
+          maxMessages,
+          harnessIds: options.harnessIds,
+        });
+      }
 
       if (options.signal?.aborted) break;
 
@@ -486,9 +501,7 @@ export async function runHostSessionSyncLoop(
       const harnessesChanged = hasDiscoveredModels && harnessesFingerprint !== lastSyncedHarnessesFingerprint;
 
       const isFullResync = lastFullResyncAtMs === undefined || fullResyncInProgress;
-      const scannedHarnesses = harnessFilter
-        ? [...harnessFilter]
-        : [...new Set(registry.list().map((scanner) => scanner.id.trim().toLowerCase()).filter(Boolean))];
+      const scannedHarnesses = completeHarnesses;
       const shouldEmptyPrune = isFullResync && scannedCount === 0 && scannedHarnesses.length > 0;
 
       if (changed.length === 0 && !harnessesChanged && !shouldEmptyPrune) {
@@ -507,7 +520,6 @@ export async function runHostSessionSyncLoop(
         const hostname = hostnameImpl();
         const chunks = changed.length > 0 ? chunkHostSessions(changed, batchSize) : [[]];
         const shouldPruneOnFinalChunk = isFullResync
-          && scannedCount < limit
           && changed.length === scannedCount
           && scannedHarnesses.length > 0;
         const keepSessions: HostHarnessKeepSessionRef[] | undefined = shouldPruneOnFinalChunk

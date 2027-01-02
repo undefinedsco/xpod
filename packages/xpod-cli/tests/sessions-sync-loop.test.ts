@@ -730,4 +730,145 @@ test('runHostSessionSyncLoop sends pruneMissing and keepSessions on final chunk 
   });
   expect(failingMultiPosts).toHaveLength(2);
   expect(failingMultiPosts.every((p) => p.pruneMissing === undefined && p.keepSessions === undefined)).toBe(true);
+
+  // Case 6: Per-harness truncation excludes truncated harness from scannedHarnesses
+  // while keeping complete harnesses eligible and preserving all 22 in keepSessions.
+  const perHarnessPosts: any[] = [];
+  const codex20 = Array.from({ length: 20 }, (_, i) => makeSession({
+    harnessId: 'codex',
+    nativeSessionId: `cx-cap-${i}`,
+    updatedAt: new Date(baseMs + i * 1_000).toISOString(),
+  }));
+  const claude2 = Array.from({ length: 2 }, (_, i) => makeSession({
+    harnessId: 'claude-code',
+    nativeSessionId: `cc-ok-${i}`,
+    updatedAt: new Date(baseMs + i * 1_000).toISOString(),
+  }));
+  await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-prune-per-harness',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry: new HostHarnessScannerRegistry()
+      .register({ id: 'codex', displayName: 'Codex', resumable: true, scan: async () => codex20 })
+      .register({ id: 'claude-code', displayName: 'Claude Code', resumable: true, scan: async () => claude2 }),
+    continuationRegistry: new HostHarnessContinuationRegistry(),
+    limit: 50,
+    batchSize: 20,
+    once: true,
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      perHarnessPosts.push(body);
+      return new Response(JSON.stringify({ syncedCount: body.sessions.length, pruned: 0 }), { status: 200 });
+    }) as typeof fetch,
+  });
+  expect(perHarnessPosts).toHaveLength(2);
+  expect(perHarnessPosts[0].pruneMissing).toBeUndefined();
+  expect(perHarnessPosts[1].pruneMissing).toBe(true);
+  expect(perHarnessPosts[1].scannedHarnesses).toEqual(['claude-code']);
+  expect(perHarnessPosts[1].keepSessions).toHaveLength(22);
+
+  // Case 7: Scanner error excludes failing harness from scannedHarnesses (never wipes its catalog).
+  const errorPosts: any[] = [];
+  const errorReportRegistry = new HostHarnessScannerRegistry()
+    .register({
+      id: 'codex',
+      displayName: 'Codex',
+      resumable: true,
+      scan: async () => { throw new Error('boom'); },
+    })
+    .register({ id: 'claude-code', displayName: 'Claude Code', resumable: true, scan: async () => claude2 });
+  const errorReport = await errorReportRegistry.scanWithReport({ limit: 50 });
+  expect(errorReport.failedHarnesses).toEqual(['codex']);
+  expect(errorReport.completeHarnesses).toEqual(['claude-code']);
+  await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-prune-error',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry: errorReportRegistry,
+    continuationRegistry: new HostHarnessContinuationRegistry(),
+    limit: 50,
+    batchSize: 5,
+    once: true,
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      errorPosts.push(body);
+      return new Response(JSON.stringify({ syncedCount: body.sessions.length, pruned: 0 }), { status: 200 });
+    }) as typeof fetch,
+  });
+  expect(errorPosts).toHaveLength(1);
+  expect(errorPosts[0].pruneMissing).toBe(true);
+  expect(errorPosts[0].scannedHarnesses).toEqual(['claude-code']);
+  expect(errorPosts[0].keepSessions).toHaveLength(2);
+
+  // Case 8: Mixed-case harnessIds filter still finds lowercase scanner instead of returning [].
+  const mixedCasePosts: any[] = [];
+  await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-prune-mixed',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry: new HostHarnessScannerRegistry().register({
+      id: 'codex',
+      displayName: 'Codex',
+      resumable: true,
+      scan: async () => [s1],
+    }),
+    continuationRegistry: new HostHarnessContinuationRegistry(),
+    harnessIds: ['Codex'],
+    limit: 50,
+    batchSize: 5,
+    once: true,
+    fetchImpl: (async (_url, init) => {
+      mixedCasePosts.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ syncedCount: 1, pruned: 0 }), { status: 200 });
+    }) as typeof fetch,
+  });
+  expect(mixedCasePosts).toHaveLength(1);
+  expect(mixedCasePosts[0].pruneMissing).toBe(true);
+  expect(mixedCasePosts[0].scannedHarnesses).toEqual(['codex']);
+  expect(mixedCasePosts[0].sessions.map((s: any) => s.nativeSessionId)).toEqual(['cx-prune-1']);
+  expect(mixedCasePosts[0].keepSessions).toEqual([{ harnessId: 'codex', nativeSessionId: 'cx-prune-1' }]);
+
+  // Case 9: Real Mac mini shape (19 AGY + 12 Claude + 2 Codex + empty opencode/pi, limit=50, batchSize=5)
+  // sends pruneMissing + all 5 complete harnesses + all 33 keepSessions on chunk 7.
+  const agy19 = Array.from({ length: 19 }, (_, i) => makeSession({
+    harnessId: 'antigravity',
+    nativeSessionId: `agy-mini-${i}`,
+    updatedAt: new Date(baseMs + i * 1_000).toISOString(),
+  }));
+  const claude12 = Array.from({ length: 12 }, (_, i) => makeSession({
+    harnessId: 'claude-code',
+    nativeSessionId: `cc-mini-${i}`,
+    updatedAt: new Date(baseMs + i * 1_000).toISOString(),
+  }));
+  const codex2 = Array.from({ length: 2 }, (_, i) => makeSession({
+    harnessId: 'codex',
+    nativeSessionId: `cx-mini-${i}`,
+    updatedAt: new Date(baseMs + i * 1_000).toISOString(),
+  }));
+  const miniPosts: any[] = [];
+  await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-prune-mini',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry: new HostHarnessScannerRegistry()
+      .register({ id: 'antigravity', displayName: 'Antigravity', resumable: true, scan: async () => agy19 })
+      .register({ id: 'claude-code', displayName: 'Claude Code', resumable: true, scan: async () => claude12 })
+      .register({ id: 'codex', displayName: 'Codex', resumable: true, scan: async () => codex2 })
+      .register({ id: 'opencode', displayName: 'OpenCode', resumable: true, scan: async () => [] })
+      .register({ id: 'pi', displayName: 'Pi', resumable: true, scan: async () => [] }),
+    continuationRegistry: new HostHarnessContinuationRegistry(),
+    limit: 50,
+    batchSize: 5,
+    once: true,
+    fetchImpl: (async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      miniPosts.push(body);
+      return new Response(JSON.stringify({ syncedCount: body.sessions.length, pruned: 0 }), { status: 200 });
+    }) as typeof fetch,
+  });
+  expect(miniPosts).toHaveLength(7);
+  expect(miniPosts.slice(0, 6).every((p) => p.pruneMissing === undefined && p.keepSessions === undefined)).toBe(true);
+  expect(miniPosts[6].pruneMissing).toBe(true);
+  expect(miniPosts[6].scannedHarnesses.sort()).toEqual(['antigravity', 'claude-code', 'codex', 'opencode', 'pi']);
+  expect(miniPosts[6].keepSessions).toHaveLength(33);
 });

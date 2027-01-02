@@ -583,9 +583,6 @@ export class RedisHostSessionCatalogStore implements HostSessionCatalogStore {
       const deleted = await this.client.hdel(key, ...chunk);
       pruned += typeof deleted === 'number' && Number.isFinite(deleted) ? deleted : chunk.length;
     }
-    if (pruned > 0) {
-      await this.touchCatalogEpoch();
-    }
     return pruned;
   }
 

@@ -1011,7 +1011,7 @@ describe('HostSessionSyncService real drizzle-solid persistence & idempotency', 
         hostId: 'host_prune_1',
         deviceId: 'dev_prune_1',
         pruneMissing: true,
-        scannedHarnesses: [' Codex ', ''],
+        scannedHarnesses: [' Codex '],
         sessions: [makeItem('codex', 'cx-keep')],
       },
     });
@@ -1030,22 +1030,31 @@ describe('HostSessionSyncService real drizzle-solid persistence & idempotency', 
       'cx-other-dev',
     ]);
 
-    // Non-empty scannedHarnesses containing only invalid IDs must fail closed (prune nothing).
-    const invalidScope = await invokeRoute(postSync, {
-      method: 'POST',
-      url: '/api/host-sessions/sync',
-      auth,
-      headers,
-      body: {
-        hostId: 'host_prune_1',
-        deviceId: 'dev_prune_1',
-        pruneMissing: true,
-        scannedHarnesses: ['bad id!'],
-        sessions: [],
-      },
-    });
-    expect(invalidScope.status).toBe(200);
-    expect(invalidScope.json.pruned).toBe(0);
+    // Malformed scannedHarnesses shapes must fail closed (never unscoped prune).
+    const invalidCases = [
+      { label: 'bad id', scannedHarnesses: ['bad id!'] },
+      { label: 'empty item mixed with valid', scannedHarnesses: ['codex', ''] },
+      { label: 'non-array string', scannedHarnesses: 'codex' },
+      { label: 'oversized > 32', scannedHarnesses: Array.from({ length: 33 }, (_, i) => `h-${i}`) },
+      { label: 'explicit empty array', scannedHarnesses: [] },
+    ];
+    for (const invalidCase of invalidCases) {
+      const invalidScope = await invokeRoute(postSync, {
+        method: 'POST',
+        url: '/api/host-sessions/sync',
+        auth,
+        headers,
+        body: {
+          hostId: 'host_prune_1',
+          deviceId: 'dev_prune_1',
+          pruneMissing: true,
+          scannedHarnesses: invalidCase.scannedHarnesses,
+          sessions: [],
+        },
+      });
+      expect(invalidScope.status).toBe(200);
+      expect(invalidScope.json.pruned).toBe(0);
+    }
 
     // Scoped empty full resync deletes the last remaining codex entry on dev_prune_1 only.
     const emptyScopedPrune = await invokeRoute(postSync, {

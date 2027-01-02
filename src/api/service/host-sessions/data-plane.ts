@@ -248,22 +248,19 @@ export class HostSessionDataPlane {
     await this.catalog.upsertBatch(ownerWebId, entries);
     let pruned = 0;
     if (batch.pruneMissing === true && this.catalog.pruneDeviceSessions) {
-      const rawHarnessesProvided = Boolean(
-        rawBatch
-        && typeof rawBatch === 'object'
-        && !Array.isArray(rawBatch)
-        && Array.isArray((rawBatch as Record<string, unknown>).scannedHarnesses)
-        && ((rawBatch as Record<string, unknown>).scannedHarnesses as unknown[]).length > 0,
-      );
-      const hasValidHarnesses = Boolean(batch.scannedHarnesses && batch.scannedHarnesses.length > 0);
-      if ((!rawHarnessesProvided || hasValidHarnesses) && !batch.keepSessionsInvalid) {
+      const hasScopedHarnesses = Array.isArray(batch.scannedHarnesses);
+      if (
+        !batch.scannedHarnessesInvalid
+        && !batch.keepSessionsInvalid
+        && (!hasScopedHarnesses || batch.scannedHarnesses!.length > 0)
+      ) {
         const keepSessionKeys = new Set(entries.map((entry) => entry.sessionKey));
         if (batch.keepSessions) {
           for (const ref of batch.keepSessions) {
             keepSessionKeys.add(deriveHostSessionCatalogKey(batch.deviceId, ref.harnessId, ref.nativeSessionId));
           }
         }
-        const harnessScope = hasValidHarnesses ? new Set(batch.scannedHarnesses) : undefined;
+        const harnessScope = hasScopedHarnesses ? new Set(batch.scannedHarnesses) : undefined;
         pruned = await this.catalog.pruneDeviceSessions(ownerWebId, batch.deviceId, keepSessionKeys, harnessScope);
       }
     }

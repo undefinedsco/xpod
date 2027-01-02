@@ -118,6 +118,7 @@ export type HostSessionSyncBatchInput = {
   syncedAt?: string;
   pruneMissing?: boolean;
   scannedHarnesses?: string[];
+  scannedHarnessesInvalid?: boolean;
   keepSessions?: HostSessionKeepRef[];
   harnesses?: HostHarnessCapabilityInput[];
   sessions: HostSessionInput[];
@@ -470,16 +471,31 @@ function sanitizeBatchHarnesses(raw: unknown): SanitizedHostHarnessCapability[] 
   return byId.size > 0 ? [...byId.values()] : undefined;
 }
 
-function sanitizeScannedHarnesses(raw: unknown): string[] | undefined {
-  if (!Array.isArray(raw)) return undefined;
+function sanitizeScannedHarnesses(raw: unknown): {
+  valid: boolean;
+  scannedHarnesses?: string[];
+} {
+  if (raw === undefined) {
+    return { valid: true };
+  }
+  if (!Array.isArray(raw) || raw.length > HOST_SESSION_MAX_HARNESSES) {
+    return { valid: false };
+  }
+  if (raw.length === 0) {
+    return { valid: true, scannedHarnesses: [] };
+  }
   const normalized = new Set<string>();
-  for (const item of raw.slice(0, HOST_SESSION_MAX_HARNESSES)) {
-    if (typeof item !== 'string') continue;
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      return { valid: false };
+    }
     const candidate = item.trim().toLowerCase();
-    if (!candidate || !/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(candidate)) continue;
+    if (!candidate || !/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(candidate)) {
+      return { valid: false };
+    }
     normalized.add(candidate);
   }
-  return normalized.size > 0 ? [...normalized] : undefined;
+  return { valid: true, scannedHarnesses: [...normalized] };
 }
 
 function sanitizeKeepSessions(raw: unknown): {
@@ -527,6 +543,7 @@ export function validateAndSanitizeBatch(raw: unknown): {
   syncedAt: string;
   pruneMissing?: boolean;
   scannedHarnesses?: string[];
+  scannedHarnessesInvalid?: boolean;
   keepSessions?: HostSessionKeepRef[];
   keepSessionsInvalid?: boolean;
   harnesses?: SanitizedHostHarnessCapability[];
@@ -668,7 +685,7 @@ export function validateAndSanitizeBatch(raw: unknown): {
   });
 
   const pruneMissing = raw.pruneMissing === true;
-  const scannedHarnesses = sanitizeScannedHarnesses(raw.scannedHarnesses);
+  const scannedHarnessesResult = sanitizeScannedHarnesses(raw.scannedHarnesses);
   const keepSessionsResult = sanitizeKeepSessions(raw.keepSessions);
   const harnesses = sanitizeBatchHarnesses(raw.harnesses);
   return {
@@ -677,7 +694,10 @@ export function validateAndSanitizeBatch(raw: unknown): {
     deviceId,
     syncedAt,
     ...(pruneMissing ? { pruneMissing: true } : {}),
-    ...(scannedHarnesses ? { scannedHarnesses } : {}),
+    ...(scannedHarnessesResult.valid && scannedHarnessesResult.scannedHarnesses !== undefined
+      ? { scannedHarnesses: scannedHarnessesResult.scannedHarnesses }
+      : {}),
+    ...(!scannedHarnessesResult.valid ? { scannedHarnessesInvalid: true } : {}),
     ...(keepSessionsResult.valid && keepSessionsResult.keepSessions !== undefined
       ? { keepSessions: keepSessionsResult.keepSessions }
       : {}),
