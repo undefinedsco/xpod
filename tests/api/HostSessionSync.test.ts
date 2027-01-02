@@ -803,4 +803,119 @@ describe('HostSessionSyncService real drizzle-solid persistence & idempotency', 
     expect(res2.json.catalogEpoch.length).toBeGreaterThan(0);
     expect(res2.json.catalogEpoch).not.toBe(res1a.json.catalogEpoch);
   });
+
+  it('fairly interleaves harnesses on unfiltered GET /api/host-sessions while keeping filtered and small lists newest-first', async () => {
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, {
+      dataPlane: new HostSessionDataPlane({ catalog, router: new HostTransportRouter([]) }),
+    });
+    const auth = { type: 'solid', webId: WEB_ID, requestedPodUrl: POD_URL };
+    const getHandler = routes.get('GET /api/host-sessions')!;
+    const baseTs = Date.parse('2026-12-30T00:00:00.000Z');
+    const makeSession = (harnessId: string, nativeSessionId: string, updatedAtMs: number) => ({
+      sessionKey: hostHarnessThreadLocalId('dev_sync_fair', harnessId, nativeSessionId),
+      ownerWebId: WEB_ID,
+      podUrl: POD_URL,
+      harnessId,
+      harnessName: harnessId,
+      nativeSessionId,
+      title: `${harnessId} ${nativeSessionId}`,
+      deviceId: 'dev_sync_fair',
+      hostId: 'host_sync_fair',
+      hostName: 'Mac mini',
+      status: 'completed' as const,
+      sessionStatus: 'completed' as const,
+      resumable: true,
+      canTakeover: true,
+      canFork: true,
+      messageCount: 1,
+      createdAt: new Date(updatedAtMs - 1_000).toISOString(),
+      updatedAt: new Date(updatedAtMs).toISOString(),
+      syncedAt: new Date(baseTs + 20_000_000).toISOString(),
+      surfaceRole: 'worker' as const,
+      hideableAsWorker: true as const,
+      source: 'host-harness' as const,
+    });
+
+    await catalog.upsertBatch(WEB_ID, [
+      ...Array.from({ length: 100 }, (_, i) => makeSession('codex', `cx-${i}`, baseTs + 10_000_000 + i * 1_000)),
+      ...Array.from({ length: 10 }, (_, i) => makeSession('antigravity', `agy-${i}`, baseTs + 2_000_000 + i * 1_000)),
+      ...Array.from({ length: 10 }, (_, i) => makeSession('claude-code', `cc-${i}`, baseTs + 1_000_000 + i * 1_000)),
+    ]);
+
+    const countByHarness = (sessions: Array<{ harnessId: string }>): Record<string, number> => {
+      const counts: Record<string, number> = {};
+      for (const session of sessions) {
+        counts[session.harnessId] = (counts[session.harnessId] ?? 0) + 1;
+      }
+      return counts;
+    };
+
+    const assertNewestFirst = (sessions: Array<{ updatedAt: string }>): void => {
+      for (let i = 1; i < sessions.length; i += 1) {
+        expect(Date.parse(sessions[i]!.updatedAt)).toBeLessThanOrEqual(Date.parse(sessions[i - 1]!.updatedAt));
+      }
+    };
+
+    const unfiltered = await invokeRoute(getHandler, {
+      method: 'GET',
+      url: '/api/host-sessions?limit=30',
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+    });
+    expect(unfiltered.status).toBe(200);
+    expect(unfiltered.json.sessions).toHaveLength(30);
+    expect(countByHarness(unfiltered.json.sessions)).toEqual({
+      codex: 10,
+      antigravity: 10,
+      'claude-code': 10,
+    });
+    assertNewestFirst(unfiltered.json.sessions);
+
+    const filtered = await invokeRoute(getHandler, {
+      method: 'GET',
+      url: '/api/host-sessions?harness=codex&limit=30',
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+    });
+    expect(filtered.status).toBe(200);
+    expect(filtered.json.sessions).toHaveLength(30);
+    expect(countByHarness(filtered.json.sessions)).toEqual({ codex: 30 });
+    assertNewestFirst(filtered.json.sessions);
+
+    const allRes = await invokeRoute(getHandler, {
+      method: 'GET',
+      url: '/api/host-sessions?limit=200',
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+    });
+    expect(allRes.status).toBe(200);
+    expect(allRes.json.sessions).toHaveLength(120);
+    assertNewestFirst(allRes.json.sessions);
+
+    const singleCatalog = new InMemoryHostSessionCatalogStore();
+    await singleCatalog.upsertBatch(
+      WEB_ID,
+      Array.from({ length: 15 }, (_, i) => makeSession('codex', `only-${i}`, baseTs + i * 1_000)),
+    );
+    const { routes: singleRoutes, server: singleServer } = makeMockServer();
+    registerHostSessionRoutes(singleServer, {
+      dataPlane: new HostSessionDataPlane({ catalog: singleCatalog, router: new HostTransportRouter([]) }),
+    });
+    const singleRes = await invokeRoute(singleRoutes.get('GET /api/host-sessions')!, {
+      method: 'GET',
+      url: '/api/host-sessions?limit=5',
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+    });
+    expect(singleRes.status).toBe(200);
+    expect(singleRes.json.sessions.map((s: any) => s.nativeSessionId)).toEqual([
+      'only-14',
+      'only-13',
+      'only-12',
+      'only-11',
+      'only-10',
+    ]);
+  });
 });
