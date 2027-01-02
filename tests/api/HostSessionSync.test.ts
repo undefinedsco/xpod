@@ -28,6 +28,11 @@ import {
   validateAndSanitizeBatch,
 } from '../../src/api/service/HostSessionSyncService';
 import { registerHostSessionRoutes } from '../../src/api/handlers/HostSessionSyncHandler';
+import {
+  HostSessionDataPlane,
+  HostTransportRouter,
+  InMemoryHostSessionCatalogStore,
+} from '../../src/api/service/host-sessions';
 import type { ApiServer, RouteHandler } from '../../src/api/ApiServer';
 import { EventEmitter } from 'node:events';
 
@@ -738,5 +743,64 @@ describe('HostSessionSyncService real drizzle-solid persistence & idempotency', 
     const decodedThreadQuery = decodeURIComponent(threadQueries[0]!.url.replace(/\+/g, ' '));
     expect(decodedThreadQuery).toContain(first.items[1]!.chatIri);
     expect(decodedThreadQuery).not.toContain(first.items[0]!.chatIri);
+  });
+
+  it('returns a non-empty catalogEpoch from POST /api/host-sessions/sync that changes across fresh InMemoryHostSessionCatalogStore instances', async () => {
+    const auth = { type: 'solid' as const, webId: WEB_ID, requestedPodUrl: POD_URL };
+    const syncBody = {
+      hostId: 'host_epoch',
+      hostName: 'Epoch Mac',
+      deviceId: 'dev_epoch',
+      sessions: [
+        {
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          nativeSessionId: 'cx-epoch-1',
+          title: 'Epoch check',
+          updatedAt: '2026-12-26T05:00:00.000Z',
+        },
+      ],
+    };
+
+    const store1 = new InMemoryHostSessionCatalogStore();
+    const { routes: routes1, server: server1 } = makeMockServer();
+    registerHostSessionRoutes(server1, {
+      dataPlane: new HostSessionDataPlane({ catalog: store1, router: new HostTransportRouter([]) }),
+    });
+    const res1a = await invokeRoute(routes1.get('POST /api/host-sessions/sync')!, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: syncBody,
+    });
+    const res1b = await invokeRoute(routes1.get('POST /api/host-sessions/sync')!, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: syncBody,
+    });
+    expect(res1a.status).toBe(200);
+    expect(typeof res1a.json.catalogEpoch).toBe('string');
+    expect(res1a.json.catalogEpoch.length).toBeGreaterThan(0);
+    expect(res1b.json.catalogEpoch).toBe(res1a.json.catalogEpoch);
+
+    const store2 = new InMemoryHostSessionCatalogStore();
+    const { routes: routes2, server: server2 } = makeMockServer();
+    registerHostSessionRoutes(server2, {
+      dataPlane: new HostSessionDataPlane({ catalog: store2, router: new HostTransportRouter([]) }),
+    });
+    const res2 = await invokeRoute(routes2.get('POST /api/host-sessions/sync')!, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: syncBody,
+    });
+    expect(res2.status).toBe(200);
+    expect(typeof res2.json.catalogEpoch).toBe('string');
+    expect(res2.json.catalogEpoch.length).toBeGreaterThan(0);
+    expect(res2.json.catalogEpoch).not.toBe(res1a.json.catalogEpoch);
   });
 });
