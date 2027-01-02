@@ -38,7 +38,7 @@ import type { LocalWorkerMessageRequest } from '../runs/LocalWorkerMessageTransp
  *     #{threadId}                     # Thread (sioc:Thread, sioc:has_parent)
  *   {yyyy}/{MM}/{dd}/messages.ttl     # Messages (meeting:Message)
  */
-import { drizzle, eq, and, asc, inArray, parsePodResourceRef, renderDefaultIdTemplate, resolvePodResourceIriForDatabase } from '@undefineds.co/drizzle-solid';
+import { drizzle, eq, and, asc, desc, inArray, parsePodResourceRef, renderDefaultIdTemplate, resolvePodResourceIriForDatabase } from '@undefineds.co/drizzle-solid';
 import { getLoggerFor } from 'global-logger-factory';
 import type {
   ChatKitStore,
@@ -465,6 +465,29 @@ type RunStepRecordSource = {
 type PlacedTaskSkipReason =
   | 'task-missing' | 'not-one-shot' | 'ambiguous-task' | 'binding-mismatch' | 'status-conflict'
   | 'no-agent-role' | 'unknown-agent-role' | 'worker-without-parent' | 'run-mismatch' | 'schedule-unreadable';
+
+/** What the text of a chat needs. */
+const MESSAGE_COLUMNS = {
+  id: Message.id, chat: Message.chat, thread: Message.thread, maker: Message.maker, role: Message.role, content: Message.content,
+  status: Message.status, createdAt: Message.createdAt, toolName: Message.toolName, toolCallId: Message.toolCallId,
+} as any;
+
+/** The ORM reads the document of every row again when a table has an inline object, selected or not. */
+function withoutMetadata(table: typeof Message): typeof Message {
+  const { metadata: _metadata, ...columns } = (table as unknown as { columns: Record<string, unknown> }).columns;
+  return Object.create(table, { columns: { value: columns } }) as typeof Message;
+}
+
+/**
+ * The same table, asked only in the folder of one chat: everything of a chat is
+ * there, and a query over the whole of `/.data/` takes seconds in a grown Pod.
+ */
+function scopedToChat<T extends object>(table: T, threadId: string): T | undefined {
+  const chat = /^chat\/([A-Za-z0-9_.-]+)\/index\.ttl#/u.exec(threadId)?.[1];
+  const endpoint = (table as { getSparqlEndpoint?(): string | undefined }).getSparqlEndpoint?.();
+  if (!chat || chat.startsWith('.') || endpoint !== '/.data/-/sparql') return undefined;
+  return Object.create(table, { getSparqlEndpoint: { value: () => `/.data/chat/${chat}/-/sparql` } }) as T;
+}
 
 /**
  * Pod-based ChatKit Store implementation
@@ -1646,15 +1669,17 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
   private async selectMessagesForThread(
     thread: ThreadRef,
     context: StoreContext,
+    latest?: number,
   ): Promise<QueriedMessageRecord[]> {
     const db = await this.getDb(context);
     const resolvedThread = await this.resolveThreadRef(thread, context);
 
-    const records = await db.select()
-      .from(Message)
-      .where(eq(Message.thread, resolvedThread.thread))
-      .orderBy(asc(Message.createdAt as any))
-      .execute() as Array<{
+    const read = (table: typeof Message) => latest === undefined
+      ? db.select({ ...MESSAGE_COLUMNS, metadata: Message.metadata } as any).from(table).where(eq(Message.thread, resolvedThread.thread)).orderBy(asc(Message.createdAt as any)).execute()
+      : db.select(MESSAGE_COLUMNS).from(withoutMetadata(table)).where(eq(Message.thread, resolvedThread.thread))
+        .orderBy(desc(Message.createdAt as any)).limit(latest).execute();
+    const scoped = scopedToChat(Message, resolvedThread.threadId);
+    const records = await (scoped ? read(scoped).catch(() => read(Message)) : read(Message)) as Array<{
       id?: string | null;
       chat?: string | null;
       thread?: string | null;
@@ -2280,6 +2305,13 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       const text = await response.text().catch(() => '');
       throw new Error(`Direct message delete failed: ${response.status} ${response.statusText} - ${text}`);
     }
+  }
+
+  async loadRecentThreadItems(thread: ThreadRef, limit: number, context: StoreContext): Promise<ThreadItem[]> {
+    const messages = await this.selectMessagesForThread(thread, context, limit);
+    const { threadId } = await this.resolveThreadRef(thread, context);
+    const time = ({ createdAt }: QueriedMessageRecord): number => createdAt ? new Date(createdAt).getTime() : 0;
+    return messages.sort((a, b) => time(a) - time(b)).map(message => this.messageRecordToItem(message, threadId));
   }
 
   async loadItem(thread: ThreadRef, itemId: string, context: StoreContext, purpose?: 'history-import'): Promise<ThreadItem> {
@@ -3246,7 +3278,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     );
   }
 
-  async listRuns(options: RunListOptions, context: StoreContext): Promise<RunRecordData[]> {
+  async listRuns(options: RunListOptions, context: StoreContext, table: typeof Run = Run): Promise<RunRecordData[]> {
     const db = await this.getDb(context);
     await this.invalidateInlineCache(db);
     const conditions = [];
@@ -3263,7 +3295,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
       conditions.push(eq(Run.status, options.status));
     }
 
-    const query = db.select().from(Run);
+    const query = db.select().from(table);
     const records = conditions.length > 0
       ? await query.where(and(...conditions)) as RunRecord[]
       : await query as RunRecord[];
@@ -3282,7 +3314,10 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
     await this.getDb(context);
     const absolute = this.resolveDataResource(relative, context);
     if (thread.thread_id !== relative && thread.thread_id !== absolute) return false;
-    const runs = await this.listRuns({ thread: absolute }, context);
+    const scoped = scopedToChat(Run, relative);
+    const runs = await (scoped
+      ? this.listRuns({ thread: absolute }, context, scoped).catch(() => this.listRuns({ thread: absolute }, context))
+      : this.listRuns({ thread: absolute }, context));
     return runs.some(run => run.deliveryState !== undefined);
   }
 

@@ -117,20 +117,20 @@ export class SuperAgentUpdates {
     const file = path.join(this.options.root, `${createHash('sha256').update(document).digest('hex').slice(0, 32)}.json`);
     let failed = false;
     try {
-      let state = await readState(file);
+      let state = await readJsonState<DocumentState>(file);
       while (!signal.aborted) {
         try {
           let text = await this.read(document);
           if (!state) {
             state = { seen: text, pending: {}, toldAt: {} };
-            await saveState(file, state);
+            await saveJsonState(file, state);
           } else if (text !== state.seen) {
             const workedAt = await this.workedAt(document);
             await pause(settleMs, signal);
             if (signal.aborted) return;
             text = await this.read(document);
             this.collect(state, text, document, workedAt);
-            await saveState(file, state);
+            await saveJsonState(file, state);
           }
           this.deliver(document, state, file);
           failed = false;
@@ -172,7 +172,7 @@ export class SuperAgentUpdates {
           if (rest.length > 0) state.pending[sessionKey] = rest;
           else delete state.pending[sessionKey];
         }
-        await saveState(file, state);
+        await saveJsonState(file, state);
       }).catch(() => undefined).finally(() => { this.delivering.delete(sessionKey); });
       this.delivering.set(sessionKey, delivery);
     }
@@ -257,15 +257,15 @@ function updatePrompt(document: string, lines: readonly string[]): string {
   ].join('\n\n');
 }
 
-async function readState(file: string): Promise<DocumentState | undefined> {
+export async function readJsonState<T>(file: string): Promise<T | undefined> {
   try {
-    return JSON.parse(await readFile(file, 'utf8')) as DocumentState;
+    return JSON.parse(await readFile(file, 'utf8')) as T;
   } catch {
     return undefined;
   }
 }
 
-async function saveState(file: string, state: DocumentState): Promise<void> {
+export async function saveJsonState(file: string, state: unknown): Promise<void> {
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const next = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.next`;
   await writeFile(next, JSON.stringify(state), { mode: 0o600 });

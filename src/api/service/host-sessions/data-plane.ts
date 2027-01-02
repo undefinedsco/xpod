@@ -199,7 +199,7 @@ export class HostSessionDataPlane {
   public async syncCatalog(
     context: HostSessionSyncContext,
     rawBatch: unknown,
-  ): Promise<{ syncedCount: number; storage: 'catalog'; podWrites: 0; items: Array<{ sessionKey: string; harnessId: string; nativeSessionId: string; deviceId: string }> }> {
+  ): Promise<{ syncedCount: number; storage: 'catalog'; podWrites: 0; catalogEpoch?: string; items: Array<{ sessionKey: string; harnessId: string; nativeSessionId: string; deviceId: string }> }> {
     const { ownerWebId, podUrl } = requireOwner(context);
     const batch = validateAndSanitizeBatch(rawBatch);
     const directUrlBySession = sanitizeDirectUrlFromBatch(rawBatch);
@@ -258,10 +258,14 @@ export class HostSessionDataPlane {
         })),
       );
     }
+    const catalogEpoch = this.catalog.getCatalogEpoch
+      ? await this.catalog.getCatalogEpoch(ownerWebId)
+      : undefined;
     return {
       syncedCount: entries.length,
       storage: 'catalog',
       podWrites: 0,
+      ...(catalogEpoch ? { catalogEpoch } : {}),
       items: entries.map((entry) => ({
         sessionKey: entry.sessionKey,
         harnessId: entry.harnessId,

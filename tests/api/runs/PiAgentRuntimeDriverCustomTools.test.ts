@@ -18,6 +18,7 @@ import {
   SUPERAGENT_SUBMIT_REVIEW_REPORT_TOOL,
   type SuperAgentToolHost,
 } from '../../../src/api/runs/SuperAgentTools';
+import { ASSISTANT_AGENT_ID, ASSISTANT_TOOL_NAMES, createPodAssistantTools } from '../../../src/api/runs/PodAssistant';
 import type { SolidFS } from '../../../src/solidfs';
 
 function assistantStream(content: AssistantMessage['content']): StreamFn {
@@ -631,6 +632,25 @@ describe('PiAgentRuntimeDriver role-scoped customTools & SuperAgent plan-mode lo
       expect(normalPlanTools).toEqual(['read', 'grep', 'find', 'ls']);
     } finally {
       await app.cleanup();
+    }
+  });
+
+  it('runs the Pod assistant without an OS sandbox and without any tool that reaches the host', async () => {
+    const fixture = await createDriverFixture(assistantStream([ { type: 'text', text: '好' } ]), {
+      agentLoopIsolation: 'sandboxed-process', requireSandbox: true, sandboxSuperAgent: true,
+      resolveCustomTools: async () => createPodAssistantTools({ podUrl: 'https://pod.example/alice/', fetch: globalThis.fetch }),
+    });
+    try {
+      const events = await drainEvents(fixture.driver, fixture.makeInput({ config: {
+        workspace: fixture.workspace, runner: { type: 'pi', protocol: 'pi' },
+        agentConfig: { id: ASSISTANT_AGENT_ID, permissionMode: 'plan', allowedTools: [ ...ASSISTANT_TOOL_NAMES ], systemPrompt: '' } as never,
+        aiConnection: { baseUrl: 'https://gateway.invalid/v1', apiKey: 'fixture-key', model: 'fixture-model' },
+      } }));
+      expect(events.filter(event => event.type === 'error')).toEqual([]);
+      expect(fixture.sessions[0].getActiveToolNames().sort()).toEqual([ ...ASSISTANT_TOOL_NAMES, 'request_approval' ].sort());
+      expect(fixture.commit).not.toHaveBeenCalled();
+    } finally {
+      await fixture.cleanup();
     }
   });
 });

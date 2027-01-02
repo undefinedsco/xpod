@@ -4,6 +4,8 @@ export const SUPERAGENT_ENVELOPE_MAX_CHARS = 4_000;
 export const SUPERAGENT_AGENTS_DOC_REL_PATH = 'agents/__secretary__/AGENTS.md';
 export const SUPERAGENT_SYMPHONY_SKILL_REL_PATH = 'agents/__secretary__/skills/symphony/SKILL.md';
 export const SUPERAGENT_XPOD_CLI_SKILL_REL_PATH = 'agents/__secretary__/skills/xpod-cli/SKILL.md';
+export const SUPERAGENT_CAPTURE_SKILL_REL_PATH = 'agents/__secretary__/skills/capture/SKILL.md';
+export const SUPERAGENT_WIKI_SKILL_REL_PATH = 'agents/__secretary__/skills/wiki/SKILL.md';
 
 export interface PodAuthorityAlignmentEnvelopeInput {
   podUrl: string;
@@ -219,6 +221,10 @@ export function buildPodAuthorityAlignmentEnvelope(
     '4. Independent verification: require deterministic checks and an independent reviewer verdict before merging PRs.',
     '5. Cost discipline: never use top-tier flagship models (e.g. astra) for smoke tests or alignment pings; use the cheapest available model.',
     '6. Runtime safety: never disturb sibling remote-control or desktop-app sessions.',
+    '',
+    '## Memory (every conversation)',
+    `- Before asking the user for background, look it up: read ${SUPERAGENT_WIKI_SKILL_REL_PATH}.`,
+    `- Keep what the user would have to repeat otherwise: read ${SUPERAGENT_CAPTURE_SKILL_REL_PATH}, then write it as the wiki skill says.`,
     '',
     '## Required Confirmation',
     'Confirm promotion by briefly replying with:',

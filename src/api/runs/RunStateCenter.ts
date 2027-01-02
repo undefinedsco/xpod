@@ -1,4 +1,5 @@
-import { monitorRunCancellation } from './RunCancellation';
+import { ASSISTANT_AGENT_ID, recentConversation } from './PodAssistant';
+import { monitorRecordedRun, monitorRunCancellation } from './RunCancellation';
 import { resolveRunOwnerId, type RunLiveStepBuffer } from './RunLiveStepBuffer';
 import { persistRunApproval, updateRunApprovalSession } from './RunApproval';
 import type {
@@ -92,6 +93,11 @@ export interface PreparedClientToolOutput {
 const CLIENT_TOOL_CONTINUATION_LEASE_MS = 5 * 60_000;
 const CANCEL_SAFETY_CHECK_INTERVAL_MS = 5_000;
 
+/** An answer of the owner's assistant. What matters of it is the message in the chat. */
+function isChatRun(run: RunRecordData): boolean {
+  return run.metadata?.agentId === ASSISTANT_AGENT_ID;
+}
+
 /**
  * Run is the xpod-side state center for Agent execution.
  *
@@ -181,6 +187,8 @@ export class RunStateCenter<TContext = StoreContext> {
     userMessage: UserMessageItem;
     context: TContext;
     runtimeConfig: AgentRuntimeConfig;
+    /** The latest items of the chat, when the caller has just read them. Only the assistant makes do with those. */
+    items?: readonly ThreadItem[];
   }): AsyncIterable<RunStateEvent> {
     const { thread, userMessage, context, runtimeConfig } = input;
     const prompt = extractUserMessageText(userMessage.content);
@@ -190,17 +198,20 @@ export class RunStateCenter<TContext = StoreContext> {
 
     const threadRef = this.threadRefFromThread(thread);
     const assistantItem = await this.createAssistantMessage(thread, context);
-    const run = await this.createRun({
-      thread,
-      userMessage,
-      prompt,
-      runtimeConfig,
-      context,
-    });
-
-    await this.store.addThreadItem(threadRef, assistantItem, context);
+    const run = this.buildRun({ thread, userMessage, prompt, runtimeConfig });
+    // In a chat the owner waits for the first words, so the Run is written once, while the model thinks.
+    // Nothing later is written before it, and a failure to write it still ends the Run.
+    const chat = isChatRun(run);
+    // LinX writes milliseconds. In whole seconds the answer could come before its question.
+    if (chat) assistantItem.created_at = Math.max(Date.now() / 1_000, userMessage.created_at + 0.001);
+    const recorded = chat ? this.recordChatRun(run, threadRef, assistantItem, context) : Promise.resolve();
+    recorded.catch(() => undefined);
+    if (!chat) {
+      await this.recordCreatedRun(run, context);
+      await this.store.addThreadItem(threadRef, assistantItem, context);
+    }
     yield { type: 'item_added', item: assistantItem };
-    await this.markRunStarted(run, context);
+    if (!chat) await this.markRunStarted(run, context);
 
     const assistantState: ActiveAssistant = { item: assistantItem, fullText: '', flushedTextLength: 0 };
     const ownerId = resolveRunOwnerId(context);
@@ -208,7 +219,8 @@ export class RunStateCenter<TContext = StoreContext> {
     let runtimeError: string | undefined;
     let lastCancelCheckAt = Date.now();
 
-    const conversation = await this.loadConversation(threadRef, userMessage.id, context);
+    const whole = await this.loadConversation(threadRef, userMessage.id, context, chat ? input.items : undefined);
+    const conversation = chat ? recentConversation(whole) : whole;
     const retrievedContext = await this.retrieveRunContext({
       runId: run.id,
       threadId: thread.id,
@@ -218,7 +230,11 @@ export class RunStateCenter<TContext = StoreContext> {
       context,
     });
 
-    const monitor = this.runStore ? await monitorRunCancellation({ store: this.runStore, runId: run.id, context }) : undefined;
+    const monitor = this.runStore
+      ? chat
+        ? monitorRecordedRun({ store: this.runStore, runId: run.id, context, recorded })
+        : await monitorRunCancellation({ store: this.runStore, runId: run.id, context })
+      : undefined;
     try {
       for await (
         const event of this.executionBackend.start({
@@ -242,7 +258,9 @@ export class RunStateCenter<TContext = StoreContext> {
           }
           break;
         }
-        if (!isStreamingChunk || (!monitor && Date.now() - lastCancelCheckAt >= CANCEL_SAFETY_CHECK_INTERVAL_MS)) {
+        // What a tool did is written after the Run it belongs to.
+        if (!isStreamingChunk) await recorded;
+        if ((!isStreamingChunk && !chat) || (!monitor && Date.now() - lastCancelCheckAt >= CANCEL_SAFETY_CHECK_INTERVAL_MS)) {
           lastCancelCheckAt = Date.now();
           const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
           if (cancellation) {
@@ -271,6 +289,7 @@ export class RunStateCenter<TContext = StoreContext> {
       }
 
     } catch (error) {
+      await recorded;
       const cancelled = await this.checkCancellation(run, threadRef, assistantState, context);
       if (!cancelled) throw error;
       yield { type: 'item_done', item: cancelled };
@@ -278,6 +297,7 @@ export class RunStateCenter<TContext = StoreContext> {
     } finally {
       monitor?.dispose();
     }
+    await recorded;
     if (monitor?.error) throw monitor.error;
     const cancellation = await this.checkCancellation(run, threadRef, assistantState, context);
     if (cancellation) {
@@ -551,17 +571,16 @@ export class RunStateCenter<TContext = StoreContext> {
     return undefined;
   }
 
-  private async createRun(input: {
+  private buildRun(input: {
     thread: ThreadMetadata;
     userMessage: UserMessageItem;
     prompt: string;
     runtimeConfig: AgentRuntimeConfig;
-    context: TContext;
-  }): Promise<RunRecordData> {
-    const { thread, userMessage, prompt, runtimeConfig, context } = input;
+  }): RunRecordData {
+    const { thread, userMessage, prompt, runtimeConfig } = input;
     const now = nowTimestamp();
     const parent = this.resolveThreadStorageParent(thread);
-    const run: RunRecordData = {
+    return {
       id: generateRunResourceId({
         key: generateId('run'),
         parentKind: parent.parentKind,
@@ -583,6 +602,17 @@ export class RunStateCenter<TContext = StoreContext> {
       createdAt: now,
       updatedAt: now,
     };
+  }
+
+  /** One Run and the place of its answer. Its steps would only repeat what the chat shows. */
+  private async recordChatRun(run: RunRecordData, threadRef: ThreadRef, item: AssistantMessageItem, context: TContext): Promise<void> {
+    run.status = RunStatus.RUNNING;
+    run.startedAt = run.createdAt;
+    await this.saveRun(run, context);
+    await this.store.addThreadItem(threadRef, { ...item }, context);
+  }
+
+  private async recordCreatedRun(run: RunRecordData, context: TContext): Promise<void> {
     await this.saveRun(run, context);
     await this.appendRunStep(run, RunStepType.CREATED, context, {
       message: 'Run created',
@@ -592,7 +622,6 @@ export class RunStateCenter<TContext = StoreContext> {
         runner: run.runner,
       },
     });
-    return run;
   }
 
   private async markRunStarted(run: RunRecordData, context: TContext): Promise<void> {
@@ -844,6 +873,10 @@ export class RunStateCenter<TContext = StoreContext> {
     if (assistant.fullText.length <= assistant.flushedTextLength) {
       return;
     }
+    if (isChatRun(run)) {
+      assistant.flushedTextLength = assistant.fullText.length;
+      return;
+    }
     const pendingText = assistant.fullText.slice(assistant.flushedTextLength);
     const createdAt = nowTimestamp();
     const step: RunStepRecordData = {
@@ -887,7 +920,8 @@ export class RunStateCenter<TContext = StoreContext> {
       data: options.data,
       createdAt,
     };
-    await this.runStore?.appendRunStep(step, context);
+    // The Run itself says that an answer is complete.
+    if (!(isChatRun(run) && type === RunStepType.COMPLETED)) await this.runStore?.appendRunStep(step, context);
     this.liveStepBuffer?.append(run.id, step, resolveRunOwnerId(context));
   }
 
@@ -1037,11 +1071,13 @@ export class RunStateCenter<TContext = StoreContext> {
     threadRef: ThreadRef,
     currentUserMessageId: string | undefined,
     context: TContext,
+    known?: readonly ThreadItem[],
   ): Promise<Array<{ role: 'user' | 'assistant'; text: string; createdAt: number }>> {
-    const items = await this.store.loadThreadItems(threadRef, undefined, 1000, 'asc', context);
+    // All of it: a limit here would cut off the latest messages of a long chat.
+    const items = known ?? (await this.store.loadThreadItems(threadRef, undefined, Number.MAX_SAFE_INTEGER, 'asc', context)).data;
     const conversation: Array<{ role: 'user' | 'assistant'; text: string; createdAt: number }> = [];
 
-    for (const item of items.data) {
+    for (const item of items) {
       if (currentUserMessageId !== undefined && item.id === currentUserMessageId) {
         break;
       }
