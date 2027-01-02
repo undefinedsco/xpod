@@ -31,7 +31,7 @@ export interface UrlAwareRedisLockerOptions {
   /**
    * Lease (ms) of a reader, renewed while it reads. A writer removes readers whose
    * lease ran out, so a killed process cannot block a resource for good.
-   * Defaults to `60_000` when fenced, `0` (readers never expire) otherwise.
+   * Defaults to `15_000` when fenced, `0` (readers never expire) otherwise.
    */
   readerLeaseTtlMs?: number;
   namespacePrefix?: string;
@@ -49,7 +49,9 @@ const ENTRY_DEFERRAL_MS = 6000;
 const DEFAULT_HIERARCHY_MAX_WAIT_MS = 30_000;
 // Bounded writer lease TTL paired with monotonic fencing tokens and renewal.
 export const DEFAULT_WRITER_LEASE_TTL_MS = 30_000;
-export const DEFAULT_READER_LEASE_TTL_MS = 60_000;
+// Shorter than a request waits for a lock, so after a crash writers are delayed and do not fail.
+// Three renewals fit in, which leaves room for a busy event loop.
+export const DEFAULT_READER_LEASE_TTL_MS = 15_000;
 // A reader without a lease comes from a release that had none. It may still be
 // reading during a rolling update, so it gets this long from when a writer first meets it.
 const UNLEASED_READER_GRACE_MS = 600_000;

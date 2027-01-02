@@ -47,6 +47,8 @@ describe('CSS locking policy', () => {
       expect(cloudLocker.writerLeaseTtlMs).toBe(DEFAULT_WRITER_LEASE_TTL_MS);
       expect(cloudLocker.writerLeaseTtlMs).toBeGreaterThan(0);
       expect(cloudLocker.readerLeaseTtlMs).toBeGreaterThan(0);
+      // A writer waits 30 s at most; the lock of a dead reader has to be gone well before.
+      expect(cloudLocker.readerLeaseTtlMs).toBeLessThanOrEqual(15_000);
     } finally {
       await cloudLocker.finalize();
     }
