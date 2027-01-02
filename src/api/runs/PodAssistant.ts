@@ -4,7 +4,7 @@ import type { PodAccessFetchProvider, PodAccessRequestContext } from '../ai-gate
 import type { AuthContext } from '../auth/AuthContext';
 import type { StoreContext } from '../chatkit/store';
 import { findForbiddenPodRelativePathReason } from './PodSparqlQuery';
-import type { CustomToolsResolver, PiCustomToolDefinition } from './RunExecutionBackend';
+import type { CustomToolsResolver, PiCustomToolDefinition, RunConversationMessage } from './RunExecutionBackend';
 
 const logger = getLoggerFor('PodAssistant');
 
@@ -24,6 +24,25 @@ const WIKI_INDEX = /^(?:projects\/[^/]+\/)?wiki\/index\.md$/u;
 
 /** Everything the assistant can do where it has no shell, so it needs no OS sandbox. */
 export const ASSISTANT_TOOL_NAMES = [ 'pod_list', 'pod_search', 'pod_read', 'pod_write' ] as const;
+
+const CONVERSATION_MESSAGES = 60;
+const CONVERSATION_CHARS = 60_000;
+
+/**
+ * The end of a chat that goes on for months. What matters from before is in the
+ * wiki, and everything can be searched. It starts with something the owner said.
+ */
+export function recentConversation(conversation: readonly RunConversationMessage[]): RunConversationMessage[] {
+  let chars = 0;
+  let start = conversation.length;
+  while (start > 0 && conversation.length - start < CONVERSATION_MESSAGES) {
+    chars += conversation[start - 1].text.length;
+    if (chars > CONVERSATION_CHARS && start < conversation.length) break;
+    start -= 1;
+  }
+  while (start > 0 && start < conversation.length && conversation[start].role !== 'user') start += 1;
+  return conversation.slice(start);
+}
 
 export interface PodAssistantAccess {
   podUrl: string;

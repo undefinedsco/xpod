@@ -1,3 +1,4 @@
+import { ASSISTANT_AGENT_ID, recentConversation } from './PodAssistant';
 import { monitorRunCancellation } from './RunCancellation';
 import { resolveRunOwnerId, type RunLiveStepBuffer } from './RunLiveStepBuffer';
 import { persistRunApproval, updateRunApprovalSession } from './RunApproval';
@@ -208,7 +209,8 @@ export class RunStateCenter<TContext = StoreContext> {
     let runtimeError: string | undefined;
     let lastCancelCheckAt = Date.now();
 
-    const conversation = await this.loadConversation(threadRef, userMessage.id, context);
+    const whole = await this.loadConversation(threadRef, userMessage.id, context);
+    const conversation = runtimeConfig.agentConfig?.id === ASSISTANT_AGENT_ID ? recentConversation(whole) : whole;
     const retrievedContext = await this.retrieveRunContext({
       runId: run.id,
       threadId: thread.id,
@@ -1038,7 +1040,8 @@ export class RunStateCenter<TContext = StoreContext> {
     currentUserMessageId: string | undefined,
     context: TContext,
   ): Promise<Array<{ role: 'user' | 'assistant'; text: string; createdAt: number }>> {
-    const items = await this.store.loadThreadItems(threadRef, undefined, 1000, 'asc', context);
+    // All of it: a limit here would cut off the latest messages of a long chat.
+    const items = await this.store.loadThreadItems(threadRef, undefined, Number.MAX_SAFE_INTEGER, 'asc', context);
     const conversation: Array<{ role: 'user' | 'assistant'; text: string; createdAt: number }> = [];
 
     for (const item of items.data) {

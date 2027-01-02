@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
 import {
-  ASSISTANT_AGENT_ID, ASSISTANT_TOOL_NAMES, createPodAssistantTools, createPodAssistantToolsResolver, loadPodAssistantInstructions,
+  ASSISTANT_AGENT_ID, ASSISTANT_TOOL_NAMES, createPodAssistantTools, createPodAssistantToolsResolver, loadPodAssistantInstructions, recentConversation,
 } from '../../../src/api/runs/PodAssistant';
 
 const POD = 'https://pod.example/alice/';
@@ -75,6 +75,26 @@ describe('the Pod tools of the assistant', () => {
     }
     expect(await pod.use('pod_list', {})).toBe('notes/');
     expect(await pod.use('pod_search', { query: 'secret' })).toBe('notes/a.md:1: secret');
+  });
+});
+
+describe('the chat the assistant is given', () => {
+  const say = (role: 'user' | 'assistant', text: string) => ({ role, text, createdAt: 1 });
+
+  it('is the end of a long chat, beginning with the owner', () => {
+    const chat = Array.from({ length: 401 }, (_, index) => say(index % 2 ? 'assistant' : 'user', `m${index}`));
+    const recent = recentConversation(chat);
+    expect(recent.at(-1)!.text).toBe('m400');
+    expect(recent[0].role).toBe('user');
+    expect(recent.length).toBeGreaterThan(55);
+    expect(recent.length).toBeLessThanOrEqual(60);
+  });
+
+  it('keeps a short chat whole and leaves out what is too long', () => {
+    const short = [ say('assistant', 'Hello'), say('user', 'Hi') ];
+    expect(recentConversation(short)).toEqual(short);
+    expect(recentConversation([ say('user', 'x'.repeat(60_000)), say('assistant', 'a'), say('user', 'b') ]).map(({ text }) => text)).toEqual([ 'b' ]);
+    expect(recentConversation([])).toEqual([]);
   });
 });
 
