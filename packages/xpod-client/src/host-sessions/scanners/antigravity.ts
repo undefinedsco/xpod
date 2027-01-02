@@ -337,6 +337,7 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
       resumable: !isAppOnly,
       canTakeover: !isAppOnly,
       canFork: true,
+      canMigrate: isAppOnly,
       executorId: this.executorId,
       createdAt,
       updatedAt,

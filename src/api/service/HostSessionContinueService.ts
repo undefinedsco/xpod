@@ -70,6 +70,7 @@ export interface HostSessionContinuationResponse {
   model?: string;
   queued?: boolean;
   queuedMessageId?: string;
+  migrated?: boolean;
 }
 
 export interface HostSessionContinuationExecutor {
@@ -359,18 +360,23 @@ export class HostSessionContinueService {
     const hasCanContinueWhileActive = typeof protocol.canContinueWhileActive === 'boolean'
       || typeof adapterCapabilities.canContinueWhileActive === 'boolean';
     const canQueueUntilIdle = protocol.canQueueUntilIdle === true || adapterCapabilities.canQueueUntilIdle === true;
+    const canMigrate = protocol.canMigrate === true || adapterCapabilities.canMigrate === true;
+    const hasCanMigrate = typeof protocol.canMigrate === 'boolean'
+      || typeof adapterCapabilities.canMigrate === 'boolean';
     const capabilities: HostSessionCapabilities = {
       resumable: typeof protocol.resumable === 'boolean' ? protocol.resumable : adapterCapabilities.resumable,
       canTakeover: typeof protocol.canTakeover === 'boolean'
         ? protocol.canTakeover
         : (typeof protocol.resumable === 'boolean' ? protocol.resumable && adapterCapabilities.canTakeover : adapterCapabilities.canTakeover),
       canFork: typeof protocol.canFork === 'boolean' ? protocol.canFork : adapterCapabilities.canFork,
+      ...(hasCanMigrate ? { canMigrate } : {}),
       ...(hasCanContinueWhileActive ? { canContinueWhileActive } : {}),
       ...(canQueueUntilIdle ? { canQueueUntilIdle } : {}),
     };
     const actionCapabilities = {
       canTakeover: capabilities.canTakeover,
       canFork: capabilities.canFork,
+      ...(hasCanMigrate ? { canMigrate } : {}),
       ...(hasCanContinueWhileActive ? { canContinueWhileActive } : {}),
       ...(canQueueUntilIdle ? { canQueueUntilIdle } : {}),
     };

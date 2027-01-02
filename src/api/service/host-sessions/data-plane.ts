@@ -231,6 +231,7 @@ export class HostSessionDataPlane {
         resumable: session.resumable,
         canTakeover: session.canTakeover,
         canFork: session.canFork,
+        ...(typeof session.canMigrate === 'boolean' ? { canMigrate: session.canMigrate } : {}),
         ...(typeof session.canContinueWhileActive === 'boolean' ? { canContinueWhileActive: session.canContinueWhileActive } : {}),
         ...(typeof session.canQueueUntilIdle === 'boolean' ? { canQueueUntilIdle: session.canQueueUntilIdle } : {}),
         ...(session.executorId ? { executorId: session.executorId } : {}),
@@ -464,9 +465,13 @@ export class HostSessionDataPlane {
     };
     const canContinueWhileActive = entry.canContinueWhileActive === true || adapterCaps.canContinueWhileActive === true;
     const canQueueUntilIdle = entry.canQueueUntilIdle === true || adapterCaps.canQueueUntilIdle === true;
+    const canMigrate = entry.canMigrate === true || adapterCaps.canMigrate === true;
     const actionCapabilities = {
       canTakeover: entry.canTakeover && adapterCaps.canTakeover,
       canFork: entry.canFork && adapterCaps.canFork,
+      ...(typeof entry.canMigrate === 'boolean' || typeof adapterCaps.canMigrate === 'boolean'
+        ? { canMigrate }
+        : {}),
       ...(typeof entry.canContinueWhileActive === 'boolean' || typeof adapterCaps.canContinueWhileActive === 'boolean'
         ? { canContinueWhileActive }
         : {}),
@@ -610,7 +615,7 @@ export class HostSessionDataPlane {
           ...(entry.cwd ? { cwd: entry.cwd } : {}),
           ...(entry.gitBranch ? { gitBranch: entry.gitBranch } : {}),
           ...(forkedModel ? { model: forkedModel } : {}),
-          ...(entry.sourcePath ? { sourcePath: entry.sourcePath } : {}),
+          ...(entry.sourcePath && routed.result.migrated !== true ? { sourcePath: entry.sourcePath } : {}),
           ...(entry.directUrl ? { directUrl: entry.directUrl } : {}),
           status: 'completed',
           sessionStatus: 'completed',

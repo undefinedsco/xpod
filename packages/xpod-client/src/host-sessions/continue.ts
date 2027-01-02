@@ -4,6 +4,7 @@ import { stat } from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { promisify } from 'node:util';
+import { migrateAntigravityAppSessionToCli } from './antigravity-migrate.js';
 import { defaultContinuationQueue, type PerSessionContinuationQueue } from './continue-queue.js';
 import { parseJsonLines, isRecord, asNonEmptyString } from './fs-utils.js';
 import { redactSecrets, sanitizeSingleLine, truncateText } from './redaction.js';
@@ -24,6 +25,7 @@ export interface HostSessionCapabilities {
   resumable: boolean;
   canTakeover: boolean;
   canFork: boolean;
+  canMigrate?: boolean;
   canContinueWhileActive?: boolean;
   /** When true, a resume against an active session is held in the per-session queue until the session goes idle. */
   canQueueUntilIdle?: boolean;
@@ -32,6 +34,7 @@ export interface HostSessionCapabilities {
 export interface HostSessionActionCapabilities {
   canTakeover: boolean;
   canFork: boolean;
+  canMigrate?: boolean;
   canContinueWhileActive?: boolean;
   /** When true, a resume against an active session is held in the per-session queue until the session goes idle. */
   canQueueUntilIdle?: boolean;
@@ -81,6 +84,8 @@ export interface ContinueCommandInput {
   cwd?: string;
   allowedSessionRoots?: readonly string[];
   handoffContext?: string;
+  /** True when `prepareContinue` migrated the session natively before invoking `buildCommand`. */
+  migrated?: boolean;
 }
 
 export interface ContinueCommandSpec {
@@ -134,6 +139,8 @@ export interface HostHarnessSessionContinuationAdapter {
   /** Resume must confirm the original native identity, including at Pod persistence. */
   readonly preservesNativeSessionIdentityOnResume?: boolean;
   readonly executorId?: string;
+  /** Optional host-side preparation hook run before `buildCommand` (e.g. migrating an App-only session into CLI storage). */
+  prepareContinue?(input: ContinueCommandInput): Promise<{ migrated?: boolean; sourcePath?: string; note?: string } | void>;
   buildCommand(input: ContinueCommandInput): ContinueCommandSpec;
   buildCreateCommand?(input: CreateSessionCommandInput): ContinueCommandSpec;
   parseOutput(stdout: string): ParsedContinueOutput;
@@ -176,6 +183,7 @@ export interface ContinueExecutionSuccess {
   model?: string;
   queued?: boolean;
   queuedMessageId?: string;
+  migrated?: boolean;
   replyText: string;
   usedHandoff: boolean;
   dryRun: boolean;
@@ -370,6 +378,9 @@ export function validateNativeSessionId(raw: string): string {
   }
   if (value.startsWith('-')) {
     throw new Error('Invalid nativeSessionId: must not start with "-"');
+  }
+  if (value.includes('..')) {
+    throw new Error('Invalid nativeSessionId: path traversal is not allowed');
   }
   if (value.length > MAX_NATIVE_SESSION_ID_LENGTH) {
     throw new Error(`Invalid nativeSessionId: exceeds maximum length of ${MAX_NATIVE_SESSION_ID_LENGTH}`);
@@ -1306,9 +1317,21 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
 
   resolveCapabilities(input: { sourcePath?: string }): HostSessionCapabilities {
     if (this.isAppOnlySession(input.sourcePath)) {
-      return { resumable: false, canTakeover: false, canFork: true, canContinueWhileActive: false };
+      return { resumable: false, canTakeover: false, canFork: true, canMigrate: true, canContinueWhileActive: false };
     }
     return { resumable: true, canTakeover: true, canFork: true, canContinueWhileActive: true };
+  }
+
+  async prepareContinue(input: ContinueCommandInput): Promise<{ migrated?: boolean; sourcePath?: string; note?: string } | void> {
+    if (input.mode !== 'fork' || !this.isAppOnlySession(input.sourcePath) || !input.sourcePath) {
+      return undefined;
+    }
+    return migrateAntigravityAppSessionToCli({
+      nativeSessionId: input.nativeSessionId,
+      sourcePath: input.sourcePath,
+      appBrainRoots: this.appBrainRoots,
+      cliBrainRoots: this.cliBrainRoots,
+    });
   }
 
   buildCreateCommand(input: CreateSessionCommandInput): ContinueCommandSpec {
@@ -1330,7 +1353,7 @@ export class AntigravityContinuationAdapter implements HostHarnessSessionContinu
     const prompt = assertPrompt(input.prompt);
     const isAppOnlySession = this.isAppOnlySession(input.sourcePath);
 
-    if ((input.mode === 'resume' || input.mode === 'takeover') && !isAppOnlySession) {
+    if (!isAppOnlySession && (input.mode === 'resume' || input.mode === 'takeover' || input.migrated === true)) {
       const model = validateModelName(input.model);
       return {
         harnessId: this.harnessId,
@@ -1895,6 +1918,45 @@ export async function executeContinuation(
       && (adapter.requiresExternalOwnerCheckOnResume === true
         || (sessionActive && adapter.requiresExternalOwnerCheckWhenActive === true));
 
+    let effectiveSourcePath = options.sourcePath;
+    let migrated = false;
+    let migrationNote: string | undefined;
+    if (adapter.prepareContinue && !options.dryRun && mode === 'fork') {
+      try {
+        const prepared = await adapter.prepareContinue({
+          nativeSessionId,
+          prompt: options.prompt,
+          mode,
+          ...(options.model !== undefined ? { model: options.model } : {}),
+          sessionActive,
+          sourcePath: options.sourcePath,
+          cwd: validatedCwd,
+          allowedSessionRoots: options.allowedSessionRoots,
+          handoffContext: options.handoffContext,
+        });
+        if (prepared?.sourcePath) {
+          effectiveSourcePath = prepared.sourcePath;
+        }
+        if (prepared?.migrated === true) {
+          migrated = true;
+        }
+        if (prepared?.note) {
+          migrationNote = prepared.note;
+        }
+      } catch (error) {
+        return {
+          ok: false,
+          code: 'migration_failed',
+          status: 500,
+          message: redactSecrets(error instanceof Error ? error.message : String(error)),
+          harnessId,
+          mode,
+          nativeSessionId,
+          activeCheck,
+        };
+      }
+    }
+
     let spec: ContinueCommandSpec | undefined;
     const buildSpec = (): ContinueCommandSpec => adapter.buildCommand({
       nativeSessionId,
@@ -1902,10 +1964,11 @@ export async function executeContinuation(
       mode: mode === 'takeover' ? 'resume' : mode,
       ...(options.model !== undefined ? { model: options.model } : {}),
       sessionActive,
-      sourcePath: options.sourcePath,
+      sourcePath: effectiveSourcePath,
       cwd: validatedCwd,
       allowedSessionRoots: options.allowedSessionRoots,
       handoffContext: options.handoffContext,
+      ...(migrated ? { migrated: true } : {}),
     });
 
     if (shouldCheckOwnersOnResume) {
@@ -2038,10 +2101,11 @@ export async function executeContinuation(
       }
     }
 
+    const effectiveNote = spec.note ?? migrationNote;
     let displayCommand = {
       executable: spec.executable,
       args: redactCommandArgsForDisplay(spec.args, spec.prompt),
-      ...(spec.note ? { note: spec.note } : {}),
+      ...(effectiveNote ? { note: effectiveNote } : {}),
     };
 
     if (options.dryRun) {
@@ -2244,6 +2308,7 @@ export async function executeContinuation(
       ...(parsed.model ? { model: parsed.model } : {}),
       ...(isQueued ? { queued: true } : {}),
       ...(isQueued && parsed.queuedMessageId ? { queuedMessageId: parsed.queuedMessageId } : {}),
+      ...(migrated ? { migrated: true } : {}),
       replyText: redactSecrets(parsed.replyText),
       usedHandoff: spec.usedHandoff,
       dryRun: false,

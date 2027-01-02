@@ -37,6 +37,7 @@ export interface HostHarnessSessionSummary {
   resumable: boolean;
   canTakeover?: boolean;
   canFork?: boolean;
+  canMigrate?: boolean;
   canContinueWhileActive?: boolean;
   canQueueUntilIdle?: boolean;
   executorId?: string;

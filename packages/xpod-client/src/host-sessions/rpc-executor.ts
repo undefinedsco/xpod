@@ -29,6 +29,7 @@ export type HostRpcResult =
         cwd?: string;
         queued?: boolean;
         queuedMessageId?: string;
+        migrated?: boolean;
       };
   }
   | {
@@ -147,6 +148,7 @@ export async function executeHostRpc(
             ...(execResult.model ? { model: execResult.model } : {}),
             ...(execResult.queued ? { queued: true } : {}),
             ...(execResult.queuedMessageId ? { queuedMessageId: execResult.queuedMessageId } : {}),
+            ...(execResult.migrated ? { migrated: true } : {}),
           },
         };
       }
