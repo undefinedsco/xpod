@@ -168,6 +168,7 @@ describe('ChatKitService Cloud hosted Pi runtime', () => {
     const items = (await store.loadThreadItems(ref, undefined, 10, 'asc', ownerContext)).data;
     expect(items.filter(item => item.type === 'user_message')).toHaveLength(2);
     expect(items.at(-1)).toMatchObject({ type: 'assistant_message', status: 'completed', content: [ { text: 'answer' } ] });
+    expect(items.at(-1)!.created_at).toBeGreaterThan(3);
   });
 
   it('allows explicit metadata.runtime Pi declaration without localStart when hostedPiRuntime is enabled', async () => {
