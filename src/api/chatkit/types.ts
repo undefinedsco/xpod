@@ -529,6 +529,8 @@ export interface ThreadsCustomActionReq extends BaseReq {
 
 export type ThreadRetryAfterItemParams = ThreadRef & {
   item_id: string;
+  /** Model and effort for this answer. Without them the agent's own are used. */
+  inference_options?: InferenceOptions;
 };
 
 export interface ThreadsRetryAfterItemReq extends BaseReq {

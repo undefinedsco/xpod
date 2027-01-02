@@ -142,6 +142,34 @@ describe('ChatKitService Cloud hosted Pi runtime', () => {
     await vi.waitFor(async () => expect(await answer()).toMatchObject({ status: 'completed', content: [ { text: 'first second' } ] }));
   });
 
+  it('answers a message that another client already wrote, in the same thread', async () => {
+    const store = new InMemoryStore<StoreContext>();
+    const inputs: RunExecutionInput[] = [];
+    const service = new ChatKitService<StoreContext>({
+      store, enableAgentRuntime: true,
+      runExecutionBackend: { async *start(input) { inputs.push(input); yield { type: 'text', text: 'answer' }; } },
+      aiConnectionInvocationKeyIssuer: { issue: async () => issuedAiConnection },
+      hostedPiRuntime: { defaultModel: 'linx-lite', resolveDefaultWorkspace: async () => podWorkspace, resolveAgent: async () => ({ id: '__secretary__' }) },
+    });
+    const thread = { id: 'chat/__secretary__/index.ttl#__default__', status: { type: 'active' as const }, created_at: 1, updated_at: 1 };
+    const ref = toThreadRef({ thread_id: thread.id });
+    await store.saveThread(thread, ownerContext);
+    const write = (type: 'user_message' | 'assistant_message', id: string, text: string, at: number) => store.addThreadItem(ref, {
+      id, thread_id: thread.id, type, created_at: at, ...(type === 'user_message' ? { content: [ { type: 'input_text', text } ] } : { status: 'completed', content: [ { type: 'output_text', text } ] }),
+    } as never, ownerContext);
+    await write('user_message', 'm1', 'first', 1);
+    await write('assistant_message', 'm2', 'first answer', 2);
+    await write('user_message', 'm3', 'second', 3);
+
+    await collectSseEvents(service, { type: 'threads.retry_after_item', params: { thread_id: thread.id, item_id: 'm3', inference_options: { model: 'linx' } } }, ownerContext);
+
+    expect(inputs[0]).toMatchObject({ prompt: 'second', config: { agentConfig: { id: '__secretary__', model: 'linx' } } });
+    expect(inputs[0].conversation.map(({ text }) => text)).toEqual([ 'first', 'first answer' ]);
+    const items = (await store.loadThreadItems(ref, undefined, 10, 'asc', ownerContext)).data;
+    expect(items.filter(item => item.type === 'user_message')).toHaveLength(2);
+    expect(items.at(-1)).toMatchObject({ type: 'assistant_message', status: 'completed', content: [ { text: 'answer' } ] });
+  });
+
   it('allows explicit metadata.runtime Pi declaration without localStart when hostedPiRuntime is enabled', async () => {
     const { store, backendInputs, issue, service } = createHarness();
 

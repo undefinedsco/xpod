@@ -541,21 +541,21 @@ export class ChatKitService<TContext = StoreContext> {
       return;
     }
     
-    // Load all items and find the last user message before the retry point
-    const items = await this.store.loadThreadItems(threadRef, undefined, 1000, 'asc', context);
-    
+    // A user message is answered itself; for anything else, the last user message before it.
+    const items = await this.store.loadThreadItems(threadRef, undefined, Number.MAX_SAFE_INTEGER, 'asc', context);
+
     let lastUserMessage: UserMessageItem | undefined;
     for (const item of items.data) {
-      if (item.id === params.item_id) {
-        break;
-      }
       if (item.type === 'user_message') {
         lastUserMessage = item;
+      }
+      if (item.id === params.item_id) {
+        break;
       }
     }
 
     if (lastUserMessage) {
-      yield* this.respond(thread, lastUserMessage, context, undefined, threadRef);
+      yield* this.respond(thread, lastUserMessage, context, params.inference_options, threadRef);
     }
   }
 
