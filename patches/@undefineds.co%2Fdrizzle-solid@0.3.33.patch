@@ -1,0 +1,916 @@
+diff --git a/dist/core/comunica-patch.js b/dist/core/comunica-patch.js
+index a882828..5a8df50 100644
+--- a/dist/core/comunica-patch.js
++++ b/dist/core/comunica-patch.js
+@@ -82,5 +82,4 @@ const applyComunicaPatches = (requireModule = defaultRequireModule) => {
+         .some(Boolean);
+ };
+ exports.applyComunicaPatches = applyComunicaPatches;
+-(0, exports.applyComunicaPatches)();
+ //# sourceMappingURL=comunica-patch.js.map
+\ No newline at end of file
+diff --git a/dist/core/comunica-patch.js.map b/dist/core/comunica-patch.js.map
+index dacfd12..345864b 100644
+--- a/dist/core/comunica-patch.js.map
++++ b/dist/core/comunica-patch.js.map
+@@ -1 +1 @@
+-{"version":3,"file":"comunica-patch.js","sourceRoot":"","sources":["../../src/core/comunica-patch.ts"],"names":[],"mappings":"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"}
+\ No newline at end of file
++{"version":3,"file":"comunica-patch.js","sourceRoot":"","sources":["../../src/core/comunica-patch.ts"],"names":[],"mappings":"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"}
+\ No newline at end of file
+diff --git a/dist/core/execution/ldp-executor.js b/dist/core/execution/ldp-executor.js
+index 4fd2d7a..e5f3b05 100644
+--- a/dist/core/execution/ldp-executor.js
++++ b/dist/core/execution/ldp-executor.js
+@@ -182,6 +182,11 @@ class LdpExecutor {
+                         body: sparql
+                     });
+                     via = 'patch';
++                    if (await this.shouldFallbackToN3Patch(response)) {
++                        const n3Result = await this.executeN3PatchInternal(docResourceUrl, [], triples);
++                        response = new Response(null, { status: n3Result[0]?.status ?? 200 });
++                        via = 'n3';
++                    }
+                     if (response.status === 404) {
+                         const body = triples.join('\n');
+                         response = await this.fetchFn(docResourceUrl, {
+@@ -202,6 +207,11 @@ class LdpExecutor {
+                         body: sparql
+                     });
+                     via = 'patch';
++                    if (await this.shouldFallbackToN3Patch(response)) {
++                        const n3Result = await this.executeN3PatchInternal(docResourceUrl, [], triples);
++                        response = new Response(null, { status: n3Result[0]?.status ?? 200 });
++                        via = 'n3';
++                    }
+                 }
+                 else {
+                     // 资源不存在，使用 PUT 创建
+@@ -241,6 +251,12 @@ class LdpExecutor {
+             headers: { 'Content-Type': 'application/sparql-update' },
+             body: sparql
+         });
++        let via = 'sparql-update';
++        if (await this.shouldFallbackToN3Patch(response)) {
++            const n3Result = await this.executeN3PatchInternal(resourceUrl, [], insertTriples);
++            response = new Response(null, { status: n3Result[0]?.status ?? 200 });
++            via = 'n3';
++        }
+         // 如果返回 201（创建）但实际可能没创建资源，验证一下
+         // 如果资源不存在 (404) 或创建后仍不可访问，先 PUT 创建再重试
+         if (response.status === 404 || response.status === 201) {
+@@ -281,7 +297,7 @@ class LdpExecutor {
+         }
+         // Also invalidate global cache to ensure SPARQL endpoint queries see the new data
+         await this.sparqlExecutor.invalidateHttpCache(undefined).catch(() => undefined);
+-        return [{ success: true, source: resourceUrl, status: response.status, via: 'sparql-update' }];
++        return [{ success: true, source: resourceUrl, status: response.status, via }];
+     }
+     async executeDirectoryResourceInsert(containerUrl, triples, options) {
+         const parentContainerUrl = getContainerUrl(containerUrl);
+@@ -432,7 +448,7 @@ class LdpExecutor {
+                 if (col._virtualId || col.options?.predicate === '@id')
+                     continue;
+                 // 检查是否是内联对象列
+-                const isInline = col.dataType === 'object' || col.dataType === 'json' ||
++                const isInline = col.dataType === 'object' ||
+                     (col.dataType === 'array' && (col.elementType === 'object' || col.options?.baseType === 'object'));
+                 if (!isInline)
+                     continue;
+@@ -594,6 +610,11 @@ class LdpExecutor {
+         error.status = status;
+         return error;
+     }
++    async shouldFallbackToN3Patch(response) {
++        return response.status === 415 || response.status === 405 ||
++            (response.status === 400 &&
++                (await response.clone().text().catch(() => '')).includes('prepared update source provenance is not uniquely identified'));
++    }
+     async buildUpdatePatchPayload(subject, table, data, resourceUrl, directoryContainerUrl) {
+         const deleteTriples = [];
+         const insertTriples = [];
+@@ -617,7 +638,7 @@ class LdpExecutor {
+                 continue;
+             }
+             // 内联对象特殊处理在 executeUpdate 主循环中做
+-            const isInline = col.dataType === 'object' || col.dataType === 'json' ||
++            const isInline = col.dataType === 'object' ||
+                 (col.dataType === 'array' && (col.elementType === 'object' || col.options?.baseType === 'object'));
+             if (isInline) {
+                 // 只处理插入部分，删除部分由主循环处理
+@@ -699,8 +720,8 @@ class LdpExecutor {
+                     shouldRetry: false
+                 };
+             }
+-            // SPARQL UPDATE not supported, fallback to N3 Patch
+-            if (res.status === 415 || res.status === 405) {
++            // SPARQL UPDATE not supported, or provider provenance is ambiguous; fallback to N3 Patch
++            if (await this.shouldFallbackToN3Patch(res)) {
+                 const fallbackDeletes = deleteWherePatterns.length > 0
+                     ? [...deleteTriples, ...deleteWherePatterns]
+                     : deleteTriples;
+@@ -850,7 +871,7 @@ class LdpExecutor {
+                 for (const [, col] of Object.entries(table.columns)) {
+                     const predicate = this.tripleBuilder.getPredicateUri(col, table);
+                     // Check if column is inline
+-                    const isInline = col.dataType === 'object' || col.dataType === 'json' ||
++                    const isInline = col.dataType === 'object' ||
+                         (col.dataType === 'array' && (col.elementType === 'object' || col.options?.baseType === 'object'));
+                     if (predicate === pVal && isInline && typeof o.value === 'string') {
+                         childSubjects.push(o.value);
+diff --git a/dist/core/pod-database.js b/dist/core/pod-database.js
+index a2f3fc1..130b67e 100644
+--- a/dist/core/pod-database.js
++++ b/dist/core/pod-database.js
+@@ -912,7 +912,7 @@ LIMIT 50`,
+                 else if (row[key] === undefined) {
+                     row[key] = object;
+                 }
+-                if ((column.dataType === 'object' || column.dataType === 'json')
++                if ((column.dataType === 'object')
+                     && typeof object === 'string'
+                     && isAbsoluteIri(object)) {
+                     hasUnhydratedInlineObject = true;
+diff --git a/dist/core/pod-dialect.js b/dist/core/pod-dialect.js
+index 125fe3c..ba8b595 100644
+--- a/dist/core/pod-dialect.js
++++ b/dist/core/pod-dialect.js
+@@ -38,7 +38,7 @@ class PodDialect {
+         });
+         // 从session中获取webId
+         const webId = session.info.webId;
+-        const clientId = session.info.clientId || session.info.client_id || process.env.SOLID_CLIENT_ID;
++        const clientId = session.info.clientId || session.info.client_id || (typeof process !== 'undefined' ? process.env?.SOLID_CLIENT_ID : undefined);
+         if (!webId) {
+             throw new Error('Session中未找到webId');
+         }
+diff --git a/dist/core/query-builders/select-query-builder.js b/dist/core/query-builders/select-query-builder.js
+index 2bdecb7..edcacd4 100644
+--- a/dist/core/query-builders/select-query-builder.js
++++ b/dist/core/query-builders/select-query-builder.js
+@@ -1312,7 +1312,7 @@ class SelectQueryBuilder {
+                 this.normalizeInlineIri(row.subject) ??
+                 this.normalizeInlineIri(row.uri) ??
+                 (typeof row.id === 'string' ? row.id : undefined);
+-            if (process.env.DEBUG_INLINE_MERGE === '1') {
++            if (typeof process !== 'undefined' && process.env?.DEBUG_INLINE_MERGE === '1') {
+                 console.log('mergeRowsBySubject key', key);
+             }
+             if (!key) {
+@@ -1415,6 +1415,9 @@ class SelectQueryBuilder {
+         if (hashIndex > 0) {
+             return childIri.slice(0, hashIndex);
+         }
++        if (childIri.startsWith('http://') || childIri.startsWith('https://')) {
++            return childIri;
++        }
+         const resourcePath = table.getResourcePath?.() || table.config.base || table.getContainerPath?.();
+         if (resourcePath) {
+             const absolute = resourcePath.startsWith('http')
+@@ -1427,11 +1430,11 @@ class SelectQueryBuilder {
+     isInlineObjectColumn(column) {
+         if (!column)
+             return false;
+-        if (column.dataType === 'object' || column.dataType === 'json')
++        if (column.dataType === 'object')
+             return true;
+         if (column.dataType === 'array') {
+             const elementType = column.elementType ?? column.options?.baseType;
+-            return elementType === 'object' || elementType === 'json';
++            return elementType === 'object';
+         }
+         return false;
+     }
+diff --git a/dist/core/sparql/builder/update-builder.js b/dist/core/sparql/builder/update-builder.js
+index e53cf2c..7e748af 100644
+--- a/dist/core/sparql/builder/update-builder.js
++++ b/dist/core/sparql/builder/update-builder.js
+@@ -392,11 +392,22 @@ class UpdateBuilder {
+             const predicate = (0, helpers_1.getPredicateForColumn)(column, table);
+             const variableName = `old_${columnName}_${index}`;
+             const isInline = column.dataType === 'object' ||
+-                column.dataType === 'json' ||
+                 (column.dataType === 'array' && (column.elementType === 'object' || column.options?.baseType === 'object'));
+             const subjectTerm = { termType: 'NamedNode', value: resourceUri };
+             const predicateTerm = { termType: 'NamedNode', value: predicate };
+             const varTerm = { termType: 'Variable', value: variableName };
++            const isJson = column.dataType === 'json' ||
++                (column.dataType === 'array' && (column.elementType === 'json' || column.options?.baseType === 'json'));
++            if (isJson) {
++                const linkTriple = { subject: subjectTerm, predicate: predicateTerm, object: varTerm };
++                deleteTriples.push(linkTriple);
++                whereTriples.push(linkTriple);
++                if (value !== null && value !== undefined) {
++                    const result = this.tripleBuilder.buildInsert(resourceUri, column, value, table);
++                    insertTriples.push(...result.triples.map(this.toSparqlJsTriple));
++                }
++                return;
++            }
+             if (isInline) {
+                 const childVarPredicate = { termType: 'Variable', value: `p_${variableName}` };
+                 const childVarObject = { termType: 'Variable', value: `o_${variableName}` };
+diff --git a/dist/core/sparql-engine.js b/dist/core/sparql-engine.js
+index 3f73963..6b4438b 100644
+--- a/dist/core/sparql-engine.js
++++ b/dist/core/sparql-engine.js
+@@ -1,132 +1,21 @@
+ "use strict";
+-var __createBinding = (this && this.__createBinding) || (Object.create ? (function(o, m, k, k2) {
+-    if (k2 === undefined) k2 = k;
+-    var desc = Object.getOwnPropertyDescriptor(m, k);
+-    if (!desc || ("get" in desc ? !m.__esModule : desc.writable || desc.configurable)) {
+-      desc = { enumerable: true, get: function() { return m[k]; } };
+-    }
+-    Object.defineProperty(o, k2, desc);
+-}) : (function(o, m, k, k2) {
+-    if (k2 === undefined) k2 = k;
+-    o[k2] = m[k];
+-}));
+-var __setModuleDefault = (this && this.__setModuleDefault) || (Object.create ? (function(o, v) {
+-    Object.defineProperty(o, "default", { enumerable: true, value: v });
+-}) : function(o, v) {
+-    o["default"] = v;
+-});
+-var __importStar = (this && this.__importStar) || (function () {
+-    var ownKeys = function(o) {
+-        ownKeys = Object.getOwnPropertyNames || function (o) {
+-            var ar = [];
+-            for (var k in o) if (Object.prototype.hasOwnProperty.call(o, k)) ar[ar.length] = k;
+-            return ar;
+-        };
+-        return ownKeys(o);
+-    };
+-    return function (mod) {
+-        if (mod && mod.__esModule) return mod;
+-        var result = {};
+-        if (mod != null) for (var k = ownKeys(mod), i = 0; i < k.length; i++) if (k[i] !== "default") __createBinding(result, mod, k[i]);
+-        __setModuleDefault(result, mod);
+-        return result;
+-    };
+-})();
+ Object.defineProperty(exports, "__esModule", { value: true });
+-exports.createNodeModuleSparqlEngineFactory = exports.getConfiguredSparqlEngineFactory = exports.configureSparqlEngine = void 0;
+-const comunica_patch_1 = require("./comunica-patch");
+-let configuredQueryEngineFactory = null;
+-const resolveCreateRequire = async () => {
+-    if (typeof window !== 'undefined') {
+-        return null;
+-    }
+-    try {
+-        const nodeRequire = eval('require');
+-        if (nodeRequire) {
+-            const moduleLib = nodeRequire('module');
+-            if (moduleLib && typeof moduleLib.createRequire === 'function') {
+-                return moduleLib.createRequire;
+-            }
+-        }
+-    }
+-    catch {
+-        // ignore and fall back to dynamic import below
+-    }
+-    try {
+-        const moduleLib = await Promise.resolve().then(() => __importStar(require('node:module')));
+-        if (typeof moduleLib.createRequire === 'function') {
+-            return moduleLib.createRequire;
+-        }
+-    }
+-    catch {
+-        // ignore
+-    }
+-    return null;
+-};
+-const buildMissingComunicaError = (reason) => {
+-    const suffix = reason instanceof Error && reason.message
+-        ? ` Original error: ${reason.message}`
+-        : '';
+-    return new Error('A SPARQL query engine is required for this operation. ' +
+-        'Install `@comunica/query-sparql-solid` in the consuming app, ' +
+-        'or provide `sparql.createQueryEngine` to `drizzle(...)`, ' +
+-        'or call `configureSparqlEngine(...)` before executing LDP/SPARQL-client queries.' +
+-        suffix);
+-};
+-const loadComunicaModuleWithRequire = async (resolveFrom) => {
+-    const createRequire = await resolveCreateRequire();
+-    if (!createRequire) {
+-        throw new Error('Node module resolution is not available in this runtime.');
+-    }
+-    const requireFrom = createRequire(resolveFrom);
+-    (0, comunica_patch_1.applyComunicaPatches)(requireFrom);
+-    const comunicaModule = requireFrom('@comunica/query-sparql-solid');
+-    (0, comunica_patch_1.applyComunicaPatches)(requireFrom);
+-    if (!comunicaModule || typeof comunicaModule.QueryEngine !== 'function') {
+-        throw new Error('Resolved module does not export QueryEngine.');
+-    }
+-    return comunicaModule;
+-};
+-const loadDefaultComunicaModule = async () => {
+-    try {
+-        return await loadComunicaModuleWithRequire(typeof __filename === 'string'
+-            ? __filename
+-            : (typeof process !== 'undefined' && typeof process.cwd === 'function'
+-                ? `${process.cwd().replace(/\/$/, '')}/package.json`
+-                : '/package.json'));
+-    }
+-    catch (requireError) {
+-        try {
+-            (0, comunica_patch_1.applyComunicaPatches)();
+-            const importedModule = await Promise.resolve().then(() => __importStar(require('@comunica/query-sparql-solid')));
+-            (0, comunica_patch_1.applyComunicaPatches)();
+-            if (importedModule && typeof importedModule.QueryEngine === 'function') {
+-                return importedModule;
+-            }
+-        }
+-        catch (importError) {
+-            throw buildMissingComunicaError(importError ?? requireError);
+-        }
+-        throw buildMissingComunicaError(requireError);
+-    }
+-};
+-const createDefaultQueryEngine = async () => {
+-    const comunicaModule = await loadDefaultComunicaModule();
+-    return new comunicaModule.QueryEngine();
++// Xpod owns engine composition. This consumer patch intentionally ships no
++// automatic or module-resolved legacy provider; hosts supply a factory.
++// Share the registry across the package's CJS and ESM exports in one runtime.
++const factoryKey = Symbol.for('@undefineds.co/drizzle-solid/0.3.31/sparql-engine-factory');
++const missingQueryEngine = async () => {
++    throw new Error('A SPARQL query engine is required for this operation. ' +
++        'Provide sparql.createQueryEngine to drizzle(...), or call configureSparqlEngine(...). ' +
++        'Legacy module loading is not shipped by Xpod; pass the engine factory explicitly.');
+ };
+ const configureSparqlEngine = (config) => {
+-    configuredQueryEngineFactory = config?.createQueryEngine ?? null;
++    globalThis[factoryKey] = config?.createQueryEngine ?? null;
+ };
+-exports.configureSparqlEngine = configureSparqlEngine;
+ const getConfiguredSparqlEngineFactory = (createQueryEngine) => {
+-    return createQueryEngine ?? configuredQueryEngineFactory ?? createDefaultQueryEngine;
++    return createQueryEngine ?? globalThis[factoryKey] ?? missingQueryEngine;
+ };
++const createNodeModuleSparqlEngineFactory = (_resolveFrom) => missingQueryEngine;
++exports.configureSparqlEngine = configureSparqlEngine;
+ exports.getConfiguredSparqlEngineFactory = getConfiguredSparqlEngineFactory;
+-const createNodeModuleSparqlEngineFactory = (resolveFrom) => {
+-    return async () => {
+-        const comunicaModule = await loadComunicaModuleWithRequire(resolveFrom);
+-        return new comunicaModule.QueryEngine();
+-    };
+-};
+ exports.createNodeModuleSparqlEngineFactory = createNodeModuleSparqlEngineFactory;
+-//# sourceMappingURL=sparql-engine.js.map
+\ No newline at end of file
+diff --git a/dist/core/triple/builder.js b/dist/core/triple/builder.js
+index bd86fbf..5361972 100644
+--- a/dist/core/triple/builder.js
++++ b/dist/core/triple/builder.js
+@@ -65,7 +65,7 @@ class TripleBuilderImpl {
+         const predicate = this.getPredicateUri(column, table);
+         const varName = `old_${column.name}${varSuffix}`;
+         // 检查是否是内联对象
+-        if (column.dataType === 'object' || column.dataType === 'json') {
++        if (column.dataType === 'object') {
+             return this.buildInlineDeleteTriples(subject, predicate, column.name, varSuffix);
+         }
+         // 检查是否是逆向谓词
+diff --git a/dist/core/triple/handlers/array.js b/dist/core/triple/handlers/array.js
+index c998497..2c8ca58 100644
+--- a/dist/core/triple/handlers/array.js
++++ b/dist/core/triple/handlers/array.js
+@@ -31,6 +31,12 @@ class ArrayHandler {
+     }
+     formatSingleValue(value, elementType) {
+         switch (elementType) {
++            case 'json':
++                return {
++                    termType: 'Literal',
++                    value: JSON.stringify(value),
++                    datatype: { termType: 'NamedNode', value: `${XSD}json` },
++                };
+             case 'string':
+                 return {
+                     termType: 'Literal',
+@@ -79,6 +85,8 @@ class ArrayHandler {
+         const elementType = column.elementType ?? column.options?.baseType ?? 'string';
+         const datatypeUri = term.datatype?.value ?? '';
+         switch (elementType) {
++            case 'json':
++                return JSON.parse(term.value);
+             case 'integer':
+                 return parseInt(term.value, 10);
+             case 'number':
+diff --git a/dist/core/triple/handlers/default.js b/dist/core/triple/handlers/default.js
+index 0f3f49b..85f359b 100644
+--- a/dist/core/triple/handlers/default.js
++++ b/dist/core/triple/handlers/default.js
+@@ -19,10 +19,16 @@ class DefaultHandler {
+     }
+     canHandle(column) {
+         const type = column.dataType;
+-        return type === 'string' || type === 'integer' || type === 'number' || type === 'boolean' || type === 'datetime';
++        return type === 'string' || type === 'integer' || type === 'number' || type === 'boolean' || type === 'datetime' || type === 'json';
+     }
+     formatValue(value, column, _context) {
+         switch (column.dataType) {
++            case 'json':
++                return {
++                    termType: 'Literal',
++                    value: JSON.stringify(value),
++                    datatype: { termType: 'NamedNode', value: `${XSD}json` },
++                };
+             case 'string':
+                 return {
+                     termType: 'Literal',
+@@ -65,6 +71,8 @@ class DefaultHandler {
+     parseValue(term, column) {
+         const datatypeUri = term.datatype?.value ?? '';
+         switch (column.dataType) {
++            case 'json':
++                return JSON.parse(term.value);
+             case 'integer':
+                 return parseInt(term.value, 10);
+             case 'number':
+diff --git a/dist/core/triple/handlers/inline.js b/dist/core/triple/handlers/inline.js
+index a995603..01d8a38 100644
+--- a/dist/core/triple/handlers/inline.js
++++ b/dist/core/triple/handlers/inline.js
+@@ -2,7 +2,7 @@
+ /**
+  * Inline Object Column Handler
+  *
+- * 处理内联对象类型列 (object/json)，创建嵌套三元组结构
++ * 处理内联对象类型列 (object)，创建嵌套三元组结构
+  */
+ Object.defineProperty(exports, "__esModule", { value: true });
+ exports.InlineObjectHandler = void 0;
+@@ -21,12 +21,12 @@ class InlineObjectHandler {
+         this.name = 'inline';
+     }
+     canHandle(column) {
+-        if (column.dataType === 'object' || column.dataType === 'json') {
++        if (column.dataType === 'object') {
+             return true;
+         }
+         if (column.dataType === 'array') {
+             const baseType = column.elementType || column.options?.baseType;
+-            return baseType === 'object' || baseType === 'json';
++            return baseType === 'object';
+         }
+         return false;
+     }
+diff --git a/dist/core/utils/pod-root.js b/dist/core/utils/pod-root.js
+index 061b399..d146d7b 100644
+--- a/dist/core/utils/pod-root.js
++++ b/dist/core/utils/pod-root.js
+@@ -35,6 +35,14 @@ const deriveFromUrl = (raw) => {
+ };
+ function resolvePodBase(options) {
+     const { webId, podUrl, storages } = options;
++    if (podUrl?.trim()) {
++        try {
++            return normalize(new URL(podUrl).href);
++        }
++        catch {
++            // Invalid explicit URLs retain the existing discovery fallback.
++        }
++    }
+     const storageCandidates = (storages || []).filter(Boolean);
+     if (storageCandidates.length > 0) {
+         const sameOrigin = pickSameOrigin(webId, storageCandidates);
+diff --git a/dist/esm/core/comunica-patch.js b/dist/esm/core/comunica-patch.js
+index 0094566..70a7c15 100644
+--- a/dist/esm/core/comunica-patch.js
++++ b/dist/esm/core/comunica-patch.js
+@@ -78,5 +78,4 @@ export const applyComunicaPatches = (requireModule = defaultRequireModule) => {
+         .map((moduleName) => patchActionObserverHttp(requireModule, moduleName))
+         .some(Boolean);
+ };
+-applyComunicaPatches();
+ //# sourceMappingURL=comunica-patch.js.map
+\ No newline at end of file
+diff --git a/dist/esm/core/comunica-patch.js.map b/dist/esm/core/comunica-patch.js.map
+index e64a243..a1c50a0 100644
+--- a/dist/esm/core/comunica-patch.js.map
++++ b/dist/esm/core/comunica-patch.js.map
+@@ -1 +1 @@
+-{"version":3,"file":"comunica-patch.js","sourceRoot":"","sources":["../../../src/core/comunica-patch.ts"],"names":[],"mappings":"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"}
+\ No newline at end of file
++{"version":3,"file":"comunica-patch.js","sourceRoot":"","sources":["../../../src/core/comunica-patch.ts"],"names":[],"mappings":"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"}
+\ No newline at end of file
+diff --git a/dist/esm/core/execution/ldp-executor.js b/dist/esm/core/execution/ldp-executor.js
+index 974b1d4..47546bd 100644
+--- a/dist/esm/core/execution/ldp-executor.js
++++ b/dist/esm/core/execution/ldp-executor.js
+@@ -179,6 +179,11 @@ export class LdpExecutor {
+                         body: sparql
+                     });
+                     via = 'patch';
++                    if (await this.shouldFallbackToN3Patch(response)) {
++                        const n3Result = await this.executeN3PatchInternal(docResourceUrl, [], triples);
++                        response = new Response(null, { status: n3Result[0]?.status ?? 200 });
++                        via = 'n3';
++                    }
+                     if (response.status === 404) {
+                         const body = triples.join('\n');
+                         response = await this.fetchFn(docResourceUrl, {
+@@ -199,6 +204,11 @@ export class LdpExecutor {
+                         body: sparql
+                     });
+                     via = 'patch';
++                    if (await this.shouldFallbackToN3Patch(response)) {
++                        const n3Result = await this.executeN3PatchInternal(docResourceUrl, [], triples);
++                        response = new Response(null, { status: n3Result[0]?.status ?? 200 });
++                        via = 'n3';
++                    }
+                 }
+                 else {
+                     // 资源不存在，使用 PUT 创建
+@@ -238,6 +248,12 @@ export class LdpExecutor {
+             headers: { 'Content-Type': 'application/sparql-update' },
+             body: sparql
+         });
++        let via = 'sparql-update';
++        if (await this.shouldFallbackToN3Patch(response)) {
++            const n3Result = await this.executeN3PatchInternal(resourceUrl, [], insertTriples);
++            response = new Response(null, { status: n3Result[0]?.status ?? 200 });
++            via = 'n3';
++        }
+         // 如果返回 201（创建）但实际可能没创建资源，验证一下
+         // 如果资源不存在 (404) 或创建后仍不可访问，先 PUT 创建再重试
+         if (response.status === 404 || response.status === 201) {
+@@ -278,7 +294,7 @@ export class LdpExecutor {
+         }
+         // Also invalidate global cache to ensure SPARQL endpoint queries see the new data
+         await this.sparqlExecutor.invalidateHttpCache(undefined).catch(() => undefined);
+-        return [{ success: true, source: resourceUrl, status: response.status, via: 'sparql-update' }];
++        return [{ success: true, source: resourceUrl, status: response.status, via }];
+     }
+     async executeDirectoryResourceInsert(containerUrl, triples, options) {
+         const parentContainerUrl = getContainerUrl(containerUrl);
+@@ -429,7 +445,7 @@ export class LdpExecutor {
+                 if (col._virtualId || col.options?.predicate === '@id')
+                     continue;
+                 // 检查是否是内联对象列
+-                const isInline = col.dataType === 'object' || col.dataType === 'json' ||
++                const isInline = col.dataType === 'object' ||
+                     (col.dataType === 'array' && (col.elementType === 'object' || col.options?.baseType === 'object'));
+                 if (!isInline)
+                     continue;
+@@ -591,6 +607,11 @@ export class LdpExecutor {
+         error.status = status;
+         return error;
+     }
++    async shouldFallbackToN3Patch(response) {
++        return response.status === 415 || response.status === 405 ||
++            (response.status === 400 &&
++                (await response.clone().text().catch(() => '')).includes('prepared update source provenance is not uniquely identified'));
++    }
+     async buildUpdatePatchPayload(subject, table, data, resourceUrl, directoryContainerUrl) {
+         const deleteTriples = [];
+         const insertTriples = [];
+@@ -614,7 +635,7 @@ export class LdpExecutor {
+                 continue;
+             }
+             // 内联对象特殊处理在 executeUpdate 主循环中做
+-            const isInline = col.dataType === 'object' || col.dataType === 'json' ||
++            const isInline = col.dataType === 'object' ||
+                 (col.dataType === 'array' && (col.elementType === 'object' || col.options?.baseType === 'object'));
+             if (isInline) {
+                 // 只处理插入部分，删除部分由主循环处理
+@@ -696,8 +717,8 @@ export class LdpExecutor {
+                     shouldRetry: false
+                 };
+             }
+-            // SPARQL UPDATE not supported, fallback to N3 Patch
+-            if (res.status === 415 || res.status === 405) {
++            // SPARQL UPDATE not supported, or provider provenance is ambiguous; fallback to N3 Patch
++            if (await this.shouldFallbackToN3Patch(res)) {
+                 const fallbackDeletes = deleteWherePatterns.length > 0
+                     ? [...deleteTriples, ...deleteWherePatterns]
+                     : deleteTriples;
+@@ -847,7 +868,7 @@ export class LdpExecutor {
+                 for (const [, col] of Object.entries(table.columns)) {
+                     const predicate = this.tripleBuilder.getPredicateUri(col, table);
+                     // Check if column is inline
+-                    const isInline = col.dataType === 'object' || col.dataType === 'json' ||
++                    const isInline = col.dataType === 'object' ||
+                         (col.dataType === 'array' && (col.elementType === 'object' || col.options?.baseType === 'object'));
+                     if (predicate === pVal && isInline && typeof o.value === 'string') {
+                         childSubjects.push(o.value);
+diff --git a/dist/esm/core/pod-database.js b/dist/esm/core/pod-database.js
+index 9801ab5..30f2ad8 100644
+--- a/dist/esm/core/pod-database.js
++++ b/dist/esm/core/pod-database.js
+@@ -876,7 +876,7 @@ LIMIT 50`,
+                 else if (row[key] === undefined) {
+                     row[key] = object;
+                 }
+-                if ((column.dataType === 'object' || column.dataType === 'json')
++                if ((column.dataType === 'object')
+                     && typeof object === 'string'
+                     && isAbsoluteIri(object)) {
+                     hasUnhydratedInlineObject = true;
+diff --git a/dist/esm/core/pod-dialect.js b/dist/esm/core/pod-dialect.js
+index 96aa439..1adc4d6 100644
+--- a/dist/esm/core/pod-dialect.js
++++ b/dist/esm/core/pod-dialect.js
+@@ -35,7 +35,7 @@ export class PodDialect {
+         });
+         // 从session中获取webId
+         const webId = session.info.webId;
+-        const clientId = session.info.clientId || session.info.client_id || process.env.SOLID_CLIENT_ID;
++        const clientId = session.info.clientId || session.info.client_id || (typeof process !== 'undefined' ? process.env?.SOLID_CLIENT_ID : undefined);
+         if (!webId) {
+             throw new Error('Session中未找到webId');
+         }
+diff --git a/dist/esm/core/query-builders/select-query-builder.js b/dist/esm/core/query-builders/select-query-builder.js
+index 8c72e01..4f7f251 100644
+--- a/dist/esm/core/query-builders/select-query-builder.js
++++ b/dist/esm/core/query-builders/select-query-builder.js
+@@ -1309,7 +1309,7 @@ export class SelectQueryBuilder {
+                 this.normalizeInlineIri(row.subject) ??
+                 this.normalizeInlineIri(row.uri) ??
+                 (typeof row.id === 'string' ? row.id : undefined);
+-            if (process.env.DEBUG_INLINE_MERGE === '1') {
++            if (typeof process !== 'undefined' && process.env?.DEBUG_INLINE_MERGE === '1') {
+                 console.log('mergeRowsBySubject key', key);
+             }
+             if (!key) {
+@@ -1412,6 +1412,9 @@ export class SelectQueryBuilder {
+         if (hashIndex > 0) {
+             return childIri.slice(0, hashIndex);
+         }
++        if (childIri.startsWith('http://') || childIri.startsWith('https://')) {
++            return childIri;
++        }
+         const resourcePath = table.getResourcePath?.() || table.config.base || table.getContainerPath?.();
+         if (resourcePath) {
+             const absolute = resourcePath.startsWith('http')
+@@ -1424,11 +1427,11 @@ export class SelectQueryBuilder {
+     isInlineObjectColumn(column) {
+         if (!column)
+             return false;
+-        if (column.dataType === 'object' || column.dataType === 'json')
++        if (column.dataType === 'object')
+             return true;
+         if (column.dataType === 'array') {
+             const elementType = column.elementType ?? column.options?.baseType;
+-            return elementType === 'object' || elementType === 'json';
++            return elementType === 'object';
+         }
+         return false;
+     }
+diff --git a/dist/esm/core/sparql/builder/update-builder.js b/dist/esm/core/sparql/builder/update-builder.js
+index 645104c..c7437ed 100644
+--- a/dist/esm/core/sparql/builder/update-builder.js
++++ b/dist/esm/core/sparql/builder/update-builder.js
+@@ -356,11 +356,22 @@ export class UpdateBuilder {
+             const predicate = getPredicateForColumn(column, table);
+             const variableName = `old_${columnName}_${index}`;
+             const isInline = column.dataType === 'object' ||
+-                column.dataType === 'json' ||
+                 (column.dataType === 'array' && (column.elementType === 'object' || column.options?.baseType === 'object'));
+             const subjectTerm = { termType: 'NamedNode', value: resourceUri };
+             const predicateTerm = { termType: 'NamedNode', value: predicate };
+             const varTerm = { termType: 'Variable', value: variableName };
++            const isJson = column.dataType === 'json' ||
++                (column.dataType === 'array' && (column.elementType === 'json' || column.options?.baseType === 'json'));
++            if (isJson) {
++                const linkTriple = { subject: subjectTerm, predicate: predicateTerm, object: varTerm };
++                deleteTriples.push(linkTriple);
++                whereTriples.push(linkTriple);
++                if (value !== null && value !== undefined) {
++                    const result = this.tripleBuilder.buildInsert(resourceUri, column, value, table);
++                    insertTriples.push(...result.triples.map(this.toSparqlJsTriple));
++                }
++                return;
++            }
+             if (isInline) {
+                 const childVarPredicate = { termType: 'Variable', value: `p_${variableName}` };
+                 const childVarObject = { termType: 'Variable', value: `o_${variableName}` };
+diff --git a/dist/esm/core/sparql-engine.js b/dist/esm/core/sparql-engine.js
+index a32e1db..cee7474 100644
+--- a/dist/esm/core/sparql-engine.js
++++ b/dist/esm/core/sparql-engine.js
+@@ -1,93 +1,16 @@
+-import { applyComunicaPatches } from './comunica-patch.js';
+-let configuredQueryEngineFactory = null;
+-const resolveCreateRequire = async () => {
+-    if (typeof window !== 'undefined') {
+-        return null;
+-    }
+-    try {
+-        const nodeRequire = eval('require');
+-        if (nodeRequire) {
+-            const moduleLib = nodeRequire('module');
+-            if (moduleLib && typeof moduleLib.createRequire === 'function') {
+-                return moduleLib.createRequire;
+-            }
+-        }
+-    }
+-    catch {
+-        // ignore and fall back to dynamic import below
+-    }
+-    try {
+-        const moduleLib = await import('node:module');
+-        if (typeof moduleLib.createRequire === 'function') {
+-            return moduleLib.createRequire;
+-        }
+-    }
+-    catch {
+-        // ignore
+-    }
+-    return null;
+-};
+-const buildMissingComunicaError = (reason) => {
+-    const suffix = reason instanceof Error && reason.message
+-        ? ` Original error: ${reason.message}`
+-        : '';
+-    return new Error('A SPARQL query engine is required for this operation. ' +
+-        'Install `@comunica/query-sparql-solid` in the consuming app, ' +
+-        'or provide `sparql.createQueryEngine` to `drizzle(...)`, ' +
+-        'or call `configureSparqlEngine(...)` before executing LDP/SPARQL-client queries.' +
+-        suffix);
+-};
+-const loadComunicaModuleWithRequire = async (resolveFrom) => {
+-    const createRequire = await resolveCreateRequire();
+-    if (!createRequire) {
+-        throw new Error('Node module resolution is not available in this runtime.');
+-    }
+-    const requireFrom = createRequire(resolveFrom);
+-    applyComunicaPatches(requireFrom);
+-    const comunicaModule = requireFrom('@comunica/query-sparql-solid');
+-    applyComunicaPatches(requireFrom);
+-    if (!comunicaModule || typeof comunicaModule.QueryEngine !== 'function') {
+-        throw new Error('Resolved module does not export QueryEngine.');
+-    }
+-    return comunicaModule;
+-};
+-const loadDefaultComunicaModule = async () => {
+-    try {
+-        return await loadComunicaModuleWithRequire(typeof __filename === 'string'
+-            ? __filename
+-            : (typeof process !== 'undefined' && typeof process.cwd === 'function'
+-                ? `${process.cwd().replace(/\/$/, '')}/package.json`
+-                : '/package.json'));
+-    }
+-    catch (requireError) {
+-        try {
+-            applyComunicaPatches();
+-            const importedModule = await import('@comunica/query-sparql-solid');
+-            applyComunicaPatches();
+-            if (importedModule && typeof importedModule.QueryEngine === 'function') {
+-                return importedModule;
+-            }
+-        }
+-        catch (importError) {
+-            throw buildMissingComunicaError(importError ?? requireError);
+-        }
+-        throw buildMissingComunicaError(requireError);
+-    }
+-};
+-const createDefaultQueryEngine = async () => {
+-    const comunicaModule = await loadDefaultComunicaModule();
+-    return new comunicaModule.QueryEngine();
++// Xpod owns engine composition. This consumer patch intentionally ships no
++// automatic or module-resolved legacy provider; hosts supply a factory.
++// Share the registry across the package's CJS and ESM exports in one runtime.
++const factoryKey = Symbol.for('@undefineds.co/drizzle-solid/0.3.31/sparql-engine-factory');
++const missingQueryEngine = async () => {
++    throw new Error('A SPARQL query engine is required for this operation. ' +
++        'Provide sparql.createQueryEngine to drizzle(...), or call configureSparqlEngine(...). ' +
++        'Legacy module loading is not shipped by Xpod; pass the engine factory explicitly.');
+ };
+ export const configureSparqlEngine = (config) => {
+-    configuredQueryEngineFactory = config?.createQueryEngine ?? null;
++    globalThis[factoryKey] = config?.createQueryEngine ?? null;
+ };
+ export const getConfiguredSparqlEngineFactory = (createQueryEngine) => {
+-    return createQueryEngine ?? configuredQueryEngineFactory ?? createDefaultQueryEngine;
+-};
+-export const createNodeModuleSparqlEngineFactory = (resolveFrom) => {
+-    return async () => {
+-        const comunicaModule = await loadComunicaModuleWithRequire(resolveFrom);
+-        return new comunicaModule.QueryEngine();
+-    };
++    return createQueryEngine ?? globalThis[factoryKey] ?? missingQueryEngine;
+ };
+-//# sourceMappingURL=sparql-engine.js.map
+\ No newline at end of file
++export const createNodeModuleSparqlEngineFactory = (_resolveFrom) => missingQueryEngine;
+diff --git a/dist/esm/core/triple/builder.js b/dist/esm/core/triple/builder.js
+index 4d3728a..66fce31 100644
+--- a/dist/esm/core/triple/builder.js
++++ b/dist/esm/core/triple/builder.js
+@@ -62,7 +62,7 @@ export class TripleBuilderImpl {
+         const predicate = this.getPredicateUri(column, table);
+         const varName = `old_${column.name}${varSuffix}`;
+         // 检查是否是内联对象
+-        if (column.dataType === 'object' || column.dataType === 'json') {
++        if (column.dataType === 'object') {
+             return this.buildInlineDeleteTriples(subject, predicate, column.name, varSuffix);
+         }
+         // 检查是否是逆向谓词
+diff --git a/dist/esm/core/triple/handlers/array.js b/dist/esm/core/triple/handlers/array.js
+index 343f0a8..6e9150f 100644
+--- a/dist/esm/core/triple/handlers/array.js
++++ b/dist/esm/core/triple/handlers/array.js
+@@ -28,6 +28,12 @@ export class ArrayHandler {
+     }
+     formatSingleValue(value, elementType) {
+         switch (elementType) {
++            case 'json':
++                return {
++                    termType: 'Literal',
++                    value: JSON.stringify(value),
++                    datatype: { termType: 'NamedNode', value: `${XSD}json` },
++                };
+             case 'string':
+                 return {
+                     termType: 'Literal',
+@@ -76,6 +82,8 @@ export class ArrayHandler {
+         const elementType = column.elementType ?? column.options?.baseType ?? 'string';
+         const datatypeUri = term.datatype?.value ?? '';
+         switch (elementType) {
++            case 'json':
++                return JSON.parse(term.value);
+             case 'integer':
+                 return parseInt(term.value, 10);
+             case 'number':
+diff --git a/dist/esm/core/triple/handlers/default.js b/dist/esm/core/triple/handlers/default.js
+index 06d05a1..cd8f7b2 100644
+--- a/dist/esm/core/triple/handlers/default.js
++++ b/dist/esm/core/triple/handlers/default.js
+@@ -16,10 +16,16 @@ export class DefaultHandler {
+     }
+     canHandle(column) {
+         const type = column.dataType;
+-        return type === 'string' || type === 'integer' || type === 'number' || type === 'boolean' || type === 'datetime';
++        return type === 'string' || type === 'integer' || type === 'number' || type === 'boolean' || type === 'datetime' || type === 'json';
+     }
+     formatValue(value, column, _context) {
+         switch (column.dataType) {
++            case 'json':
++                return {
++                    termType: 'Literal',
++                    value: JSON.stringify(value),
++                    datatype: { termType: 'NamedNode', value: `${XSD}json` },
++                };
+             case 'string':
+                 return {
+                     termType: 'Literal',
+@@ -62,6 +68,8 @@ export class DefaultHandler {
+     parseValue(term, column) {
+         const datatypeUri = term.datatype?.value ?? '';
+         switch (column.dataType) {
++            case 'json':
++                return JSON.parse(term.value);
+             case 'integer':
+                 return parseInt(term.value, 10);
+             case 'number':
+diff --git a/dist/esm/core/triple/handlers/inline.js b/dist/esm/core/triple/handlers/inline.js
+index bde2112..07de823 100644
+--- a/dist/esm/core/triple/handlers/inline.js
++++ b/dist/esm/core/triple/handlers/inline.js
+@@ -1,7 +1,7 @@
+ /**
+  * Inline Object Column Handler
+  *
+- * 处理内联对象类型列 (object/json)，创建嵌套三元组结构
++ * 处理内联对象类型列 (object)，创建嵌套三元组结构
+  */
+ import { formatDecimalLiteral } from '../../schema/index.js';
+ const XSD = 'http://www.w3.org/2001/XMLSchema#';
+@@ -18,12 +18,12 @@ export class InlineObjectHandler {
+         this.name = 'inline';
+     }
+     canHandle(column) {
+-        if (column.dataType === 'object' || column.dataType === 'json') {
++        if (column.dataType === 'object') {
+             return true;
+         }
+         if (column.dataType === 'array') {
+             const baseType = column.elementType || column.options?.baseType;
+-            return baseType === 'object' || baseType === 'json';
++            return baseType === 'object';
+         }
+         return false;
+     }
+diff --git a/dist/esm/core/utils/pod-root.js b/dist/esm/core/utils/pod-root.js
+index b4e5a80..2295ef9 100644
+--- a/dist/esm/core/utils/pod-root.js
++++ b/dist/esm/core/utils/pod-root.js
+@@ -32,6 +32,14 @@ const deriveFromUrl = (raw) => {
+ };
+ export function resolvePodBase(options) {
+     const { webId, podUrl, storages } = options;
++    if (podUrl?.trim()) {
++        try {
++            return normalize(new URL(podUrl).href);
++        }
++        catch {
++            // Invalid explicit URLs retain the existing discovery fallback.
++        }
++    }
+     const storageCandidates = (storages || []).filter(Boolean);
+     if (storageCandidates.length > 0) {
+         const sameOrigin = pickSameOrigin(webId, storageCandidates);

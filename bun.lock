@@ -201,7 +201,7 @@
       "dependencies": {
         "@tanstack/db": "0.9.0",
         "@tanstack/react-db": "0.3.8",
-        "@undefineds.co/drizzle-solid": "0.3.31",
+        "@undefineds.co/drizzle-solid": "0.3.33",
         "@undefineds.co/models": "0.2.71",
       },
       "devDependencies": {
@@ -466,7 +466,7 @@
   "patchedDependencies": {
     "@solid/community-server@8.0.0-alpha.1": "patches/@solid%2Fcommunity-server@8.0.0-alpha.1.patch",
     "minio@8.0.7": "patches/minio@8.0.7.patch",
-    "@undefineds.co/drizzle-solid@0.3.31": "patches/@undefineds.co%2Fdrizzle-solid@0.3.31.patch",
+    "@undefineds.co/drizzle-solid@0.3.33": "patches/@undefineds.co%2Fdrizzle-solid@0.3.33.patch",
     "oidc-provider@9.5.1": "patches/oidc-provider@9.5.1.patch",
   },
   "overrides": {
@@ -483,7 +483,7 @@
     "@comunica/types": "^4.5.0",
     "@inrupt/solid-client-authn-browser": "^3.1.1",
     "@inrupt/solid-client-authn-core": "^3.1.1",
-    "@undefineds.co/drizzle-solid": "0.3.31",
+    "@undefineds.co/drizzle-solid": "0.3.33",
     "@undefineds.co/models": "file:./vendor/models-without-comunica-0.2.71.tgz",
     "oidc-provider": "9.5.1",
   },
@@ -502,7 +502,7 @@
       "@solid/community-server": "8.0.0-alpha.1",
       "@types/semver": "7.7.1",
       "@types/yauzl": "2.10.3",
-      "@undefineds.co/drizzle-solid": "0.3.31",
+      "@undefineds.co/drizzle-solid": "0.3.33",
       "@undefineds.co/models": "0.2.71",
       "acme-client": "^5.1.3",
       "ai": "^6.0.6",
@@ -2119,7 +2119,7 @@
 
     "@undefineds.co/ai-connections-runtime": ["@undefineds.co/ai-connections-runtime@workspace:packages/ai-connections-runtime"],
 
-    "@undefineds.co/drizzle-solid": ["@undefineds.co/drizzle-solid@0.3.31", "", { "dependencies": { "@inrupt/solid-client": "^3.0.0", "@inrupt/solid-client-authn-node": "^3.1.1", "@inrupt/universal-fetch": "^1.0.3", "@inrupt/vocab-common-rdf": "^1.0.5", "dotenv": "^17.2.2", "drizzle-orm": "^0.28.0", "n3": "^1.26.0", "node-fetch": "^3.3.2", "sparqljs": "^3.7.3", "zod": "^4.1.8" }, "peerDependencies": { "@comunica/query-sparql-solid": "^4.0.2" }, "optionalPeers": ["@comunica/query-sparql-solid"] }, "sha512-K6QhkN8NNr3YmfMpFt6+H+Pbb/tWcLgOw9B/E0QHPoLBK8Grmvgs3SbO0xiPGeDmpSz0psMWkhsG8gmjIbuGpA=="],
+    "@undefineds.co/drizzle-solid": ["@undefineds.co/drizzle-solid@0.3.33", "", { "dependencies": { "@inrupt/solid-client": "^3.0.0", "@inrupt/solid-client-authn-node": "^3.1.1", "@inrupt/universal-fetch": "^1.0.3", "@inrupt/vocab-common-rdf": "^1.0.5", "dotenv": "^17.2.2", "drizzle-orm": "^0.28.0", "n3": "^1.26.0", "node-fetch": "^3.3.2", "sparqljs": "^3.7.3", "zod": "^4.1.8" }, "peerDependencies": { "@comunica/query-sparql-solid": "^4.0.2" }, "optionalPeers": ["@comunica/query-sparql-solid"] }, "sha512-B3zShBoVJHHDlvikkMw+NpG6SwQ1JEseY9ytb8YBYx6+34cDwEnn++bwuc2tYC7dJzXdP8C9SuvjZwNRF9zcKw=="],
 
     "@undefineds.co/extension-host-contracts": ["@undefineds.co/extension-host-contracts@workspace:packages/extension-host-contracts"],
 

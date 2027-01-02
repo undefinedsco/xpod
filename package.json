@@ -315,14 +315,14 @@
     "@comunica/mediator-combine-union": "^4.5.0",
     "@comunica/mediator-combine-pipeline": "^4.5.0",
     "oidc-provider": "9.5.1",
-    "@undefineds.co/drizzle-solid": "0.3.31",
+    "@undefineds.co/drizzle-solid": "0.3.33",
     "@undefineds.co/models": "file:./vendor/models-without-comunica-0.2.71.tgz"
   },
   "packageManager": "bun@1.4.2",
   "patchedDependencies": {
     "minio@8.0.7": "patches/minio@8.0.7.patch",
     "oidc-provider@9.5.1": "patches/oidc-provider@9.5.1.patch",
-    "@undefineds.co/drizzle-solid@0.3.31": "patches/@undefineds.co%2Fdrizzle-solid@0.3.31.patch",
+    "@undefineds.co/drizzle-solid@0.3.33": "patches/@undefineds.co%2Fdrizzle-solid@0.3.33.patch",
     "@solid/community-server@8.0.0-alpha.1": "patches/@solid%2Fcommunity-server@8.0.0-alpha.1.patch"
   },
   "trustedDependencies": [
@@ -342,7 +342,7 @@
       "@solid/access-token-verifier": "2.1.1",
       "@solid/community-server": "8.0.0-alpha.1",
       "@types/semver": "7.7.1",
-      "@undefineds.co/drizzle-solid": "0.3.31",
+      "@undefineds.co/drizzle-solid": "0.3.33",
       "@undefineds.co/models": "0.2.71",
       "acme-client": "^5.1.3",
       "ai": "^6.0.6",

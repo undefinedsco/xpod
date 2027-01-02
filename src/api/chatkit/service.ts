@@ -409,7 +409,7 @@ export class ChatKitService<TContext = StoreContext> {
       } as ThreadItemDoneEvent;
 
       // Generate response (AI provider or Agent Runtime)
-      yield* this.respond(thread, userMessage, context, params.input.inference_options);
+      yield* this.respond(thread, userMessage, context, params.input.inference_options, threadRef, { items: [ userMessage ] });
     }
   }
 
