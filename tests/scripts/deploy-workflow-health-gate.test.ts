@@ -130,10 +130,43 @@ describe('production deployment workflow', () => {
     expect(runText).toContain('kubectl rollout status deployment/${XPOD_DEPLOYMENT}');
     expect(runText).not.toMatch(/set image deployment\/\$\{XPOD_DEPLOYMENT\}\s+["']?xpod=/);
     expect(runText).not.toContain('xpod:replace-me');
-    expect(runText).not.toMatch(/kubectl\s+(?:-n\s+"\$SEALOS_NAMESPACE"\s+)?(?:apply|create|patch|delete)\b/);
+    expect(runText).not.toMatch(/kubectl\s+(?:-n\s+"\$SEALOS_NAMESPACE"\s+)?(?:apply|patch)\b/);
+    const createCommands = runText.match(/kubectl[^\n]*\bcreate\b[^\n]*/g) ?? [];
+    expect(createCommands).toEqual([ 'kubectl -n "$SEALOS_NAMESPACE" create -f "$job_file" > /dev/null; then' ]);
+    const deleteCommands = runText.match(/kubectl[^\n]*\bdelete\b[^\n]*/g) ?? [];
+    expect(deleteCommands).toEqual([
+      'kubectl -n "$SEALOS_NAMESPACE" delete job "$prepull_job" --ignore-not-found --cascade=background --wait=false || true',
+    ]);
     expect(runText).not.toContain('deploy/sealos/cloud/');
     expect(workflowText).not.toContain('APP_ENV_FILE');
     expect(workflowText).not.toContain('XPOD_RUNTIME_SECRET_NAME');
+  });
+
+  it('pre-pulls the .cn image digest before capturing or stopping the deployment and always cleans up', async () => {
+    const workflow = await loadWorkflow();
+    const cnSteps = workflow.jobs['deploy-cn'].steps as Array<Record<string, any>>;
+    const prepullIndex = cnSteps.findIndex((step) => step.name === 'Pre-pull target image');
+    const cleanupIndex = cnSteps.findIndex((step) => step.name === 'Clean up pre-pull job');
+    const captureIndex = cnSteps.findIndex((step) => step.name === 'Capture previous deployment image');
+    const deployIndex = cnSteps.findIndex((step) => step.name === 'Deploy digest image');
+
+    expect(prepullIndex).toBeGreaterThan(-1);
+    expect(cleanupIndex).toBe(prepullIndex + 1);
+    expect(cleanupIndex).toBeLessThan(captureIndex);
+    expect(captureIndex).toBeLessThan(deployIndex);
+
+    const prepullRun = cnSteps[prepullIndex].run as string;
+    expect(cnSteps[prepullIndex].env.PREPULL_JOB_NAME).toBe('xpod-cn-prepull-${{ github.run_id }}-${{ github.run_attempt }}');
+    expect(prepullRun).toContain('scripts/lib/production-prepull-job.cjs');
+    expect(prepullRun.match(/umask 077/g)).toHaveLength(2);
+    expect(prepullRun).toContain('::warning::Could not create pre-pull job/$PREPULL_JOB_NAME');
+    expect(prepullRun).toContain('::warning::Transient failure reading pre-pull job/$PREPULL_JOB_NAME');
+    expect(prepullRun).toContain('::warning::Timed out waiting for pre-pull job/$PREPULL_JOB_NAME');
+    expect(prepullRun).toContain('::error::Pre-pull job/$PREPULL_JOB_NAME failed due to image/config error');
+    expect(prepullRun).toContain('::error::Pre-pull job/$PREPULL_JOB_NAME encountered $pull_error');
+    expect(cnSteps[cleanupIndex].if).toBe('always()');
+    expect(cnSteps[cleanupIndex].run).toContain('delete job "$prepull_job" --ignore-not-found');
+    expect(workflow.jobs['deploy-co'].steps.some((step: any) => step.name === 'Pre-pull target image')).toBe(false);
   });
 
   it('gates success on public, Kubernetes, digest, and direct pod health checks for both domains', async () => {
