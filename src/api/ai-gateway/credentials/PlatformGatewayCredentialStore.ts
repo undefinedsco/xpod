@@ -64,6 +64,8 @@ export class PlatformGatewayCredentialStore implements GatewayCredentialStore {
     personal: GatewayCredentialStore;
     config: PlatformGatewayConfiguration;
     transport: ProviderHttpTransport;
+    /** Upstream models that are offered under another name, so their own one is not listed. */
+    unlistedModels?: readonly string[];
     now?: () => number;
   }) {
     this.credentialId = `urn:xpod:platform-credential:${options.config.provider}`;
@@ -137,7 +139,8 @@ export class PlatformGatewayCredentialStore implements GatewayCredentialStore {
       if (!body || typeof body !== 'object' || !Array.isArray((body as { data?: unknown }).data)) {
         throw new Error('invalid_platform_models_response');
       }
-      const models = parseGatewayModelList(body, { ownerOverride: this.options.config.provider });
+      const models = parseGatewayModelList(body, { ownerOverride: this.options.config.provider })
+        .filter((model) => !this.options.unlistedModels?.includes(model.id));
       this.models = Array.from(new Set([
         ...models.map((model) => model.id),
         ...(this.options.config.defaultModel ? [this.options.config.defaultModel] : []),

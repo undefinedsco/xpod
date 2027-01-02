@@ -13,6 +13,7 @@ import {
   InMemoryHostSessionCatalogStore,
   RedisHostSessionCatalogStore,
   deriveHostSessionCatalogKey,
+  redisCatalogEpochKey,
   redisCatalogKey,
   validateDirectHttpUrl,
   type HostRpcTarget,
@@ -26,8 +27,14 @@ const ALICE_POD = 'https://pod.example/alice/';
 const BOB_WEB_ID = 'https://pod.example/bob/profile/card#me';
 const BOB_POD = 'https://pod.example/bob/';
 
-function createMockRedis(): { client: HostSessionCatalogRedisClient; hashes: Map<string, Map<string, string>>; ttls: Map<string, number> } {
+function createMockRedis(): {
+  client: HostSessionCatalogRedisClient;
+  hashes: Map<string, Map<string, string>>;
+  strings: Map<string, string>;
+  ttls: Map<string, number>;
+} {
   const hashes = new Map<string, Map<string, string>>();
+  const strings = new Map<string, string>();
   const ttls = new Map<string, number>();
   const client: HostSessionCatalogRedisClient = {
     async hset(key, values) {
@@ -50,8 +57,19 @@ function createMockRedis(): { client: HostSessionCatalogRedisClient; hashes: Map
     async expire(key, seconds) {
       ttls.set(key, seconds);
     },
+    async get(key) {
+      return strings.get(key) ?? null;
+    },
+    async set(key, value, _ex, seconds, nx) {
+      if (nx === 'NX' && strings.has(key)) {
+        return null;
+      }
+      strings.set(key, value);
+      ttls.set(key, seconds);
+      return 'OK';
+    },
   };
-  return { client, hashes, ttls };
+  return { client, hashes, strings, ttls };
 }
 
 function makeMockServer() {
@@ -291,6 +309,32 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
     // Bounded eviction on maxPerOwner = 2
     await inMem.upsertBatch(ALICE_WEB_ID, [ baseEntry('s3', '2026-12-30T00:30:00.000Z') ]);
     expect((await inMem.list(ALICE_WEB_ID)).map((e) => e.nativeSessionId)).toEqual([ 's3', 's2' ]);
+
+    // Stable catalog epoch across reads/upserts; changes after Redis flush/eviction; errors are non-fatal
+    const epochKey = redisCatalogEpochKey();
+    const epoch1 = await redisStore.getCatalogEpoch();
+    const epoch2 = await redisStore.getCatalogEpoch();
+    expect(epoch1.length).toBeGreaterThan(0);
+    expect(epoch2).toBe(epoch1);
+    expect(mockRedis.ttls.get(epochKey)).toBe(7 * 24 * 60 * 60);
+
+    mockRedis.ttls.delete(epochKey);
+    await redisStore.upsertBatch(ALICE_WEB_ID, [ e1 ]);
+    expect(mockRedis.ttls.get(epochKey)).toBe(7 * 24 * 60 * 60);
+    expect(await redisStore.getCatalogEpoch()).toBe(epoch1);
+
+    mockRedis.strings.clear();
+    mockRedis.hashes.clear();
+    const epochAfterFlush = await redisStore.getCatalogEpoch();
+    expect(epochAfterFlush.length).toBeGreaterThan(0);
+    expect(epochAfterFlush).not.toBe(epoch1);
+
+    const failingRedis = createMockRedis();
+    failingRedis.client.get = async () => { throw new Error('redis down'); };
+    failingRedis.client.set = async () => { throw new Error('redis down'); };
+    const resilientStore = new RedisHostSessionCatalogStore({ client: failingRedis.client });
+    expect(await resilientStore.getCatalogEpoch()).toBe('');
+    await expect(resilientStore.upsertBatch(ALICE_WEB_ID, [ e1 ])).resolves.toBeUndefined();
   });
 
   it('blocks SSRF targets (IMDS, loopback, RFC1918, IPv6, IPv4-mapped, private DNS) with zero outbound requests', async () => {

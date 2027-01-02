@@ -4,7 +4,7 @@ import { updateRunApprovalSession, type RunApprovalStore } from './RunApproval';
 
 /** Keep a silent provider/tool execution connected to the durable Stop request. */
 export async function monitorRunCancellation<TContext>(input: {
-  store: Pick<RunStore<TContext>, 'loadRun'>; runId: string; context: TContext;
+  store: Pick<RunStore<TContext>, 'loadRun'>; runId: string; context: TContext; intervalMs?: number;
 }): Promise<{
   signal: AbortSignal;
   readonly error: unknown;
@@ -30,7 +30,7 @@ export async function monitorRunCancellation<TContext>(input: {
     } finally { checking = false; }
   };
   await check();
-  const timer = controller.signal.aborted ? undefined : setInterval(() => { void check(); }, 500);
+  const timer = controller.signal.aborted ? undefined : setInterval(() => { void check(); }, input.intervalMs ?? 500);
   return {
     signal: controller.signal,
     get error() { return error; },
@@ -38,6 +38,36 @@ export async function monitorRunCancellation<TContext>(input: {
     dispose() {
       stopped = true;
       if (timer !== undefined) clearInterval(timer);
+      controller.abort();
+    },
+  };
+}
+
+/** The same for a chat answer, whose Run is still being written: watching starts once it can be read. */
+export function monitorRecordedRun<TContext>({ recorded, ...input }: {
+  store: Pick<RunStore<TContext>, 'loadRun'>; runId: string; context: TContext; recorded: Promise<void>;
+}): Awaited<ReturnType<typeof monitorRunCancellation>> {
+  const controller = new AbortController();
+  let monitor: Awaited<ReturnType<typeof monitorRunCancellation>> | undefined;
+  let failure: unknown;
+  let disposed = false;
+  recorded.then(async () => {
+    if (disposed) return;
+    monitor = await monitorRunCancellation({ ...input, intervalMs: 2_000 });
+    if (disposed) monitor.dispose();
+    else if (monitor.signal.aborted) controller.abort(monitor.signal.reason);
+    else monitor.signal.addEventListener('abort', () => controller.abort(monitor!.signal.reason), { once: true });
+  }).catch((error) => {
+    failure = error;
+    if (!disposed) controller.abort(error);
+  });
+  return {
+    signal: controller.signal,
+    get error() { return failure ?? monitor?.error; },
+    get cancelRequestedAt() { return monitor?.cancelRequestedAt; },
+    dispose() {
+      disposed = true;
+      monitor?.dispose();
       controller.abort();
     },
   };

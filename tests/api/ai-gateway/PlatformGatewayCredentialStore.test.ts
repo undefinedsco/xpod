@@ -72,6 +72,16 @@ describe('platform Gateway capacity', () => {
     expect(fixture.registry.requireProvider('openai').defaultBaseUrl).toBe('https://api.openai.com/v1');
   });
 
+  it('does not list an upstream model that is offered under another name', async() => {
+    const transport = new ProviderHttpTransport({
+      resolver: async() => [{ address: '93.184.216.34', family: 4 }],
+      fetch: (async() => Response.json({ data: [{ id: 'linx-lite' }, { id: 'decision-model' }] })) as unknown as typeof fetch,
+    });
+    const store = new PlatformGatewayCredentialStore({ config, transport, personal: { listCredentials: async() => [] }, unlistedModels: ['decision-model'] });
+    const [platform] = await store.listCredentials(input);
+    expect(platform.models).toEqual(['linx-lite']);
+  });
+
   it('coalesces discovery, retains verified discovery on upstream failure, and retains the operator default for an empty list', async() => {
     const fixture = setup();
     await Promise.all([fixture.store.listCredentials(input), fixture.store.listCredentials(input)]);
