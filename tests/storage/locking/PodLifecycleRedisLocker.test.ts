@@ -250,6 +250,7 @@ describe('PodLifecycleRedisLocker with isolated Redis', () => {
     await entered.promise;
     const key = `${prefix}pod-lifecycle:__XPOD_OWNER_LOCK__rw:${identifier.path}`;
     expect(await client.pttl(key)).toBe(-1);
+    expect(await client.exists(`__XPOD_READER_LEASES__:{${key}}`)).toBe(0);
     let writerEntered = false;
     const writer = second.withWriteLock(identifier, async () => { writerEntered = true; });
     operations.push(writer);
@@ -310,6 +311,63 @@ describe('PodLifecycleRedisLocker with isolated Redis', () => {
       tokens.push(getActiveFencingLease()!.token);
     });
     expect(tokens[2]).toBeGreaterThan(tokens[1]);
+  });
+
+  it('lets a writer in once the reader of a dead process has run out, but never past a living one', async () => {
+    const prefix = `${randomUUID()}:`;
+    const open = () => {
+      const locker = new UrlAwareRedisLocker({
+        redisClient, namespacePrefix: prefix, readerLeaseTtlMs: 300, attemptSettings_retryDelay: 10, attemptSettings_retryJitter: 0,
+      });
+      lockers.push(locker);
+      return locker;
+    };
+    const [ living, dying, writing ] = [ open(), open(), open() ];
+    const id = { path: 'https://example.test/alice/' };
+    const lockKey = `${prefix}__XPOD_OWNER_LOCK__rw:${id.path}`;
+    const release = hold(); const dead = hold();
+    const entered = [ deferred(), deferred() ];
+    const read = living.withReadLock(id, async () => { entered[0].resolve(); await release.promise; });
+    const lost = dying.withReadLock(id, async () => { entered[1].resolve(); await dead.promise; });
+    operations.push(read, lost);
+    await Promise.all(entered.map(({ promise }) => promise));
+    // A killed process neither renews nor releases.
+    (dying as unknown as { redis: Redis }).redis.disconnect(false);
+    let wrote = false;
+    const write = writing.withWriteLock(id, async () => { wrote = true; });
+    operations.push(write);
+
+    await delay(900);
+    expect(await client.hkeys(lockKey)).toHaveLength(1);
+    expect(wrote).toBe(false);
+
+    release.resolve();
+    await Promise.all([ read, write ]);
+    expect(wrote).toBe(true);
+    expect(await client.exists(lockKey)).toBe(0);
+    expect(await client.zcard(`__XPOD_READER_LEASES__:{${lockKey}}`)).toBe(0);
+  });
+
+  it('gives a reader of an older release time to finish, and then removes it', async () => {
+    const prefix = `${randomUUID()}:`;
+    const locker = new UrlAwareRedisLocker({ redisClient, namespacePrefix: prefix, attemptSettings_retryDelay: 10, attemptSettings_retryJitter: 0 });
+    lockers.push(locker);
+    const id = { path: 'https://example.test/alice/' };
+    const lockKey = `${prefix}__XPOD_OWNER_LOCK__rw:${id.path}`;
+    const leasesKey = `__XPOD_READER_LEASES__:{${lockKey}}`;
+    await client.hset(lockKey, 'reader:old', 'old');
+    let wrote = false;
+    const write = locker.withWriteLock(id, async () => { wrote = true; });
+    operations.push(write);
+
+    await delay(300);
+    expect(wrote).toBe(false);
+    expect(Number(await client.zscore(leasesKey, 'old')) - Date.now()).toBeGreaterThan(500_000);
+
+    await client.zadd(leasesKey, 1, 'old');
+    await write;
+    expect(wrote).toBe(true);
+    expect(await client.exists(lockKey)).toBe(0);
   });
 
   it('does not clear another process lock on initialize or finalize, and waits for its own callback before shutdown', async () => {

@@ -46,6 +46,7 @@ describe('CSS locking policy', () => {
       expect(cloudLocker.fencingEnabled).toBe(true);
       expect(cloudLocker.writerLeaseTtlMs).toBe(DEFAULT_WRITER_LEASE_TTL_MS);
       expect(cloudLocker.writerLeaseTtlMs).toBeGreaterThan(0);
+      expect(cloudLocker.readerLeaseTtlMs).toBeGreaterThan(0);
     } finally {
       await cloudLocker.finalize();
     }
