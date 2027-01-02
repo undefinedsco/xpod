@@ -83,6 +83,7 @@ import { ModelRouter } from '../ai-gateway/routing/ModelRouter';
 import {
   DeploymentBuiltinConnection,
   resolveDeploymentBuiltinConfig,
+  resolveDeploymentBuiltinDecisionConfig,
 } from '../ai-gateway/builtin/DeploymentBuiltinConnection';
 import {
   CloudGatewayModelsClient,
@@ -633,6 +634,7 @@ export function registerCommonServices(
         personal,
         config: cradle.platformGatewayConfiguration,
         transport: cradle.platformHttpTransport,
+        unlistedModels: [ resolveDeploymentBuiltinDecisionConfig(cradle.config.edition)?.model ].filter((model): model is string => Boolean(model)),
       }) : personal;
     }).singleton(),
 
