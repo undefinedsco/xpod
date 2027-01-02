@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
@@ -6,6 +7,8 @@ import { expect, it } from 'vitest';
 import { startApiService, type ApiServiceHandle } from '../../src/api/runtime';
 import { NATIVE_ACP_REVIEW_FILENAME } from '../../src/api/runs/ApprovedNativeAcpReview';
 import { localPiStorageRoot } from '../../src/api/runs/createInstalledLocalPiExecution';
+import { listenOnUnreservedPort } from '../../src/runtime/port-reservations';
+import { reserveNonEphemeralPortBlock, type ReservedPortBlock } from '../helpers/nonEphemeralPorts';
 import { XpodTestStack } from '../helpers/XpodTestStack';
 import { setupAccount } from './helpers/solidAccount';
 
@@ -37,21 +40,28 @@ it.skipIf(process.platform === 'win32')('opens the native ACP review independent
   });
   let api!: ApiServiceHandle;
   let providerBase: string;
-  const start = (ports: { gatewayPort?: number; baseUrl?: string } = {}) => stack.start('local', {
+  let reservedBlock: ReservedPortBlock | undefined;
+  let pinnedPorts: { gatewayPort: number; cssPort: number; apiPort: number };
+  const start = (extra: { baseUrl?: string } = {}) => stack.start('local', {
     runtimeRoot: root, transport: 'port', apiOpen: false, logLevel: 'warn',
     env: { XPOD_NODE_ID: deviceId, DEFAULT_API_BASE: providerBase, DEFAULT_API_KEY: 'fixture-provider-key', DEFAULT_MODEL: model },
     apiRunner: { name: 'ordinary-local-api', start: async options => {
       api = await startApiService({ ...options, initializeLogger: false });
       return api;
     } },
-    ...ports,
+    ...pinnedPorts,
+    ...extra,
   });
   try {
-    upstream.listen(0, '127.0.0.1');
-    await once(upstream, 'listening');
-    const address = upstream.address();
-    if (!address || typeof address === 'string') throw new Error('Missing fixture provider address');
-    providerBase = `http://127.0.0.1:${address.port}/v1`;
+    const upstreamPort = await listenOnUnreservedPort(upstream, '127.0.0.1');
+    providerBase = `http://127.0.0.1:${upstreamPort}/v1`;
+    reservedBlock = await reserveNonEphemeralPortBlock(
+      `ApprovedNativeAcpStartup-${randomUUID()}`,
+      [0, 1, 2],
+      'preserve gateway origin across restart',
+    );
+    const [gatewayPort, cssPort, apiPort] = reservedBlock.ports;
+    pinnedPorts = { gatewayPort, cssPort, apiPort };
     await start();
     expect(api.config.localAcpInstallation).toBeUndefined();
     const account = (await setupAccount(stack.baseUrl, 'approved-native'))!;
@@ -83,7 +93,7 @@ it.skipIf(process.platform === 'win32')('opens the native ACP review independent
       ownerWebId: account.webId, issuer: issuer!, clientId: account.clientId, clientSecret: account.clientSecret, status: 'active',
     });
     const review = localPiStorageRoot(api.config.databaseUrl, api.config.solidRootFilePath!)!;
-    const ports = { baseUrl: stack.baseUrl, gatewayPort: stack.port };
+    const origin = { baseUrl: stack.baseUrl };
     await stack.stop();
     await mkdir(review, { recursive: true, mode: 0o700 });
     const directory = path.join(root, 'workspace');
@@ -103,7 +113,7 @@ it.skipIf(process.platform === 'win32')('opens the native ACP review independent
         workspaces: [{ uri: workspace, directory, executor: 'agy' }, { uri: workspace, directory, executor: 'claude' }] }],
     };
     await writeFile(filename, JSON.stringify(document), { mode: 0o600 });
-    await start(ports);
+    await start(origin);
     expect(api.config.localAcpInstallation).toBeDefined();
     const catalogue = () => stack.runtimeFetch(new URL('/api/tasks', stack.baseUrl), { headers });
     const catalog = await catalogue();
@@ -137,6 +147,7 @@ it.skipIf(process.platform === 'win32')('opens the native ACP review independent
         upstream.closeAllConnections();
         await once(upstream, 'close');
       }
+      reservedBlock?.release();
       await rm(root, { recursive: true, force: true });
     }
   }

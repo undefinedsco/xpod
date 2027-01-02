@@ -15,9 +15,10 @@ vi.mock('../../tests/helpers/dockerObjectStore', async importOriginal => ({
 }));
 import { hasHealthyComposeInfra, selectFullInfrastructurePorts, startFullRuntimes, waitForInfraServices } from '../../scripts/run-integration-full';
 import { fullIntegrationInfraEnv, fullIntegrationInfraPorts, parseFullIntegrationInfra } from '../../scripts/helpers/full-integration-infra';
-import { findGatewayIngressPort, requireFreePortForWildcard, getEphemeralLoopbackPort } from '../../src/runtime/port-finder';
+import { findGatewayIngressPort, requireFreePortForWildcard } from '../../src/runtime/port-finder';
 import { reservedPorts } from '../../src/runtime/port-reservations';
 import { resolveFullIntegrationInfra } from '../helpers/fullIntegrationInfra';
+import { findFreeNonEphemeralPortBlock } from '../helpers/nonEphemeralPorts';
 
 const ports = {
   cloud: { gateway: 6300, css: 6310, api: 6311 },
@@ -166,7 +167,7 @@ describe('Full infrastructure host-port authority', () => {
   });
   it('protects pending explicit listeners from the real ingress allocator and restores foreign env', async () => {
     vi.stubEnv('XPOD_RESERVED_PORTS', '4599,4600');
-    const base = await getEphemeralLoopbackPort();
+    const base = await findFreeNonEphemeralPortBlock([0, 3, 10, 11, 12, 13]);
     const planned = { ...ports, local: { gateway: base, css: base + 10, api: base + 11 }, standalone: { gateway: base + 3, css: base + 12, api: base + 13 } };
     let ingress: number | undefined;
     startRuntime.mockImplementation(async options => {

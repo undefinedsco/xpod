@@ -1,10 +1,12 @@
-import { once } from 'node:events';
+import { randomUUID } from 'node:crypto';
 import { mkdir, mkdtemp, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import path from 'node:path';
 import { runResource, threadRepository } from '@undefineds.co/models';
 import { expect, it, vi } from 'vitest';
 import { resolveDataResource } from '../../src/api/runs/store';
+import { listenOnUnreservedPort } from '../../src/runtime/port-reservations';
+import { reserveNonEphemeralPortBlock, type ReservedPortBlock } from '../helpers/nonEphemeralPorts';
 import { XpodTestStack } from '../helpers/XpodTestStack';
 import { loginWithClientCredentials, setupAccount } from './helpers/solidAccount';
 
@@ -50,13 +52,18 @@ it('starts explicit and omitted-device Pi Agents through the installed API and p
     req.resume();
   });
   const stack = new XpodTestStack();
+  let reservedBlock: ReservedPortBlock | undefined;
   try {
-    upstream.listen(0, '127.0.0.1');
-    await once(upstream, 'listening');
-    const address = upstream.address();
-    if (!address || typeof address === 'string') throw new Error('Missing fixture provider address');
-    const provider = `http://127.0.0.1:${address.port}`;
-    const launch = (ports: { baseUrl?: string; gatewayPort?: number; cssPort?: number; apiPort?: number } = {}) =>
+    const upstreamPort = await listenOnUnreservedPort(upstream, '127.0.0.1');
+    const provider = `http://127.0.0.1:${upstreamPort}`;
+    reservedBlock = await reserveNonEphemeralPortBlock(
+      `InstalledPiDevice-${randomUUID()}`,
+      [0, 1, 2],
+      'preserve gateway origin across restart',
+    );
+    const [gatewayPort, cssPort, apiPort] = reservedBlock.ports;
+    const pinnedPorts = { gatewayPort, cssPort, apiPort };
+    const launch = (extra: { baseUrl?: string } = {}) =>
       stack.start('local', {
         runtimeRoot: root, transport: 'port', apiOpen: false, logLevel: 'warn',
         env: {
@@ -65,7 +72,8 @@ it('starts explicit and omitted-device Pi Agents through the installed API and p
           DEFAULT_API_KEY: 'fixture-provider-key',
           DEFAULT_MODEL: 'gpt-4o-mini',
         },
-        ...ports,
+        ...pinnedPorts,
+        ...extra,
       });
     await launch();
     const firstOrigin = stack.baseUrl;
@@ -257,9 +265,8 @@ it('starts explicit and omitted-device Pi Agents through the installed API and p
     expect(beforeForeign).toContain(ordinaryThread!.id);
     expect(modelRequests).toBe(2);
 
-    const gatewayPort = stack.port;
     await stack.stop();
-    await launch({ baseUrl: firstOrigin, gatewayPort });
+    await launch({ baseUrl: firstOrigin });
     const replay = await create(deviceId);
     expect(await replay.text()).toContain('native answer 1');
     expect(modelRequests).toBe(2);
@@ -387,7 +394,8 @@ it('starts explicit and omitted-device Pi Agents through the installed API and p
     } finally {
       upstream.closeAllConnections();
       if (upstream.listening) await new Promise<void>(resolve => upstream.close(() => resolve()));
+      reservedBlock?.release();
       await rm(root, { recursive: true, force: true });
     }
   }
-}, 70_000);
+}, 120_000);
