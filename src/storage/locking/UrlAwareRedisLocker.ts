@@ -23,7 +23,7 @@ export interface UrlAwareRedisLockerOptions {
    */
   fencingEnabled?: boolean;
   /**
-   * Bounded TTL (ms) for writer locks. Defaults to `30_000` when fenced, `0`
+   * Bounded TTL (ms) for writer locks. Defaults to `15_000` when fenced, `0`
    * (non-expiring persistent barrier) when `fencingEnabled: false`.
    * Healthy slow writes stay alive via owner-checked Lua heartbeat renewal.
    */
@@ -47,10 +47,10 @@ const ENTRY_DEFERRAL_MS = 6000;
 // Bounded wait for hierarchy-lock waiters so a missed disconnect signal can
 // never spin forever while holding ancestor read locks.
 const DEFAULT_HIERARCHY_MAX_WAIT_MS = 30_000;
-// Bounded writer lease TTL paired with monotonic fencing tokens and renewal.
-export const DEFAULT_WRITER_LEASE_TTL_MS = 30_000;
-// Shorter than a request waits for a lock, so after a crash writers are delayed and do not fail.
+// Bounded leases, renewed while the lock is held; writers also carry a monotonic fencing token.
+// Shorter than a request waits for a lock, so after a crash others are delayed and do not fail.
 // Three renewals fit in, which leaves room for a busy event loop.
+export const DEFAULT_WRITER_LEASE_TTL_MS = 15_000;
 export const DEFAULT_READER_LEASE_TTL_MS = 15_000;
 // A reader without a lease comes from a release that had none. It may still be
 // reading during a rolling update, so it gets this long from when a writer first meets it.
@@ -227,7 +227,7 @@ interface ResourceOwnerEntry {
 /**
  * Shared owner-checked Redis locks.
  *
- * By default (`fencingEnabled: true`, `writerLeaseTtlMs: 30_000`), writer locks
+ * By default (`fencingEnabled: true`, `writerLeaseTtlMs: 15_000`), writer locks
  * issue a strictly monotonic fencing token propagated via `AsyncLocalStorage`
  * and enforce a bounded lease TTL kept alive by an owner-checked Lua heartbeat.
  * Crashed/SIGKILLed owners self-heal within `<= writerLeaseTtlMs`, and stale
