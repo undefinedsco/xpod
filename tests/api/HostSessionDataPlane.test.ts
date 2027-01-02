@@ -13,6 +13,7 @@ import {
   InMemoryHostSessionCatalogStore,
   RedisHostSessionCatalogStore,
   deriveHostSessionCatalogKey,
+  redisCatalogEpochKey,
   redisCatalogKey,
   validateDirectHttpUrl,
   type HostRpcTarget,
@@ -26,8 +27,14 @@ const ALICE_POD = 'https://pod.example/alice/';
 const BOB_WEB_ID = 'https://pod.example/bob/profile/card#me';
 const BOB_POD = 'https://pod.example/bob/';
 
-function createMockRedis(): { client: HostSessionCatalogRedisClient; hashes: Map<string, Map<string, string>>; ttls: Map<string, number> } {
+function createMockRedis(): {
+  client: HostSessionCatalogRedisClient;
+  hashes: Map<string, Map<string, string>>;
+  strings: Map<string, string>;
+  ttls: Map<string, number>;
+} {
   const hashes = new Map<string, Map<string, string>>();
+  const strings = new Map<string, string>();
   const ttls = new Map<string, number>();
   const client: HostSessionCatalogRedisClient = {
     async hset(key, values) {
@@ -50,8 +57,19 @@ function createMockRedis(): { client: HostSessionCatalogRedisClient; hashes: Map
     async expire(key, seconds) {
       ttls.set(key, seconds);
     },
+    async get(key) {
+      return strings.get(key) ?? null;
+    },
+    async set(key, value, _ex, seconds, nx) {
+      if (nx === 'NX' && strings.has(key)) {
+        return null;
+      }
+      strings.set(key, value);
+      ttls.set(key, seconds);
+      return 'OK';
+    },
   };
-  return { client, hashes, ttls };
+  return { client, hashes, strings, ttls };
 }
 
 function makeMockServer() {
@@ -291,6 +309,32 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
     // Bounded eviction on maxPerOwner = 2
     await inMem.upsertBatch(ALICE_WEB_ID, [ baseEntry('s3', '2026-12-30T00:30:00.000Z') ]);
     expect((await inMem.list(ALICE_WEB_ID)).map((e) => e.nativeSessionId)).toEqual([ 's3', 's2' ]);
+
+    // Stable catalog epoch across reads/upserts; changes after Redis flush/eviction; errors are non-fatal
+    const epochKey = redisCatalogEpochKey();
+    const epoch1 = await redisStore.getCatalogEpoch();
+    const epoch2 = await redisStore.getCatalogEpoch();
+    expect(epoch1.length).toBeGreaterThan(0);
+    expect(epoch2).toBe(epoch1);
+    expect(mockRedis.ttls.get(epochKey)).toBe(7 * 24 * 60 * 60);
+
+    mockRedis.ttls.delete(epochKey);
+    await redisStore.upsertBatch(ALICE_WEB_ID, [ e1 ]);
+    expect(mockRedis.ttls.get(epochKey)).toBe(7 * 24 * 60 * 60);
+    expect(await redisStore.getCatalogEpoch()).toBe(epoch1);
+
+    mockRedis.strings.clear();
+    mockRedis.hashes.clear();
+    const epochAfterFlush = await redisStore.getCatalogEpoch();
+    expect(epochAfterFlush.length).toBeGreaterThan(0);
+    expect(epochAfterFlush).not.toBe(epoch1);
+
+    const failingRedis = createMockRedis();
+    failingRedis.client.get = async () => { throw new Error('redis down'); };
+    failingRedis.client.set = async () => { throw new Error('redis down'); };
+    const resilientStore = new RedisHostSessionCatalogStore({ client: failingRedis.client });
+    expect(await resilientStore.getCatalogEpoch()).toBe('');
+    await expect(resilientStore.upsertBatch(ALICE_WEB_ID, [ e1 ])).resolves.toBeUndefined();
   });
 
   it('blocks SSRF targets (IMDS, loopback, RFC1918, IPv6, IPv4-mapped, private DNS) with zero outbound requests', async () => {
@@ -1145,5 +1189,127 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
     } finally {
       broker.close();
     }
+  });
+
+  it('fairly interleaves harnesses in unfiltered catalog.list while preserving filtered and single-harness order', async () => {
+    const nowMs = Date.parse('2026-12-31T00:00:00.000Z');
+    const inMem = new InMemoryHostSessionCatalogStore({ now: () => nowMs });
+    const mockRedis = createMockRedis();
+    const redisStore = new RedisHostSessionCatalogStore({ client: mockRedis.client });
+
+    const makeEntry = (
+      harnessId: string,
+      nativeSessionId: string,
+      updatedAtMs: number,
+    ): HostSessionCatalogEntry => ({
+      sessionKey: deriveHostSessionCatalogKey('dev_fair', harnessId, nativeSessionId),
+      ownerWebId: ALICE_WEB_ID,
+      podUrl: ALICE_POD,
+      harnessId,
+      harnessName: harnessId,
+      nativeSessionId,
+      title: `${harnessId} ${nativeSessionId}`,
+      deviceId: 'dev_fair',
+      hostId: 'host_fair',
+      hostName: 'Mac mini',
+      status: 'completed',
+      sessionStatus: 'completed',
+      resumable: true,
+      canTakeover: true,
+      canFork: true,
+      messageCount: 1,
+      createdAt: new Date(updatedAtMs - 1_000).toISOString(),
+      updatedAt: new Date(updatedAtMs).toISOString(),
+      syncedAt: new Date(nowMs).toISOString(),
+      surfaceRole: 'worker',
+      hideableAsWorker: true,
+      source: 'host-harness',
+    });
+
+    const baseTs = Date.parse('2026-12-30T00:00:00.000Z');
+    const batch: HostSessionCatalogEntry[] = [
+      // 100 newer Codex sessions
+      ...Array.from({ length: 100 }, (_, i) => makeEntry('codex', `cx-${i}`, baseTs + 10_000_000 + i * 1_000)),
+      // 10 older Antigravity sessions
+      ...Array.from({ length: 10 }, (_, i) => makeEntry('antigravity', `agy-${i}`, baseTs + 2_000_000 + i * 1_000)),
+      // 10 older Claude Code sessions
+      ...Array.from({ length: 10 }, (_, i) => makeEntry('claude-code', `cc-${i}`, baseTs + 1_000_000 + i * 1_000)),
+    ];
+
+    await inMem.upsertBatch(ALICE_WEB_ID, batch);
+    await redisStore.upsertBatch(ALICE_WEB_ID, batch);
+
+    const countByHarness = (entries: HostSessionCatalogEntry[]): Record<string, number> => {
+      const counts: Record<string, number> = {};
+      for (const entry of entries) {
+        counts[entry.harnessId] = (counts[entry.harnessId] ?? 0) + 1;
+      }
+      return counts;
+    };
+
+    const assertNewestFirst = (entries: HostSessionCatalogEntry[]): void => {
+      const timestamps = entries.map((e) => Date.parse(e.updatedAt));
+      for (let i = 1; i < timestamps.length; i += 1) {
+        expect(timestamps[i]!).toBeLessThanOrEqual(timestamps[i - 1]!);
+      }
+    };
+
+    // Unfiltered limit=30 selects 10 AGY + 10 Claude + 10 Codex (newest-first overall).
+    const memUnfiltered = await inMem.list(ALICE_WEB_ID, { limit: 30 });
+    const redisUnfiltered = await redisStore.list(ALICE_WEB_ID, { limit: 30 });
+    expect(memUnfiltered).toHaveLength(30);
+    expect(redisUnfiltered).toHaveLength(30);
+    expect(countByHarness(memUnfiltered)).toEqual({ codex: 10, antigravity: 10, 'claude-code': 10 });
+    expect(countByHarness(redisUnfiltered)).toEqual({ codex: 10, antigravity: 10, 'claude-code': 10 });
+    assertNewestFirst(memUnfiltered);
+    assertNewestFirst(redisUnfiltered);
+    expect(redisUnfiltered.map((e) => e.nativeSessionId)).toEqual(memUnfiltered.map((e) => e.nativeSessionId));
+    expect(memUnfiltered.slice(0, 10).map((e) => e.nativeSessionId)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `cx-${99 - i}`),
+    );
+    expect(memUnfiltered.slice(10, 20).map((e) => e.nativeSessionId)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `agy-${9 - i}`),
+    );
+    expect(memUnfiltered.slice(20, 30).map((e) => e.nativeSessionId)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `cc-${9 - i}`),
+    );
+
+    // Filtered harness=codex limit=30 preserves existing behavior (30 newest Codex).
+    const memFiltered = await inMem.list(ALICE_WEB_ID, { harness: 'codex', limit: 30 });
+    const redisFiltered = await redisStore.list(ALICE_WEB_ID, { harness: 'codex', limit: 30 });
+    expect(memFiltered).toHaveLength(30);
+    expect(countByHarness(memFiltered)).toEqual({ codex: 30 });
+    assertNewestFirst(memFiltered);
+    expect(memFiltered.map((e) => e.nativeSessionId)).toEqual(
+      Array.from({ length: 30 }, (_, i) => `cx-${99 - i}`),
+    );
+    expect(redisFiltered.map((e) => e.nativeSessionId)).toEqual(memFiltered.map((e) => e.nativeSessionId));
+
+    // entries.length <= limit preserves exact newest-first ordering.
+    const allEntries = await inMem.list(ALICE_WEB_ID, { limit: 200 });
+    expect(allEntries).toHaveLength(120);
+    assertNewestFirst(allEntries);
+    expect(allEntries.map((e) => e.nativeSessionId)).toEqual(
+      [...batch].sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt)).map((e) => e.nativeSessionId),
+    );
+
+    // Single-harness catalog preserves exact newest-first ordering.
+    const singleHarnessStore = new InMemoryHostSessionCatalogStore({ now: () => nowMs });
+    await singleHarnessStore.upsertBatch(ALICE_WEB_ID, batch.filter((e) => e.harnessId === 'codex'));
+    const singleList = await singleHarnessStore.list(ALICE_WEB_ID, { limit: 5 });
+    expect(singleList.map((e) => e.nativeSessionId)).toEqual([ 'cx-99', 'cx-98', 'cx-97', 'cx-96', 'cx-95' ]);
+    assertNewestFirst(singleList);
+
+    // Equal newest timestamps tie-break lexicographically on harnessId.
+    const tiedStore = new InMemoryHostSessionCatalogStore({ now: () => nowMs });
+    await tiedStore.upsertBatch(ALICE_WEB_ID, [
+      makeEntry('codex', 'cx-tie-1', baseTs + 5_000),
+      makeEntry('codex', 'cx-tie-0', baseTs + 4_000),
+      makeEntry('antigravity', 'agy-tie-1', baseTs + 5_000),
+      makeEntry('antigravity', 'agy-tie-0', baseTs + 4_000),
+    ]);
+    const tiedList = await tiedStore.list(ALICE_WEB_ID, { limit: 3 });
+    expect(countByHarness(tiedList)).toEqual({ antigravity: 2, codex: 1 });
+    assertNewestFirst(tiedList);
   });
 });

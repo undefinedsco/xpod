@@ -29,6 +29,7 @@ export const DEFAULT_HOST_SESSION_SYNC_BACKOFF_BASE_MS = 5_000;
 export const DEFAULT_HOST_SESSION_SYNC_BACKOFF_MAX_MS = 120_000;
 export const DEFAULT_HOST_SESSION_WATCH_DEBOUNCE_MS = 750;
 export const DEFAULT_HOST_HARNESS_MODELS_REFRESH_MS = 60_000;
+export const DEFAULT_HOST_SESSION_FULL_RESYNC_INTERVAL_MS = 10 * 60_000;
 
 export interface HostSessionSyncCycleResult {
   scanned: number;
@@ -67,6 +68,8 @@ export interface HostSessionSyncLoopOptions {
   withMessages?: boolean;
   maxMessages?: number;
   intervalMs?: number;
+  /** Interval for periodic metadata-only full catalog resyncs (defaults to 10 minutes; 0 disables). */
+  fullResyncIntervalMs?: number;
   /** Optional `fs.watch` debounce trigger on active harness session roots (gracefully falls back to timer). */
   watch?: boolean;
   watchRoots?: readonly string[];
@@ -311,6 +314,7 @@ export async function runHostSessionSyncLoop(
   const hostnameImpl = options.hostnameImpl ?? os.hostname;
   const fingerprints = options.fingerprints ?? new Map<string, string>();
   const intervalMs = Math.max(0, Math.floor(options.intervalMs ?? DEFAULT_HOST_SESSION_SYNC_INTERVAL_MS));
+  const fullResyncIntervalMs = Math.max(0, Math.floor(options.fullResyncIntervalMs ?? DEFAULT_HOST_SESSION_FULL_RESYNC_INTERVAL_MS));
   const timeoutMs = Math.max(1_000, Math.floor(options.timeoutMs ?? DEFAULT_HOST_SESSION_SYNC_TIMEOUT_MS));
   const limit = Math.min(100, Math.max(1, Math.floor(options.limit ?? DEFAULT_HOST_SESSION_SYNC_LIMIT)));
   const batchSize = normalizeHostSessionSyncBatchSize(options.batchSize);
@@ -351,6 +355,10 @@ export async function runHostSessionSyncLoop(
   let cachedHarnesses: HostHarnessSyncCapability[] = [];
   let cachedHarnessesExpiresAt = 0;
   let lastSyncedHarnessesFingerprint = '';
+  let lastFullResyncAtMs: number | undefined;
+  let fullResyncInProgress = false;
+  let lastCatalogEpoch: string | undefined;
+  let pendingEpochResync = false;
 
   const harnessFilter = options.harnessIds && options.harnessIds.length > 0
     ? new Set(options.harnessIds.map((id) => id.trim().toLowerCase()).filter(Boolean))
@@ -399,6 +407,17 @@ export async function runHostSessionSyncLoop(
     let cycleUploaded = 0;
 
     try {
+      const cycleNowMs = nowImpl().getTime();
+      const periodicFullResyncDue = fullResyncIntervalMs > 0
+        && lastFullResyncAtMs !== undefined
+        && !fullResyncInProgress
+        && cycleNowMs - lastFullResyncAtMs >= fullResyncIntervalMs;
+      if (periodicFullResyncDue) {
+        fingerprints.clear();
+        lastSyncedHarnessesFingerprint = '';
+        fullResyncInProgress = true;
+      }
+
       const scanned = await registry.scan({
         homeDir: options.homeDir,
         cwd: options.cwd,
@@ -454,12 +473,16 @@ export async function runHostSessionSyncLoop(
       }
       stats.skippedUnchanged += skippedUnchanged;
 
-      const harnesses = await resolveHarnesses(nowImpl().getTime());
+      const harnesses = await resolveHarnesses(cycleNowMs);
       const harnessesFingerprint = JSON.stringify(harnesses);
       const hasDiscoveredModels = harnesses.some((h) => (h.models?.length ?? 0) > 0);
       const harnessesChanged = hasDiscoveredModels && harnessesFingerprint !== lastSyncedHarnessesFingerprint;
 
       if (changed.length === 0 && !harnessesChanged) {
+        if (lastFullResyncAtMs === undefined || fullResyncInProgress) {
+          lastFullResyncAtMs = cycleNowMs;
+          fullResyncInProgress = false;
+        }
         backoffMs = backoffBaseMs;
         options.onCycle?.({
           scanned: scannedCount,
@@ -472,6 +495,7 @@ export async function runHostSessionSyncLoop(
         const chunks = changed.length > 0 ? chunkHostSessions(changed, batchSize) : [[]];
         let cycleError: string | undefined;
         let cycleUnsupported404 = false;
+        let epochResyncTriggered = false;
 
         for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
           const chunk = chunks[chunkIndex]!;
@@ -518,6 +542,33 @@ export async function runHostSessionSyncLoop(
             break;
           }
 
+          let responseEpoch: string | undefined;
+          try {
+            const bodyText = await response.text();
+            if (bodyText) {
+              const bodyJson = JSON.parse(bodyText) as { catalogEpoch?: unknown };
+              if (typeof bodyJson?.catalogEpoch === 'string' && bodyJson.catalogEpoch.trim()) {
+                responseEpoch = bodyJson.catalogEpoch.trim();
+              }
+            }
+          } catch {
+            // Non-JSON or empty 200 response from older gateways; ignore safely.
+          }
+
+          if (responseEpoch) {
+            if (lastCatalogEpoch !== undefined && responseEpoch !== lastCatalogEpoch) {
+              // Update lastCatalogEpoch FIRST so subsequent responses with the new epoch cannot loop.
+              lastCatalogEpoch = responseEpoch;
+              fingerprints.clear();
+              lastSyncedHarnessesFingerprint = '';
+              epochResyncTriggered = true;
+              pendingEpochResync = true;
+              options.onLog?.('Host session catalog epoch changed; triggering full resync.');
+            } else {
+              lastCatalogEpoch = responseEpoch;
+            }
+          }
+
           if (chunkIndex === 0 && harnesses.length > 0) {
             lastSyncedHarnessesFingerprint = harnessesFingerprint;
           }
@@ -531,6 +582,7 @@ export async function runHostSessionSyncLoop(
         if (options.signal?.aborted) break;
 
         if (cycleUnsupported404) {
+          pendingEpochResync = false;
           nextWaitMs = Math.min(backoffMaxMs, Math.max(backoffMs, intervalMs));
           backoffMs = Math.min(backoffMaxMs, backoffMs * 2);
           options.onCycle?.({
@@ -541,6 +593,7 @@ export async function runHostSessionSyncLoop(
             unsupported404: true,
           });
         } else if (cycleError) {
+          pendingEpochResync = false;
           nextWaitMs = Math.min(backoffMaxMs, Math.max(backoffMs, intervalMs));
           backoffMs = Math.min(backoffMaxMs, backoffMs * 2);
           options.onCycle?.({
@@ -551,6 +604,10 @@ export async function runHostSessionSyncLoop(
             error: cycleError,
           });
         } else {
+          if (lastFullResyncAtMs === undefined || fullResyncInProgress || epochResyncTriggered) {
+            lastFullResyncAtMs = cycleNowMs;
+            fullResyncInProgress = false;
+          }
           backoffMs = backoffBaseMs;
           options.onCycle?.({
             scanned: scannedCount,
@@ -579,6 +636,10 @@ export async function runHostSessionSyncLoop(
     if (options.once) break;
     if (options.maxCycles !== undefined && stats.cycles >= options.maxCycles) break;
     if (options.signal?.aborted) break;
+    if (pendingEpochResync) {
+      pendingEpochResync = false;
+      continue;
+    }
     if (externalDirty) {
       externalDirty = false;
       continue;

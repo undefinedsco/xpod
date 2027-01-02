@@ -177,6 +177,8 @@ export interface ChatKitStore<TContext = StoreContext> extends Partial<RunStore<
   ): Promise<LegacyTurnClaim>;
 
   // Thread Item operations
+  /** The latest messages of a chat, oldest first, without what only their display needs. */
+  loadRecentThreadItems?(thread: ThreadRef, limit: number, context: TContext): Promise<ThreadItem[]>;
   loadThreadItems(thread: ThreadRef, after: string | undefined, limit: number, order: string, context: TContext): Promise<Page<ThreadItem>>;
   addThreadItem(thread: ThreadRef, item: ThreadItem, context: TContext): Promise<void>;
   saveItem(thread: ThreadRef, item: ThreadItem, context: TContext): Promise<void>;

@@ -64,6 +64,8 @@ import {
 } from '../runs/AgentRuntimeTypes';
 import { isWorkspaceRef } from '../workspace/types';
 import type { WorkspaceRef } from '../workspace/types';
+import type { ResolvedAgentConfig } from '../../agents/config/types';
+import { ASSISTANT_AGENT_ID } from '../runs/PodAssistant';
 import {
   normalizeReconcilerOwner,
   reconcilerCoordinationMetadata,
@@ -97,9 +99,14 @@ export interface AiProvider {
 /**
  * Cloud-hosted Pi runtime defaults for ChatKit threads without a local device.
  */
+/** More than the assistant is given of a chat; tool calls are among them. */
+const RECENT_ITEMS = 120;
+
 export interface HostedPiRuntimeOptions<TContext = StoreContext> {
   defaultModel?: string;
   resolveDefaultWorkspace?: (context: TContext) => Promise<WorkspaceRef | undefined>;
+  /** The agent that answers when a thread names none. Without it, a bare model answers. */
+  resolveAgent?: (context: TContext) => Promise<Partial<ResolvedAgentConfig> | undefined>;
 }
 
 /**
@@ -402,7 +409,7 @@ export class ChatKitService<TContext = StoreContext> {
       } as ThreadItemDoneEvent;
 
       // Generate response (AI provider or Agent Runtime)
-      yield* this.respond(thread, userMessage, context, params.input.inference_options);
+      yield* this.respond(thread, userMessage, context, params.input.inference_options, threadRef, { items: [ userMessage ] });
     }
   }
 
@@ -529,29 +536,37 @@ export class ChatKitService<TContext = StoreContext> {
     context: TContext,
   ): AsyncIterable<ThreadStreamEvent> {
     const threadRef = this.threadRefFromParams(params);
-    const thread = await this.store.loadThread(threadRef, context);
-
-    const local = await this.checkLocalExecution(threadRef, context);
+    // None of these reads needs another one, and the owner is waiting for all of them.
+    const recent = this.hostedPiRuntime?.resolveAgent && this.store.loadRecentThreadItems;
+    const everything = async (): Promise<ThreadItem[]> =>
+      (await this.store.loadThreadItems(threadRef, undefined, Number.MAX_SAFE_INTEGER, 'asc', context)).data;
+    const [ thread, local, read, hostedAgent ] = await Promise.all([
+      this.store.loadThread(threadRef, context),
+      this.checkLocalExecution(threadRef, context),
+      recent ? recent.call(this.store, threadRef, RECENT_ITEMS, context) : everything(),
+      this.hostedPiRuntime?.resolveAgent?.(context),
+    ]);
+    // An older answer may be asked for again.
+    const items = read.some(({ id }) => id === params.item_id) ? read : await everything();
     if (local) {
       yield local;
       return;
     }
-    
-    // Load all items and find the last user message before the retry point
-    const items = await this.store.loadThreadItems(threadRef, undefined, 1000, 'asc', context);
-    
+
+    // A user message is answered itself; for anything else, the last user message before it.
+
     let lastUserMessage: UserMessageItem | undefined;
-    for (const item of items.data) {
-      if (item.id === params.item_id) {
-        break;
-      }
+    for (const item of items) {
       if (item.type === 'user_message') {
         lastUserMessage = item;
+      }
+      if (item.id === params.item_id) {
+        break;
       }
     }
 
     if (lastUserMessage) {
-      yield* this.respond(thread, lastUserMessage, context, undefined, threadRef);
+      yield* this.respond(thread, lastUserMessage, context, params.inference_options, threadRef, { items, hostedAgent });
     }
   }
 
@@ -727,10 +742,12 @@ export class ChatKitService<TContext = StoreContext> {
     context: TContext,
     inferenceOptions?: any,
     threadRef: ThreadRef = this.threadRefFromThread(thread),
+    /** What the caller has read already. */
+    known: { items?: readonly ThreadItem[]; hostedAgent?: Partial<ResolvedAgentConfig> } = {},
   ): AsyncIterable<ThreadStreamEvent> {
     const configuredRuntime = this.runStateCenter.getAgentRuntimeConfig(thread, context)
       ?? this.runStateCenter.getDefaultAgentRuntimeConfig(context)
-      ?? await this.resolveHostedPiRuntimeConfig(thread, context);
+      ?? await this.resolveHostedPiRuntimeConfig(thread, context, known.hostedAgent);
     const executionContext = configuredRuntime
       ? await this.withInvocationAiConnections(context)
       : context;
@@ -747,14 +764,16 @@ export class ChatKitService<TContext = StoreContext> {
       ? applyInferenceOptionsToRuntimeConfig(resolvedRuntimeConfig, inferenceOptions)
       : null;
     if (runtimeConfig) {
-      for await (
-        const event of this.runStateCenter.startAgentRun({
-          thread,
-          userMessage,
-          context: executionContext,
-          runtimeConfig,
-        })
-      ) {
+      const events = this.runStateCenter.startAgentRun({
+        thread,
+        userMessage,
+        context: executionContext,
+        runtimeConfig,
+        items: known.items,
+      });
+      // The assistant finishes its answer when the page is closed. Stopping it is a Run cancellation.
+      const outlivesClient = runtimeConfig.agentConfig?.id === ASSISTANT_AGENT_ID;
+      for await (const event of outlivesClient ? this.keepRunning(events) : events) {
         yield this.projectRunStateEvent(event);
       }
       return;
@@ -868,9 +887,42 @@ export class ChatKitService<TContext = StoreContext> {
     }
   }
 
+  /** Reads on to the end even when nobody takes the events any more. */
+  private async *keepRunning(events: AsyncIterable<RunStateEvent>): AsyncIterable<RunStateEvent> {
+    const pending: RunStateEvent[] = [];
+    let ended = false;
+    let left = false;
+    let failure: { error: unknown } | undefined;
+    let wake: (() => void) | undefined;
+    void (async () => {
+      try {
+        for await (const event of events) {
+          if (!left) pending.push(event);
+          wake?.();
+        }
+      } catch (error) {
+        failure = { error };
+        if (left) this.logger.error(`An answer failed after its client left: ${String(error)}`);
+      }
+      ended = true;
+      wake?.();
+    })();
+    try {
+      for (;;) {
+        while (pending.length > 0) yield pending.shift()!;
+        if (failure) throw failure.error;
+        if (ended) return;
+        await new Promise<void>((resolve) => { wake = resolve; });
+      }
+    } finally {
+      left = true;
+    }
+  }
+
   private async resolveHostedPiRuntimeConfig(
     thread: ThreadMetadata,
     context: TContext,
+    knownAgent?: Partial<ResolvedAgentConfig>,
   ): Promise<AgentRuntimeConfig | null> {
     if (!this.enableAgentRuntime || !this.hostedPiRuntime) {
       return null;
@@ -881,17 +933,19 @@ export class ChatKitService<TContext = StoreContext> {
       return null;
     }
     const defaultModel = this.hostedPiRuntime.defaultModel?.trim() || undefined;
+    const agent = knownAgent ?? await this.hostedPiRuntime.resolveAgent?.(context);
     return {
       workspace,
       runner: {
         protocol: 'pi',
         type: 'pi',
       },
-      ...(defaultModel
+      ...(defaultModel || agent
         ? {
             agentConfig: {
               id: 'assistant',
-              model: defaultModel,
+              ...(defaultModel ? { model: defaultModel } : {}),
+              ...agent,
             } as AgentRuntimeConfig['agentConfig'],
           }
         : {}),

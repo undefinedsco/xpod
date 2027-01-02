@@ -144,6 +144,8 @@ describe('Pod-native SuperAgent promotion compliance (xpod#562)', () => {
     expect(withRoadmap.prompt.length).toBeLessThanOrEqual(SUPERAGENT_ENVELOPE_MAX_CHARS);
     expect(withRoadmap.roadmapUrl).toBe(`${ALICE_POD}projects/custom/ROADMAP.md`);
     expect(withRoadmap.prompt).toContain('xpod auth status --json');
+    expect(withRoadmap.prompt).toContain('agents/__secretary__/skills/capture/SKILL.md');
+    expect(withRoadmap.prompt).toContain('agents/__secretary__/skills/wiki/SKILL.md');
     expect(withRoadmap.prompt).toContain('xpod list projects/');
     expect(withRoadmap.prompt).toContain('xpod get <path>');
     expect(withRoadmap.prompt).toContain('xpod head <path> --json');

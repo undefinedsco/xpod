@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   sanitizeHarnessModelOptions,
   type HostHarnessModelOption,
@@ -95,6 +95,7 @@ export interface HostSessionCatalogStore {
   get(ownerWebId: string, sessionKey: string): Promise<HostSessionCatalogEntry | undefined>;
   upsertHarnesses?(ownerWebId: string, deviceId: string, entries: readonly HostSessionCatalogHarnessEntry[]): Promise<void>;
   listHarnesses?(ownerWebId: string, deviceId?: string): Promise<HostSessionCatalogHarnessEntry[]>;
+  getCatalogEpoch?(ownerWebId?: string): Promise<string>;
 }
 
 export function deriveHostSessionCatalogKey(
@@ -130,17 +131,61 @@ function matchesFilter(entry: HostSessionCatalogEntry, filter?: HostSessionCatal
   return true;
 }
 
+function compareByUpdatedAtDesc(a: HostSessionCatalogEntry, b: HostSessionCatalogEntry): number {
+  return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+}
+
 function sortAndLimit(
   entries: HostSessionCatalogEntry[],
   filter?: HostSessionCatalogFilter,
 ): HostSessionCatalogEntry[] {
-  const sorted = entries
-    .filter((entry) => matchesFilter(entry, filter))
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const filtered = entries.filter((entry) => matchesFilter(entry, filter));
   const limit = filter?.limit && Number.isFinite(filter.limit)
     ? Math.max(1, Math.min(200, Math.floor(filter.limit)))
     : 50;
-  return sorted.slice(0, limit);
+
+  if (filter?.harness || filtered.length <= limit) {
+    return filtered.sort(compareByUpdatedAtDesc).slice(0, limit);
+  }
+
+  const bucketsByHarness = new Map<string, HostSessionCatalogEntry[]>();
+  for (const entry of filtered) {
+    let bucket = bucketsByHarness.get(entry.harnessId);
+    if (!bucket) {
+      bucket = [];
+      bucketsByHarness.set(entry.harnessId, bucket);
+    }
+    bucket.push(entry);
+  }
+
+  if (bucketsByHarness.size <= 1) {
+    return filtered.sort(compareByUpdatedAtDesc).slice(0, limit);
+  }
+
+  const buckets = Array.from(bucketsByHarness.entries(), ([ harnessId, items ]) => ({
+    harnessId,
+    items: items.sort(compareByUpdatedAtDesc),
+  }));
+  buckets.sort((a, b) => {
+    const diff = compareByUpdatedAtDesc(a.items[0]!, b.items[0]!);
+    if (diff !== 0) return diff;
+    return a.harnessId < b.harnessId ? -1 : a.harnessId > b.harnessId ? 1 : 0;
+  });
+
+  const selected: HostSessionCatalogEntry[] = [];
+  for (let round = 0; selected.length < limit; round += 1) {
+    let addedInRound = false;
+    for (const bucket of buckets) {
+      const entry = bucket.items[round];
+      if (!entry) continue;
+      selected.push(entry);
+      addedInRound = true;
+      if (selected.length >= limit) break;
+    }
+    if (!addedInRound) break;
+  }
+
+  return selected.sort(compareByUpdatedAtDesc);
 }
 
 function digest(value: unknown): string {
@@ -227,6 +272,7 @@ export class InMemoryHostSessionCatalogStore implements HostSessionCatalogStore 
   private readonly now: () => number;
   private readonly byOwner = new Map<string, Map<string, StoredInMemoryEntry>>();
   private readonly harnessesByOwner = new Map<string, Map<string, StoredInMemoryHarnessEntry>>();
+  private readonly catalogEpoch = randomUUID();
 
   public constructor(options: InMemoryHostSessionCatalogStoreOptions = {}) {
     this.ttlMs = Math.max(1_000, options.ttlMs ?? DEFAULT_CATALOG_TTL_SECONDS * 1_000);
@@ -338,6 +384,10 @@ export class InMemoryHostSessionCatalogStore implements HostSessionCatalogStore 
     return results.sort((a, b) => (Date.parse(b.syncedAt) || 0) - (Date.parse(a.syncedAt) || 0));
   }
 
+  public async getCatalogEpoch(): Promise<string> {
+    return this.catalogEpoch;
+  }
+
   private pruneExpired(): void {
     const nowMs = this.now();
     for (const [owner, ownerMap] of this.byOwner.entries()) {
@@ -419,6 +469,8 @@ export interface HostSessionCatalogRedisClient {
   hget(key: string, field: string): Promise<string | null>;
   hgetall(key: string): Promise<Record<string, string>>;
   expire(key: string, seconds: number): Promise<unknown>;
+  get?(key: string): Promise<string | null>;
+  set?(key: string, value: string, ex: 'EX', seconds: number, nx: 'NX'): Promise<unknown>;
 }
 
 export interface RedisHostSessionCatalogStoreOptions {
@@ -435,6 +487,10 @@ export function redisCatalogKey(ownerWebId: string, keyPrefix = 'xpod:host-sessi
 export function redisCatalogHarnessesKey(ownerWebId: string, keyPrefix = 'xpod:host-sessions:catalog:'): string {
   const hash = createHash('sha256').update(ownerWebId).digest('hex').slice(0, 32);
   return `${keyPrefix}harnesses:${hash}`;
+}
+
+export function redisCatalogEpochKey(keyPrefix = 'xpod:host-sessions:catalog:'): string {
+  return `${keyPrefix}epoch`;
 }
 
 export class RedisHostSessionCatalogStore implements HostSessionCatalogStore {
@@ -458,6 +514,7 @@ export class RedisHostSessionCatalogStore implements HostSessionCatalogStore {
     }
     await this.client.hset(key, values);
     await this.client.expire(key, this.ttlSeconds);
+    await this.touchCatalogEpoch();
   }
 
   public async list(
@@ -527,6 +584,7 @@ export class RedisHostSessionCatalogStore implements HostSessionCatalogStore {
     if (Object.keys(values).length === 0) return;
     await this.client.hset(key, values);
     await this.client.expire(key, this.ttlSeconds);
+    await this.touchCatalogEpoch();
   }
 
   public async listHarnesses(
@@ -549,5 +607,39 @@ export class RedisHostSessionCatalogStore implements HostSessionCatalogStore {
       }
     }
     return results.sort((a, b) => (Date.parse(b.syncedAt) || 0) - (Date.parse(a.syncedAt) || 0));
+  }
+
+  public async getCatalogEpoch(): Promise<string> {
+    const key = redisCatalogEpochKey(this.keyPrefix);
+    try {
+      const existing = this.client.get ? await this.client.get(key) : null;
+      if (existing) return existing;
+      if (!this.client.set) return '';
+      const candidate = randomUUID();
+      const result = await this.client.set(key, candidate, 'EX', this.ttlSeconds, 'NX');
+      if (result === 'OK' || result === true) {
+        return candidate;
+      }
+      const winner = this.client.get ? await this.client.get(key) : null;
+      return winner ?? '';
+    } catch {
+      return '';
+    }
+  }
+
+  private async touchCatalogEpoch(): Promise<void> {
+    const key = redisCatalogEpochKey(this.keyPrefix);
+    try {
+      if (this.client.set) {
+        const result = await this.client.set(key, randomUUID(), 'EX', this.ttlSeconds, 'NX');
+        if (result !== 'OK' && result !== true) {
+          await this.client.expire(key, this.ttlSeconds);
+        }
+      } else {
+        await this.client.expire(key, this.ttlSeconds);
+      }
+    } catch {
+      // Epoch maintenance must never break catalog upserts.
+    }
   }
 }
