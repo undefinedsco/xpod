@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { getLoggerFor } from 'global-logger-factory';
 import { pipeline } from 'node:stream/promises';
@@ -1335,22 +1336,30 @@ export class SubgraphSparqlHttpHandler extends HttpHandler {
     this.logger.debug(
       `Subgraph read access scope for ${baseUrl}: graphs=${graphs.size} checked=${entries.length} listMs=${listMs} checkMs=${Date.now() - authStartedAt}`,
     );
-    const deniedGraphUrls: string[] = [];
+    // Pin the scope to a positive allow-list of graphs that were actually authorized.
+    // A graph created between listing/authorization and query execution is therefore
+    // denied by default, and an empty allow-list fails closed across engines.
+    // Metadata facet graphs (`meta:...`) are never exposed through ordinary read scopes.
+    const allowedGraphUrls: string[] = [];
     entries.forEach(([ , resourceGraphs ], index) => {
-      if (!allowed[index]) {
-        deniedGraphUrls.push(...resourceGraphs);
+      if (allowed[index]) {
+        for (const graph of resourceGraphs) {
+          if (graph.startsWith(baseUrl)) {
+            allowedGraphUrls.push(graph);
+          }
+        }
       }
     });
-    deniedGraphUrls.sort();
+    allowedGraphUrls.sort();
 
     return {
       basePath: baseUrl,
       mode: 'read',
       principal: credentials.agent?.webId ?? credentials.client?.clientId ?? 'anonymous',
-      ...(deniedGraphUrls.length > 0 ? { deniedGraphUrls } : {}),
-      version: deniedGraphUrls.length > 0
-        ? `graphs:${graphs.size}:denied:${deniedGraphUrls.join(',')}`
-        : `graphs:${graphs.size}:inherited`,
+      allowedGraphUrls,
+      version: allowedGraphUrls.length > 0
+        ? `graphs:${graphs.size}:allowed:${allowedGraphUrls.length}:${createHash('sha256').update(JSON.stringify(allowedGraphUrls)).digest('hex')}`
+        : `graphs:${graphs.size}:allowed:none`,
     };
   }
 

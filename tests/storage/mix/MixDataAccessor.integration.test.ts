@@ -825,6 +825,64 @@ INSERT DATA { GRAPH <${resourceId.path}> { <${resourceId.path}> <https://schema.
     await expect(accessor.getData({ path: denied })).rejects.toThrow();
   });
 
+  it('allows writing a new in-pod target when accessScope is a read-mode allow-list snapshot, while still enforcing denies', async () => {
+    const existing = `${baseUrl}alice/existing.ttl`;
+    const newTarget = `${baseUrl}alice/new-target.ttl`;
+    const deniedTarget = `${baseUrl}alice/private/denied-target.ttl`;
+
+    vi.spyOn(structuredAccessor, 'prepareSparqlUpdate').mockResolvedValueOnce({
+      version: 1,
+      graphs: [{
+        graphIri: newTarget,
+        sourceUri: newTarget,
+        deletes: [],
+        inserts: [DataFactory.quad(
+          DataFactory.namedNode(`${newTarget}#item`),
+          DataFactory.namedNode('https://schema.org/name'),
+          DataFactory.literal('created from read snapshot'),
+          DataFactory.namedNode(newTarget),
+        )],
+      }],
+    });
+
+    await expect(accessor.executeSparqlUpdate(
+      'NATIVE PREPARED UPDATE',
+      `${baseUrl}alice/`,
+      {
+        basePath: `${baseUrl}alice/`,
+        mode: 'read',
+        allowedGraphUrls: [existing],
+      },
+    )).resolves.toBeUndefined();
+
+    // Even in read mode, explicit denies still block writing to a denied graph.
+    vi.spyOn(structuredAccessor, 'prepareSparqlUpdate').mockResolvedValueOnce({
+      version: 1,
+      graphs: [{
+        graphIri: deniedTarget,
+        sourceUri: deniedTarget,
+        deletes: [],
+        inserts: [DataFactory.quad(
+          DataFactory.namedNode(`${deniedTarget}#item`),
+          DataFactory.namedNode('https://schema.org/name'),
+          DataFactory.literal('must stay denied'),
+          DataFactory.namedNode(deniedTarget),
+        )],
+      }],
+    });
+
+    await expect(accessor.executeSparqlUpdate(
+      'NATIVE PREPARED UPDATE',
+      `${baseUrl}alice/`,
+      {
+        basePath: `${baseUrl}alice/`,
+        mode: 'read',
+        allowedGraphUrls: [existing],
+        deniedGraphPrefixes: [`${baseUrl}alice/private/`],
+      },
+    )).rejects.toThrow(/denied by the current access scope/i);
+  });
+
   it('rejects native prepared quads that do not belong to their declared graph', async () => {
     const source = `${baseUrl}alice/declared.ttl`;
     vi.spyOn(structuredAccessor, 'prepareSparqlUpdate').mockResolvedValue({

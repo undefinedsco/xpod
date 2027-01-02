@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { createServer, type Server } from 'node:http';
+import { createServer, get as httpGet, type Server } from 'node:http';
 import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
@@ -374,6 +374,139 @@ describe.each(backends)('RDF product HTTP path ($name)', ({ requiresDocker }) =>
           GRAPH <${referrerGraph}> { <${referrerGraph}#entry> <urn:p> <${targetGraph}> }
         }
       `).catch(() => undefined);
+    }
+  });
+
+  it('denies a private graph created between scope resolution and query execution and fails closed on empty allow-lists', async () => {
+    const sparqlEngine = requiresDocker ? new QleverSparqlEngine(engine) : new EmbeddedRdfSparqlEngine(engine);
+    const queryEngine = new SubgraphQueryEngine(sparqlEngine);
+    const racePrivateGraph = `${origin}/alice/race-private.ttl`;
+    const onlyDeniedContainer = `${origin}/alice/locked/`;
+    const onlyDeniedGraph = `${onlyDeniedContainer}existing.ttl`;
+    const lockedRaceGraph = `${onlyDeniedContainer}created-mid-query.ttl`;
+
+    const writeTemp = (graph: string, subject: string) => engine.put([
+      DataFactory.quad(
+        DataFactory.namedNode(subject),
+        DataFactory.namedNode('urn:race'),
+        DataFactory.namedNode('urn:secret'),
+        DataFactory.namedNode(graph),
+      ),
+    ]);
+
+    try {
+      await writeTemp(onlyDeniedGraph, 'urn:existing-denied');
+
+      let injected = false;
+      const raceHandler = new SubgraphSparqlHttpHandler(
+        queryEngine,
+        { handleSafe: async () => ({ agent: { webId: 'https://id.example/bob#me' } }) } as any,
+        { handleSafe: async () => new IdentifierSetMultiMap() } as any,
+        {
+          handleSafe: async ({ requestedModes }: any) => {
+            const resource = [...requestedModes.keys()][0]?.path;
+            if (resource === publicGraph && !injected) {
+              injected = true;
+              await writeTemp(racePrivateGraph, 'urn:race-secret');
+            }
+            if (resource === onlyDeniedGraph) {
+              await writeTemp(lockedRaceGraph, 'urn:locked-race-secret');
+              throw new Error('denied');
+            }
+            if (resource === privateGraph || resource === racePrivateGraph || resource === lockedRaceGraph) {
+              throw new Error('private graph denied');
+            }
+          },
+        } as any,
+        {},
+      );
+
+      const raceServer = createServer((request, response) => {
+        void raceHandler.handle({ request: request as any, response: response as any }).catch((error: unknown) => {
+          response.statusCode = 500;
+          response.end(error instanceof Error ? error.message : String(error));
+        });
+      });
+      await new Promise<void>((resolve) => raceServer.listen(0, '127.0.0.1', resolve));
+      const raceAddress = raceServer.address();
+      if (!raceAddress || typeof raceAddress === 'string') {
+        throw new Error('Race HTTP server did not expose a TCP address');
+      }
+      const host = new URL(origin).host;
+      const getWithHost = (requestPath: string) => new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = httpGet({ host: '127.0.0.1', port: raceAddress.port, path: requestPath, headers: { host } }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk) => chunks.push(chunk));
+          res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+          res.on('error', reject);
+        });
+        req.on('error', reject);
+      });
+      try {
+        const readAll = encodeURIComponent('SELECT ?g ?s WHERE { GRAPH ?g { ?s ?p ?o } } ORDER BY ?g');
+
+        // Case 1: bob has partial access; a private graph created mid-auth must NOT be visible.
+        const partial = await getWithHost(`/alice/-/sparql?query=${readAll}`);
+        expect(partial.status).toBe(200);
+        const partialBody = JSON.parse(partial.body) as any;
+        const partialGraphs = partialBody.results.bindings.map((row: any) => row.g.value);
+        expect(partialGraphs).toContain(publicGraph);
+        expect(partialGraphs).not.toContain(privateGraph);
+        expect(partialGraphs).not.toContain(racePrivateGraph);
+        expect(injected).toBe(true);
+
+        // Case 2: bob is denied every listed graph (empty allow-list); fail closed with 0 bindings
+        // even though another private graph appears before query execution.
+        const empty = await getWithHost(`/alice/locked/-/sparql?query=${readAll}`);
+        expect(empty.status).toBe(200);
+        const emptyBody = JSON.parse(empty.body) as any;
+        expect(emptyBody.results.bindings).toEqual([]);
+      } finally {
+        await new Promise<void>((resolve, reject) => raceServer.close((error) => error ? reject(error) : resolve()));
+      }
+    } finally {
+      await engine.delete({ graph: DataFactory.namedNode(racePrivateGraph) });
+      await engine.delete({ graph: DataFactory.namedNode(onlyDeniedGraph) });
+      await engine.delete({ graph: DataFactory.namedNode(lockedRaceGraph) });
+    }
+  });
+
+  it('allows INSERT ... WHERE into a not-yet-existing authorized target while keeping WHERE scoped to the allow-list', async () => {
+    const newTarget = `${origin}/alice/new-copy.ttl`;
+    const deniedTarget = `${origin}/alice/new-copy-denied.ttl`;
+    const post = (body: string) => fetch(`${origin}/alice/-/sparql`, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/sparql-update',
+        'x-webid': 'https://id.example/bob#me',
+      },
+      body,
+    });
+    try {
+      const allowedRes = await post(`
+        INSERT { GRAPH <${newTarget}> { <urn:copied> <urn:p> ?o } }
+        WHERE { GRAPH <${publicGraph}> { ?s <urn:p> ?o } }
+      `);
+      expect(allowedRes.status, await allowedRes.text()).toBe(204);
+
+      const deniedRes = await post(`
+        INSERT { GRAPH <${deniedTarget}> { <urn:copied> <urn:p> ?o } }
+        WHERE { GRAPH <${privateGraph}> { ?s <urn:p> ?o } }
+      `);
+      expect(deniedRes.status, await deniedRes.text()).toBe(204);
+
+      const check = async (graph: string) => {
+        const res = await fetch(`${origin}/alice/-/sparql?query=${encodeURIComponent(`SELECT ?s WHERE { GRAPH <${graph}> { ?s <urn:p> <urn:o> } }`)}`, {
+          headers: { 'x-webid': 'https://id.example/bob#me' },
+        });
+        expect(res.status).toBe(200);
+        return ((await res.json()) as any).results.bindings.map((row: any) => row.s.value);
+      };
+      expect(await check(newTarget)).toEqual(['urn:copied']);
+      expect(await check(deniedTarget)).toEqual([]);
+    } finally {
+      await engine.delete({ graph: DataFactory.namedNode(newTarget) });
+      await engine.delete({ graph: DataFactory.namedNode(deniedTarget) });
     }
   });
 });
