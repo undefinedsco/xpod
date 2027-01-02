@@ -199,7 +199,7 @@ export class HostSessionDataPlane {
   public async syncCatalog(
     context: HostSessionSyncContext,
     rawBatch: unknown,
-  ): Promise<{ syncedCount: number; storage: 'catalog'; podWrites: 0; catalogEpoch?: string; items: Array<{ sessionKey: string; harnessId: string; nativeSessionId: string; deviceId: string }> }> {
+  ): Promise<{ syncedCount: number; pruned: number; storage: 'catalog'; podWrites: 0; catalogEpoch?: string; items: Array<{ sessionKey: string; harnessId: string; nativeSessionId: string; deviceId: string }> }> {
     const { ownerWebId, podUrl } = requireOwner(context);
     const batch = validateAndSanitizeBatch(rawBatch);
     const directUrlBySession = sanitizeDirectUrlFromBatch(rawBatch);
@@ -246,6 +246,24 @@ export class HostSessionDataPlane {
     });
 
     await this.catalog.upsertBatch(ownerWebId, entries);
+    let pruned = 0;
+    if (batch.pruneMissing === true && this.catalog.pruneDeviceSessions) {
+      const hasScopedHarnesses = Array.isArray(batch.scannedHarnesses);
+      if (
+        !batch.scannedHarnessesInvalid
+        && !batch.keepSessionsInvalid
+        && (!hasScopedHarnesses || batch.scannedHarnesses!.length > 0)
+      ) {
+        const keepSessionKeys = new Set(entries.map((entry) => entry.sessionKey));
+        if (batch.keepSessions) {
+          for (const ref of batch.keepSessions) {
+            keepSessionKeys.add(deriveHostSessionCatalogKey(batch.deviceId, ref.harnessId, ref.nativeSessionId));
+          }
+        }
+        const harnessScope = hasScopedHarnesses ? new Set(batch.scannedHarnesses) : undefined;
+        pruned = await this.catalog.pruneDeviceSessions(ownerWebId, batch.deviceId, keepSessionKeys, harnessScope);
+      }
+    }
     if (batch.harnesses && batch.harnesses.length > 0 && this.catalog.upsertHarnesses) {
       await this.catalog.upsertHarnesses(
         ownerWebId,
@@ -263,6 +281,7 @@ export class HostSessionDataPlane {
       : undefined;
     return {
       syncedCount: entries.length,
+      pruned,
       storage: 'catalog',
       podWrites: 0,
       ...(catalogEpoch ? { catalogEpoch } : {}),

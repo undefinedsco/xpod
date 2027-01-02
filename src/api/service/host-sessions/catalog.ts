@@ -80,6 +80,12 @@ export interface HostSessionCatalogStore {
   upsertBatch(ownerWebId: string, entries: readonly HostSessionCatalogEntry[]): Promise<void>;
   list(ownerWebId: string, filter?: HostSessionCatalogFilter): Promise<HostSessionCatalogEntry[]>;
   get(ownerWebId: string, sessionKey: string): Promise<HostSessionCatalogEntry | undefined>;
+  pruneDeviceSessions?(
+    ownerWebId: string,
+    deviceId: string,
+    keepSessionKeys: ReadonlySet<string>,
+    harnessIds?: ReadonlySet<string>,
+  ): Promise<number>;
   upsertHarnesses?(ownerWebId: string, deviceId: string, entries: readonly HostSessionCatalogHarnessEntry[]): Promise<void>;
   listHarnesses?(ownerWebId: string, deviceId?: string): Promise<HostSessionCatalogHarnessEntry[]>;
   getCatalogEpoch?(ownerWebId?: string): Promise<string>;
@@ -108,6 +114,16 @@ function stripMessageBodies(entry: HostSessionCatalogEntry): HostSessionCatalogE
     ...rest,
     ...(safeDirectUrl ? { directUrl: safeDirectUrl } : { directUrl: undefined }),
   };
+}
+
+function normalizeHarnessScope(harnessIds?: ReadonlySet<string>): Set<string> | undefined {
+  if (!harnessIds || harnessIds.size === 0) return undefined;
+  const normalized = new Set<string>();
+  for (const id of harnessIds) {
+    const clean = id.trim().toLowerCase();
+    if (clean) normalized.add(clean);
+  }
+  return normalized.size > 0 ? normalized : undefined;
 }
 
 function matchesFilter(entry: HostSessionCatalogEntry, filter?: HostSessionCatalogFilter): boolean {
@@ -268,6 +284,33 @@ export class InMemoryHostSessionCatalogStore implements HostSessionCatalogStore 
     return row ? { ...row.entry } : undefined;
   }
 
+  public async pruneDeviceSessions(
+    ownerWebId: string,
+    deviceId: string,
+    keepSessionKeys: ReadonlySet<string>,
+    harnessIds?: ReadonlySet<string>,
+  ): Promise<number> {
+    const cleanDeviceId = deviceId.trim();
+    if (!cleanDeviceId) return 0;
+    this.pruneExpired();
+    const ownerMap = this.byOwner.get(ownerWebId);
+    if (!ownerMap) return 0;
+    const scopedHarnesses = normalizeHarnessScope(harnessIds);
+    let pruned = 0;
+    for (const [key, row] of ownerMap.entries()) {
+      if (row.entry.ownerWebId !== ownerWebId) continue;
+      if (row.entry.deviceId !== cleanDeviceId) continue;
+      if (scopedHarnesses && !scopedHarnesses.has(row.entry.harnessId.trim().toLowerCase())) continue;
+      if (keepSessionKeys.has(key)) continue;
+      ownerMap.delete(key);
+      pruned += 1;
+    }
+    if (ownerMap.size === 0) {
+      this.byOwner.delete(ownerWebId);
+    }
+    return pruned;
+  }
+
   public async upsertHarnesses(
     ownerWebId: string,
     deviceId: string,
@@ -408,6 +451,7 @@ export interface HostSessionCatalogRedisClient {
   hset(key: string, values: Record<string, string>): Promise<unknown>;
   hget(key: string, field: string): Promise<string | null>;
   hgetall(key: string): Promise<Record<string, string>>;
+  hdel(key: string, ...fields: string[]): Promise<unknown>;
   expire(key: string, seconds: number): Promise<unknown>;
   get?(key: string): Promise<string | null>;
   set?(key: string, value: string, ex: 'EX', seconds: number, nx: 'NX'): Promise<unknown>;
@@ -493,6 +537,53 @@ export class RedisHostSessionCatalogStore implements HostSessionCatalogStore {
     } catch {
       return undefined;
     }
+  }
+
+  public async pruneDeviceSessions(
+    ownerWebId: string,
+    deviceId: string,
+    keepSessionKeys: ReadonlySet<string>,
+    harnessIds?: ReadonlySet<string>,
+  ): Promise<number> {
+    const cleanDeviceId = deviceId.trim();
+    if (!cleanDeviceId) return 0;
+    const key = redisCatalogKey(ownerWebId, this.keyPrefix);
+    const rawMap = await this.client.hgetall(key);
+    const scopedHarnesses = normalizeHarnessScope(harnessIds);
+    const fieldsToDelete: string[] = [];
+
+    for (const [field, raw] of Object.entries(rawMap)) {
+      try {
+        const parsed = JSON.parse(raw) as Partial<HostSessionCatalogEntry>;
+        if (!parsed || parsed.ownerWebId !== ownerWebId || parsed.deviceId !== cleanDeviceId) {
+          continue;
+        }
+        const entryHarness = typeof parsed.harnessId === 'string'
+          ? parsed.harnessId.trim().toLowerCase()
+          : '';
+        if (scopedHarnesses && !scopedHarnesses.has(entryHarness)) {
+          continue;
+        }
+        const entryKey = typeof parsed.sessionKey === 'string' ? parsed.sessionKey : field;
+        if (keepSessionKeys.has(field) || keepSessionKeys.has(entryKey)) {
+          continue;
+        }
+        fieldsToDelete.push(field);
+      } catch {
+        // Leave corrupt JSON entries untouched because ownership/device cannot be verified.
+      }
+    }
+
+    if (fieldsToDelete.length === 0) return 0;
+
+    let pruned = 0;
+    const chunkSize = 500;
+    for (let i = 0; i < fieldsToDelete.length; i += chunkSize) {
+      const chunk = fieldsToDelete.slice(i, i + chunkSize);
+      const deleted = await this.client.hdel(key, ...chunk);
+      pruned += typeof deleted === 'number' && Number.isFinite(deleted) ? deleted : chunk.length;
+    }
+    return pruned;
   }
 
   public async upsertHarnesses(

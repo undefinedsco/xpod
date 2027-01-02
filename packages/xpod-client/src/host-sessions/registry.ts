@@ -7,9 +7,14 @@ import { OpenCodeSessionScanner } from './scanners/opencode.js';
 import { PiSessionScanner } from './scanners/pi.js';
 import type {
   HostHarnessScanOptions,
+  HostHarnessScanReport,
   HostHarnessSessionScanner,
   HostHarnessSessionSummary,
 } from './types.js';
+
+function normalizeHarnessId(id: string): string {
+  return id.trim().toLowerCase();
+}
 
 function parseUpdatedAtMs(value: string): number {
   const parsed = Date.parse(value);
@@ -27,37 +32,35 @@ export class HostHarnessScannerRegistry {
   private readonly scanners = new Map<string, HostHarnessSessionScanner>();
 
   register(scanner: HostHarnessSessionScanner): this {
-    this.scanners.set(scanner.id, scanner);
+    this.scanners.set(normalizeHarnessId(scanner.id), scanner);
     return this;
   }
 
   get(id: string): HostHarnessSessionScanner | undefined {
-    return this.scanners.get(id);
+    return this.scanners.get(normalizeHarnessId(id));
   }
 
   list(): HostHarnessSessionScanner[] {
     return [...this.scanners.values()];
   }
 
-  async scan(options: HostHarnessScanOptions = {}): Promise<HostHarnessSessionSummary[]> {
-    const requested = options.harnessIds?.map((id) => id.trim()).filter(Boolean);
-    const activeScanners = requested && requested.length > 0
+  async scanWithReport(options: HostHarnessScanOptions = {}): Promise<HostHarnessScanReport> {
+    const requestedRaw = options.harnessIds?.map((id) => normalizeHarnessId(id)).filter(Boolean);
+    const requested = requestedRaw && requestedRaw.length > 0 ? [...new Set(requestedRaw)] : undefined;
+    const activeScanners = requested
       ? requested
           .map((id) => this.scanners.get(id))
           .filter((scanner): scanner is HostHarnessSessionScanner => scanner !== undefined)
       : this.list();
 
-    if (activeScanners.length === 0) return [];
-
-    const batches = await Promise.all(
-      activeScanners.map(async (scanner) => {
-        try {
-          return await scanner.scan(options);
-        } catch {
-          return [];
-        }
-      }),
-    );
+    if (activeScanners.length === 0) {
+      return {
+        sessions: [],
+        completeHarnesses: [],
+        truncatedHarnesses: [],
+        failedHarnesses: [],
+      };
+    }
 
     const limit = resolveScanLimit(options);
     const hasExplicitPerHarnessLimit = typeof options.perHarnessLimit === 'number'
@@ -66,15 +69,57 @@ export class HostHarnessScannerRegistry {
     const perHarnessCap = hasExplicitPerHarnessLimit
       ? resolvePerHarnessScanLimit(options)
       : (activeScanners.length > 1 ? Math.min(limit, resolvePerHarnessScanLimit(options)) : limit);
-    const maxChars = options.maxMessageChars;
-    const nonEmptyBatches = batches
-      .filter((batch) => batch.length > 0)
-      .map((batch) => [...batch].sort(compareUpdatedAtDesc).slice(0, perHarnessCap))
-      .sort((a, b) => compareUpdatedAtDesc(a[0]!, b[0]!));
 
+    const outcomes = await Promise.all(
+      activeScanners.map(async (scanner) => {
+        const harnessId = normalizeHarnessId(scanner.id);
+        try {
+          const items = await scanner.scan(options);
+          return { harnessId, items, failed: false as const };
+        } catch {
+          return { harnessId, items: [] as HostHarnessSessionSummary[], failed: true as const };
+        }
+      }),
+    );
+
+    const failedHarnesses: string[] = [];
+    const truncatedSet = new Set<string>();
+    const candidateCompleteCounts = new Map<string, number>();
+    const nonEmptyBatches: Array<{ harnessId: string; items: HostHarnessSessionSummary[] }> = [];
+
+    for (const outcome of outcomes) {
+      if (outcome.failed) {
+        failedHarnesses.push(outcome.harnessId);
+        continue;
+      }
+      if (outcome.items.length >= perHarnessCap) {
+        truncatedSet.add(outcome.harnessId);
+      } else {
+        candidateCompleteCounts.set(outcome.harnessId, outcome.items.length);
+      }
+      if (outcome.items.length > 0) {
+        nonEmptyBatches.push({
+          harnessId: outcome.harnessId,
+          items: [...outcome.items].sort(compareUpdatedAtDesc).slice(0, perHarnessCap),
+        });
+      }
+    }
+
+    nonEmptyBatches.sort((a, b) => compareUpdatedAtDesc(a.items[0]!, b.items[0]!));
+
+    const maxChars = options.maxMessageChars;
     const selected: HostHarnessSessionSummary[] = [];
+    const selectedCountByHarness = new Map<string, number>();
+    const pushSelected = (harnessId: string, session: HostHarnessSessionSummary): void => {
+      selected.push(session);
+      selectedCountByHarness.set(harnessId, (selectedCountByHarness.get(harnessId) ?? 0) + 1);
+    };
+
     if (nonEmptyBatches.length === 1) {
-      selected.push(...nonEmptyBatches[0]!.slice(0, limit));
+      const only = nonEmptyBatches[0]!;
+      for (const session of only.items.slice(0, limit)) {
+        pushSelected(only.harnessId, session);
+      }
     } else if (nonEmptyBatches.length > 1) {
       const cursors = nonEmptyBatches.map(() => 0);
       while (selected.length < limit) {
@@ -82,8 +127,8 @@ export class HostHarnessScannerRegistry {
         for (let i = 0; i < nonEmptyBatches.length && selected.length < limit; i += 1) {
           const cursor = cursors[i]!;
           const batch = nonEmptyBatches[i]!;
-          if (cursor < batch.length) {
-            selected.push(batch[cursor]!);
+          if (cursor < batch.items.length) {
+            pushSelected(batch.harnessId, batch.items[cursor]!);
             cursors[i] = cursor + 1;
             pickedAny = true;
           }
@@ -93,7 +138,27 @@ export class HostHarnessScannerRegistry {
       selected.sort(compareUpdatedAtDesc);
     }
 
-    return selected.map((session) => sanitizeSessionSummary(session, maxChars));
+    const completeHarnesses: string[] = [];
+    for (const [harnessId, rawCount] of candidateCompleteCounts.entries()) {
+      const keptCount = selectedCountByHarness.get(harnessId) ?? 0;
+      if (keptCount < rawCount) {
+        truncatedSet.add(harnessId);
+      } else {
+        completeHarnesses.push(harnessId);
+      }
+    }
+
+    return {
+      sessions: selected.map((session) => sanitizeSessionSummary(session, maxChars)),
+      completeHarnesses,
+      truncatedHarnesses: [...truncatedSet],
+      failedHarnesses,
+    };
+  }
+
+  async scan(options: HostHarnessScanOptions = {}): Promise<HostHarnessSessionSummary[]> {
+    const report = await this.scanWithReport(options);
+    return report.sessions;
   }
 }
 

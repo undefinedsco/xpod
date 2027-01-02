@@ -12,6 +12,7 @@ import {
 import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
 import type {
+  HostHarnessKeepSessionRef,
   HostHarnessSessionSummary,
   HostHarnessSyncBatch,
   HostHarnessSyncCapability,
@@ -159,6 +160,9 @@ export function buildHostSessionSyncPayload(params: {
   hostName?: string;
   syncedAt?: string;
   hostname?: string;
+  pruneMissing?: boolean;
+  scannedHarnesses?: string[];
+  keepSessions?: HostHarnessKeepSessionRef[];
   harnesses?: HostHarnessSyncCapability[];
   sessions: HostHarnessSessionSummary[];
 }): HostHarnessSyncBatch {
@@ -172,6 +176,9 @@ export function buildHostSessionSyncPayload(params: {
     hostName,
     deviceId,
     syncedAt,
+    ...(params.pruneMissing ? { pruneMissing: true } : {}),
+    ...(params.scannedHarnesses && params.scannedHarnesses.length > 0 ? { scannedHarnesses: params.scannedHarnesses } : {}),
+    ...(params.keepSessions && params.keepSessions.length > 0 ? { keepSessions: params.keepSessions } : {}),
     ...(params.harnesses && params.harnesses.length > 0 ? { harnesses: params.harnesses } : {}),
     sessions: params.sessions,
   };
@@ -418,14 +425,29 @@ export async function runHostSessionSyncLoop(
         fullResyncInProgress = true;
       }
 
-      const scanned = await registry.scan({
-        homeDir: options.homeDir,
-        cwd: options.cwd,
-        limit,
-        withMessages,
-        maxMessages,
-        harnessIds: options.harnessIds,
-      });
+      let scanned: HostHarnessSessionSummary[];
+      let completeHarnesses: string[] = [];
+      if (typeof registry.scanWithReport === 'function') {
+        const report = await registry.scanWithReport({
+          homeDir: options.homeDir,
+          cwd: options.cwd,
+          limit,
+          withMessages,
+          maxMessages,
+          harnessIds: options.harnessIds,
+        });
+        scanned = report.sessions;
+        completeHarnesses = [...new Set(report.completeHarnesses.map((id) => id.trim().toLowerCase()).filter(Boolean))];
+      } else {
+        scanned = await registry.scan({
+          homeDir: options.homeDir,
+          cwd: options.cwd,
+          limit,
+          withMessages,
+          maxMessages,
+          harnessIds: options.harnessIds,
+        });
+      }
 
       if (options.signal?.aborted) break;
 
@@ -478,7 +500,11 @@ export async function runHostSessionSyncLoop(
       const hasDiscoveredModels = harnesses.some((h) => (h.models?.length ?? 0) > 0);
       const harnessesChanged = hasDiscoveredModels && harnessesFingerprint !== lastSyncedHarnessesFingerprint;
 
-      if (changed.length === 0 && !harnessesChanged) {
+      const isFullResync = lastFullResyncAtMs === undefined || fullResyncInProgress;
+      const scannedHarnesses = completeHarnesses;
+      const shouldEmptyPrune = isFullResync && scannedCount === 0 && scannedHarnesses.length > 0;
+
+      if (changed.length === 0 && !harnessesChanged && !shouldEmptyPrune) {
         if (lastFullResyncAtMs === undefined || fullResyncInProgress) {
           lastFullResyncAtMs = cycleNowMs;
           fullResyncInProgress = false;
@@ -493,6 +519,15 @@ export async function runHostSessionSyncLoop(
       } else {
         const hostname = hostnameImpl();
         const chunks = changed.length > 0 ? chunkHostSessions(changed, batchSize) : [[]];
+        const shouldPruneOnFinalChunk = isFullResync
+          && changed.length === scannedCount
+          && scannedHarnesses.length > 0;
+        const keepSessions: HostHarnessKeepSessionRef[] | undefined = shouldPruneOnFinalChunk
+          ? enriched.map((session) => ({
+            harnessId: session.harnessId.trim().toLowerCase(),
+            nativeSessionId: session.nativeSessionId.trim(),
+          }))
+          : undefined;
         let cycleError: string | undefined;
         let cycleUnsupported404 = false;
         let epochResyncTriggered = false;
@@ -500,12 +535,21 @@ export async function runHostSessionSyncLoop(
         for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
           const chunk = chunks[chunkIndex]!;
           if (options.signal?.aborted) break;
+          const isFinalChunk = chunkIndex === chunks.length - 1;
+          const attachPrune = shouldPruneOnFinalChunk && isFinalChunk && !cycleError && !cycleUnsupported404;
           const payload = buildHostSessionSyncPayload({
             deviceId,
             hostId: options.hostId,
             hostName: options.hostName,
             hostname,
             syncedAt: nowImpl().toISOString(),
+            ...(attachPrune
+              ? {
+                pruneMissing: true,
+                scannedHarnesses,
+                ...(keepSessions && keepSessions.length > 0 ? { keepSessions } : {}),
+              }
+              : {}),
             ...(chunkIndex === 0 && harnesses.length > 0 ? { harnesses } : {}),
             sessions: chunk,
           });

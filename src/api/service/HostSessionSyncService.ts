@@ -29,6 +29,7 @@ export const HOST_SESSION_MAX_MESSAGE_CHARS = 4_000;
 export const HOST_SESSION_MAX_LIST_LIMIT = 200;
 export const HOST_SESSION_MAX_HARNESSES = 32;
 export const HOST_SESSION_MAX_MODELS_PER_HARNESS = 128;
+export const HOST_SESSION_MAX_KEEP_SESSIONS = 500;
 export const HOST_SESSION_PROTOCOL_NAMESPACE = 'hostHarness';
 export const HOST_HARNESS_SOURCE = 'host-harness';
 export const HOST_HARNESS_SURFACE_ROLE = 'worker';
@@ -105,11 +106,20 @@ export interface SanitizedHostHarnessCapability {
   models?: HostHarnessModelOption[];
 }
 
+export interface HostSessionKeepRef {
+  harnessId: string;
+  nativeSessionId: string;
+}
+
 export type HostSessionSyncBatchInput = {
   hostId: string;
   hostName?: string;
   deviceId?: string;
   syncedAt?: string;
+  pruneMissing?: boolean;
+  scannedHarnesses?: string[];
+  scannedHarnessesInvalid?: boolean;
+  keepSessions?: HostSessionKeepRef[];
   harnesses?: HostHarnessCapabilityInput[];
   sessions: HostSessionInput[];
 };
@@ -461,11 +471,81 @@ function sanitizeBatchHarnesses(raw: unknown): SanitizedHostHarnessCapability[] 
   return byId.size > 0 ? [...byId.values()] : undefined;
 }
 
+function sanitizeScannedHarnesses(raw: unknown): {
+  valid: boolean;
+  scannedHarnesses?: string[];
+} {
+  if (raw === undefined) {
+    return { valid: true };
+  }
+  if (!Array.isArray(raw) || raw.length > HOST_SESSION_MAX_HARNESSES) {
+    return { valid: false };
+  }
+  if (raw.length === 0) {
+    return { valid: true, scannedHarnesses: [] };
+  }
+  const normalized = new Set<string>();
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      return { valid: false };
+    }
+    const candidate = item.trim().toLowerCase();
+    if (!candidate || !/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(candidate)) {
+      return { valid: false };
+    }
+    normalized.add(candidate);
+  }
+  return { valid: true, scannedHarnesses: [...normalized] };
+}
+
+function sanitizeKeepSessions(raw: unknown): {
+  valid: boolean;
+  keepSessions?: HostSessionKeepRef[];
+} {
+  if (raw === undefined) {
+    return { valid: true };
+  }
+  if (!Array.isArray(raw) || raw.length > HOST_SESSION_MAX_KEEP_SESSIONS) {
+    return { valid: false };
+  }
+  if (raw.length === 0) {
+    return { valid: true, keepSessions: [] };
+  }
+  const seen = new Set<string>();
+  const normalized: HostSessionKeepRef[] = [];
+  for (const item of raw) {
+    if (!isObjectRecord(item)) {
+      return { valid: false };
+    }
+    if (typeof item.harnessId !== 'string' || typeof item.nativeSessionId !== 'string') {
+      return { valid: false };
+    }
+    const harnessId = item.harnessId.trim().toLowerCase();
+    const nativeSessionId = item.nativeSessionId.trim();
+    if (!harnessId || !/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(harnessId)) {
+      return { valid: false };
+    }
+    if (!nativeSessionId || nativeSessionId.length > 256) {
+      return { valid: false };
+    }
+    const dedupeKey = `${harnessId}\0${nativeSessionId}`;
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    normalized.push({ harnessId, nativeSessionId });
+  }
+  return { valid: true, keepSessions: normalized };
+}
+
 export function validateAndSanitizeBatch(raw: unknown): {
   hostId: string;
   hostName: string;
   deviceId: string;
   syncedAt: string;
+  pruneMissing?: boolean;
+  scannedHarnesses?: string[];
+  scannedHarnessesInvalid?: boolean;
+  keepSessions?: HostSessionKeepRef[];
+  keepSessionsInvalid?: boolean;
   harnesses?: SanitizedHostHarnessCapability[];
   sessions: Array<{
     harnessId: string;
@@ -604,12 +684,24 @@ export function validateAndSanitizeBatch(raw: unknown): {
     };
   });
 
+  const pruneMissing = raw.pruneMissing === true;
+  const scannedHarnessesResult = sanitizeScannedHarnesses(raw.scannedHarnesses);
+  const keepSessionsResult = sanitizeKeepSessions(raw.keepSessions);
   const harnesses = sanitizeBatchHarnesses(raw.harnesses);
   return {
     hostId,
     hostName,
     deviceId,
     syncedAt,
+    ...(pruneMissing ? { pruneMissing: true } : {}),
+    ...(scannedHarnessesResult.valid && scannedHarnessesResult.scannedHarnesses !== undefined
+      ? { scannedHarnesses: scannedHarnessesResult.scannedHarnesses }
+      : {}),
+    ...(!scannedHarnessesResult.valid ? { scannedHarnessesInvalid: true } : {}),
+    ...(keepSessionsResult.valid && keepSessionsResult.keepSessions !== undefined
+      ? { keepSessions: keepSessionsResult.keepSessions }
+      : {}),
+    ...(!keepSessionsResult.valid ? { keepSessionsInvalid: true } : {}),
     ...(harnesses ? { harnesses } : {}),
     sessions,
   };
