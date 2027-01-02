@@ -14,6 +14,11 @@ import {
   parseSpeechRequest,
   parseTranscriptionMultipart,
 } from '../ai-gateway/audio';
+import {
+  DEFAULT_DECISION_BODY_LIMIT_BYTES,
+  parseDecisionRequest,
+  serializeDecisionResponse,
+} from '../ai-gateway/decisions';
 import { LOCAL_EXECUTION_PROOF_HEADER } from '../ai-gateway/auth/LocalExecutionProof';
 import { readGatewayInvocationMetadata } from '../ai-gateway/InvocationMetadata';
 import {
@@ -85,6 +90,7 @@ export function registerAiGatewayRoutes(
   server.post('/v1/responses', (request, response) => handler.handleInference(request, response, 'responses'));
   server.post('/v1/messages', (request, response) => handler.handleInference(request, response, 'anthropic'));
   server.post('/v1/chat/completions', (request, response) => handler.handleInference(request, response, 'chatCompletions'));
+  server.post('/v1/decisions', (request, response) => handler.handleDecision(request, response));
   server.post('/v1/audio/transcriptions', (request, response) => handler.handleAudioTranscription(request, response));
   server.post('/v1/audio/speech', (request, response) => handler.handleAudioSpeech(request, response));
   server.get('/v1/models', (request, response) => handler.handleModels(request, response));
@@ -212,6 +218,49 @@ export class AiGatewayHandler {
       }
       this.sendGatewayError(response, error);
       this.logTaskGatewayFailure(correlationHash, response, protocol, startedAt, false, taskGatewayFailure(error));
+    } finally {
+      response.off('close', abort);
+    }
+  }
+
+  public async handleDecision(
+    request: AuthenticatedRequest,
+    response: ServerResponse,
+  ): Promise<void> {
+    const startedAt = Date.now();
+    const bodyResult = await readBoundedJsonBody(request, { limitBytes: Math.min(this.jsonBodyLimitBytes, DEFAULT_DECISION_BODY_LIMIT_BYTES) });
+    if (!bodyResult.ok) {
+      this.sendGatewayError(response, new GatewayProtocolError(bodyResult.error, {
+        code: 'invalid_request',
+        status: bodyResult.status,
+      }));
+      return;
+    }
+
+    const controller = new AbortController();
+    const abort = (): void => controller.abort();
+    response.once('close', abort);
+
+    try {
+      const decisionRequest = parseDecisionRequest(bodyResult.value);
+      const invocationMetadata = readGatewayInvocationMetadata(request.headers, request.rawHeaders);
+      const routing = parseTieredRoutingHeaders(request.headers, request.rawHeaders);
+      const result = await this.service.executeDecision({
+        auth: request.auth!,
+        request: decisionRequest,
+        signal: controller.signal,
+        invocationMetadata,
+        ...(routing ? { routing } : {}),
+      });
+      sendJson(response, 200, serializeDecisionResponse(result));
+      this.logger.info(
+        `AI Gateway decision model=${result.model} questions=${decisionRequest.questions.length} outcome=completed inputTokens=${result.usage.input_tokens} durationMs=${Date.now() - startedAt}${routing ? ` routingPolicy=${routing.policy}` : ''}`,
+      );
+    } catch (error) {
+      if (controller.signal.aborted || response.destroyed) {
+        return;
+      }
+      this.sendGatewayError(response, error);
     } finally {
       response.off('close', abort);
     }

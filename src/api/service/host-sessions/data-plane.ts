@@ -1,8 +1,12 @@
 import { randomBytes } from 'node:crypto';
 import {
   createDefaultContinuationRegistry,
+  sanitizeMessageActivities,
+  validateModelName,
   type ContinueMode,
   type HostHarnessContinuationRegistry,
+  type HostHarnessMessageActivity,
+  type HostHarnessModelOption,
 } from '@undefineds.co/xpod-client';
 import { isSolidAuth } from '../../auth/AuthContext';
 import {
@@ -14,6 +18,7 @@ import {
   deriveHostSessionCatalogKey,
   type HostSessionCatalogEntry,
   type HostSessionCatalogFilter,
+  type HostSessionCatalogHarnessEntry,
   type HostSessionCatalogStore,
 } from './catalog';
 import {
@@ -28,6 +33,7 @@ export interface HostSessionMessagePageItem {
   content: string;
   createdAt: string;
   senderName?: string;
+  activities?: HostHarnessMessageActivity[];
 }
 
 export interface HostSessionReadMessagesResult {
@@ -47,6 +53,7 @@ export interface HostSessionHarnessCapability {
   harnessId: string;
   harnessName: string;
   supportsCreate: boolean;
+  models?: HostHarnessModelOption[];
 }
 
 export interface HostSessionDataPlaneOptions {
@@ -150,6 +157,36 @@ export class HostSessionDataPlane {
     }));
   }
 
+  private mergeHarnessCapabilities(
+    discovered: readonly HostSessionCatalogHarnessEntry[],
+  ): HostSessionHarnessCapability[] {
+    const base = this.listHarnesses();
+    const modelsByHarness = new Map<string, HostHarnessModelOption[]>();
+    const seenByHarness = new Map<string, Set<string>>();
+
+    for (const entry of discovered) {
+      if (!entry.models || entry.models.length === 0) continue;
+      let list = modelsByHarness.get(entry.harnessId);
+      let seen = seenByHarness.get(entry.harnessId);
+      if (!list || !seen) {
+        list = [];
+        seen = new Set();
+        modelsByHarness.set(entry.harnessId, list);
+        seenByHarness.set(entry.harnessId, seen);
+      }
+      for (const model of entry.models) {
+        if (seen.has(model.id)) continue;
+        seen.add(model.id);
+        list.push({ id: model.id, name: model.name });
+      }
+    }
+
+    return base.map((item) => {
+      const models = modelsByHarness.get(item.harnessId);
+      return models && models.length > 0 ? { ...item, models } : item;
+    });
+  }
+
   private async isDeviceOwnedBy(ownerWebId: string, deviceId: string): Promise<boolean> {
     if (this.ownedDeviceIds) {
       const owned = await this.ownedDeviceIds(ownerWebId);
@@ -209,6 +246,18 @@ export class HostSessionDataPlane {
     });
 
     await this.catalog.upsertBatch(ownerWebId, entries);
+    if (batch.harnesses && batch.harnesses.length > 0 && this.catalog.upsertHarnesses) {
+      await this.catalog.upsertHarnesses(
+        ownerWebId,
+        batch.deviceId,
+        batch.harnesses.map((harness) => ({
+          ...harness,
+          ownerWebId,
+          deviceId: batch.deviceId,
+          syncedAt,
+        })),
+      );
+    }
     return {
       syncedCount: entries.length,
       storage: 'catalog',
@@ -232,11 +281,14 @@ export class HostSessionDataPlane {
     sessions: Array<HostSessionCatalogEntry & { deviceOnline: boolean }>;
   }> {
     const { ownerWebId, podUrl } = requireOwner(context);
-    const entries = await this.catalog.list(ownerWebId, filter);
+    const [entries, discoveredHarnesses] = await Promise.all([
+      this.catalog.list(ownerWebId, filter),
+      this.catalog.listHarnesses ? this.catalog.listHarnesses(ownerWebId, filter?.device) : Promise.resolve([]),
+    ]);
     return {
       podUrl,
       storage: 'catalog',
-      harnesses: this.listHarnesses(),
+      harnesses: this.mergeHarnessCapabilities(discoveredHarnesses),
       sessions: entries.map((entry) => ({
         ...entry,
         deviceOnline: this.router.isDeviceOnline(entry.deviceId),
@@ -295,7 +347,15 @@ export class HostSessionDataPlane {
         { timeoutMs: this.defaultReadTimeoutMs },
       );
 
-      const messages = Array.isArray(routed.result.messages) ? routed.result.messages : [];
+      const rawMessages = Array.isArray(routed.result.messages) ? routed.result.messages : [];
+      const messages: HostSessionMessagePageItem[] = rawMessages.map((msg) => {
+        const { activities: rawActivities, ...rest } = msg;
+        const activities = sanitizeMessageActivities(rawActivities);
+        return {
+          ...rest,
+          ...(activities ? { activities } : {}),
+        };
+      });
       const result: HostSessionReadMessagesResult = {
         sessionKey: entry.sessionKey,
         harnessId: entry.harnessId,
@@ -351,6 +411,18 @@ export class HostSessionDataPlane {
       throw Object.assign(new Error('prompt must be a non-empty string'), { statusCode: 400 });
     }
     const mode = parseContinueMode(input.mode);
+    let model: string | undefined;
+    try {
+      model = validateModelName(input.model as string | undefined);
+    } catch (error) {
+      return {
+        statusCode: 400,
+        payload: {
+          error: 'invalid_request',
+          message: error instanceof Error ? error.message : 'Invalid model',
+        },
+      };
+    }
     const waitMs = typeof input.waitMs === 'number' && Number.isFinite(input.waitMs) && input.waitMs >= 0
       ? Math.floor(input.waitMs)
       : this.defaultContinueTimeoutMs;
@@ -387,6 +459,21 @@ export class HostSessionDataPlane {
           capabilities: actionCapabilities,
           sessionKey: entry.sessionKey,
           nativeSessionId: entry.nativeSessionId,
+        },
+      };
+    }
+
+    if (mode === 'resume' && adapter?.requiresExternalOwnerCheckOnResume === true && (!entry.resumable || !adapterCaps.resumable)) {
+      return {
+        statusCode: 409,
+        payload: {
+          error: 'session_busy',
+          sessionStatus: 'active',
+          suggestion: 'fork_or_wait',
+          capabilities: { ...actionCapabilities, canTakeover: false },
+          sessionKey: entry.sessionKey,
+          nativeSessionId: entry.nativeSessionId,
+          message: '该会话由外部进程或 Remote Control 托管，无法原地续聊，请使用 FORK 模式基于当前上下文新开分支继续。',
         },
       };
     }
@@ -430,6 +517,7 @@ export class HostSessionDataPlane {
           ...(entry.executorId ? { executorId: entry.executorId } : {}),
           ...(entry.cwd ? { cwd: entry.cwd } : {}),
           ...(entry.sourcePath ? { sourcePath: entry.sourcePath } : {}),
+          ...(model ? { model } : {}),
           mode,
           prompt: sanitizeHostSessionText(prompt, 4_000),
         },
@@ -598,14 +686,25 @@ export class HostSessionDataPlane {
         payload: { error: 'invalid_request', message: 'harnessId must be a non-empty string' },
       };
     }
-    const rawCwd = typeof input.cwd === 'string' ? input.cwd : '';
-    if (!rawCwd || CONTROL_CHAR_RE.test(rawCwd) || !isValidAbsoluteCwd(rawCwd.trim())) {
-      return {
-        statusCode: 400,
-        payload: { error: 'invalid_request', message: 'cwd must be a non-empty absolute directory path without control characters' },
-      };
+    let cwd: string | undefined;
+    if (input.cwd !== undefined) {
+      if (typeof input.cwd !== 'string' || CONTROL_CHAR_RE.test(input.cwd)) {
+        return {
+          statusCode: 400,
+          payload: { error: 'invalid_request', message: 'cwd must be a non-empty absolute directory path without control characters' },
+        };
+      }
+      const trimmedCwd = input.cwd.trim();
+      if (trimmedCwd) {
+        if (!isValidAbsoluteCwd(trimmedCwd)) {
+          return {
+            statusCode: 400,
+            payload: { error: 'invalid_request', message: 'cwd must be a non-empty absolute directory path without control characters' },
+          };
+        }
+        cwd = trimmedCwd;
+      }
     }
-    const cwd = rawCwd.trim();
     const prompt = typeof input.prompt === 'string' ? input.prompt.trim() : '';
     if (!prompt) {
       return {
@@ -613,7 +712,18 @@ export class HostSessionDataPlane {
         payload: { error: 'invalid_request', message: 'prompt must be a non-empty string' },
       };
     }
-    const model = typeof input.model === 'string' && input.model.trim() ? input.model.trim() : undefined;
+    let model: string | undefined;
+    try {
+      model = validateModelName(input.model as string | undefined);
+    } catch (error) {
+      return {
+        statusCode: 400,
+        payload: {
+          error: 'invalid_request',
+          message: error instanceof Error ? error.message : 'Invalid model',
+        },
+      };
+    }
     const waitMs = typeof input.waitMs === 'number' && Number.isFinite(input.waitMs) && input.waitMs >= 0
       ? Math.floor(input.waitMs)
       : this.defaultContinueTimeoutMs;
@@ -660,7 +770,7 @@ export class HostSessionDataPlane {
           nativeSessionId: pendingKey,
           deviceId,
           hostId: existingDevice?.hostId ?? deviceId,
-          cwd,
+          ...(cwd ? { cwd } : {}),
           prompt: sanitizeHostSessionText(prompt, 4_000),
           ...(model ? { model } : {}),
         },
@@ -680,7 +790,7 @@ export class HostSessionDataPlane {
             deviceId,
             harnessId,
             harnessName,
-            cwd,
+            ...(cwd ? { cwd } : {}),
             transportId: routed.transportId,
           },
         };
@@ -712,7 +822,7 @@ export class HostSessionDataPlane {
           deviceId,
           hostId: existingDevice?.hostId ?? deviceId,
           hostName: existingDevice?.hostName ?? deviceId,
-          cwd: resolvedCwd,
+          ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
           ...(resolvedModel ? { model: resolvedModel } : {}),
           ...(existingDevice?.directUrl ? { directUrl: existingDevice.directUrl } : {}),
           status: 'completed',
@@ -741,7 +851,7 @@ export class HostSessionDataPlane {
           harnessName,
           ...(rawNativeId ? { nativeSessionId: rawNativeId } : {}),
           deviceId,
-          cwd: resolvedCwd,
+          ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
           replyText,
           ...(resolvedModel ? { model: resolvedModel } : {}),
           transportId: routed.transportId,

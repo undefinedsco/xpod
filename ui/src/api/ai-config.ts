@@ -4,7 +4,8 @@ export type AiConfigModelAssignment =
   | 'readerModel'
   | 'embeddingModel'
   | 'indexerModel'
-  | 'rerankerModel';
+  | 'rerankerModel'
+  | 'decisionModel';
 
 export interface AiConfigPolicy {
   schemaVersion: '1.0';
@@ -91,14 +92,23 @@ export async function testAiConfigModel(
   authenticatedFetch: typeof fetch,
   model: { id: string; capabilities: string[] },
 ): Promise<void> {
-  const embedding = model.capabilities.some((capability) => capability.toLowerCase() === 'embedding');
-  const response = await authenticatedFetch(currentOriginApiUrl(embedding ? '/v1/embeddings' : '/v1/chat/completions'), {
+  const decision = model.capabilities.some((capability) => capability.toLowerCase() === 'decision');
+  const embedding = !decision && model.capabilities.some((capability) => capability.toLowerCase() === 'embedding');
+  const path = decision ? '/v1/decisions' : embedding ? '/v1/embeddings' : '/v1/chat/completions';
+  const body = decision
+    ? {
+        model: model.id,
+        input: 'xpod readiness probe',
+        questions: [{ name: 'ready', type: 'predicate', instructions: 'Is this readiness probe valid?' }],
+      }
+    : embedding
+      ? { model: model.id, input: 'xpod readiness probe' }
+      : { model: model.id, messages: [{ role: 'user', content: 'Reply OK.' }], max_tokens: 1, stream: false };
+  const response = await authenticatedFetch(currentOriginApiUrl(path), {
     method: 'POST',
     credentials: 'include',
     headers: { accept: 'application/json', 'content-type': 'application/json' },
-    body: JSON.stringify(embedding
-      ? { model: model.id, input: 'xpod readiness probe' }
-      : { model: model.id, messages: [{ role: 'user', content: 'Reply OK.' }], max_tokens: 1, stream: false }),
+    body: JSON.stringify(body),
   });
   if (!response.ok) {
     const payload = await response.json().catch(() => undefined) as { error?: string | { message?: string } } | undefined;
@@ -109,16 +119,24 @@ export async function testAiConfigModel(
     error?: unknown;
     choices?: Array<{ message?: { content?: unknown } } | null>;
     data?: Array<{ embedding?: unknown } | null>;
+    answers?: Array<{ probability?: unknown } | null>;
   } | null | undefined;
-  const valid = embedding
-    ? Array.isArray(result?.data) && result.data.some(item =>
-      Array.isArray(item?.embedding) && item.embedding.length > 0 && item.embedding.every(Number.isFinite))
-    : Array.isArray(result?.choices) && result.choices.some(item => {
-      const content = item?.message?.content;
-      return typeof content === 'string' && content.trim().length > 0;
-    });
+  const valid = decision
+    ? Array.isArray(result?.answers) && result.answers.some(item =>
+      typeof item?.probability === 'number' && Number.isFinite(item.probability))
+    : embedding
+      ? Array.isArray(result?.data) && result.data.some(item =>
+        Array.isArray(item?.embedding) && item.embedding.length > 0 && item.embedding.every(Number.isFinite))
+      : Array.isArray(result?.choices) && result.choices.some(item => {
+        const content = item?.message?.content;
+        return typeof content === 'string' && content.trim().length > 0;
+      });
   if (!valid || result?.error) {
-    throw new Error(embedding ? 'Model probe returned no valid embedding' : 'Model probe returned no chat content');
+    throw new Error(decision
+      ? 'Model probe returned no valid decision answer'
+      : embedding
+        ? 'Model probe returned no valid embedding'
+        : 'Model probe returned no chat content');
   }
 }
 

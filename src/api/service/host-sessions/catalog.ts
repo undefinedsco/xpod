@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
 import {
+  sanitizeHarnessModelOptions,
+  type HostHarnessModelOption,
+} from '@undefineds.co/xpod-client';
+import {
+  HOST_SESSION_MAX_HARNESSES,
+  HOST_SESSION_MAX_MODELS_PER_HARNESS,
   hostHarnessThreadLocalId,
   type HostSessionStatus,
 } from '../HostSessionSyncService';
@@ -8,6 +14,7 @@ import { validateDirectHttpUrl } from './transport';
 export const DEFAULT_CATALOG_TTL_SECONDS = 7 * 24 * 60 * 60;
 export const DEFAULT_CATALOG_MAX_PER_OWNER = 1_000;
 export const DEFAULT_CATALOG_MAX_TOTAL = 10_000;
+export const DEFAULT_CATALOG_MAX_HARNESS_DEVICES_PER_OWNER = 64;
 
 /**
  * Metadata-only host harness session catalog entry.
@@ -59,10 +66,22 @@ export interface HostSessionCatalogFilter {
   limit?: number;
 }
 
+export interface HostSessionCatalogHarnessEntry {
+  ownerWebId: string;
+  deviceId: string;
+  harnessId: string;
+  harnessName: string;
+  supportsCreate: boolean;
+  models?: HostHarnessModelOption[];
+  syncedAt: string;
+}
+
 export interface HostSessionCatalogStore {
   upsertBatch(ownerWebId: string, entries: readonly HostSessionCatalogEntry[]): Promise<void>;
   list(ownerWebId: string, filter?: HostSessionCatalogFilter): Promise<HostSessionCatalogEntry[]>;
   get(ownerWebId: string, sessionKey: string): Promise<HostSessionCatalogEntry | undefined>;
+  upsertHarnesses?(ownerWebId: string, deviceId: string, entries: readonly HostSessionCatalogHarnessEntry[]): Promise<void>;
+  listHarnesses?(ownerWebId: string, deviceId?: string): Promise<HostSessionCatalogHarnessEntry[]>;
 }
 
 export function deriveHostSessionCatalogKey(
@@ -118,8 +137,32 @@ export interface InMemoryHostSessionCatalogStoreOptions {
   now?: () => number;
 }
 
+function sanitizeHarnessEntry(
+  raw: HostSessionCatalogHarnessEntry,
+  ownerWebId: string,
+  deviceId: string,
+): HostSessionCatalogHarnessEntry {
+  const models = Array.isArray(raw.models)
+    ? sanitizeHarnessModelOptions(raw.models.slice(0, HOST_SESSION_MAX_MODELS_PER_HARNESS))
+    : [];
+  return {
+    ownerWebId,
+    deviceId,
+    harnessId: raw.harnessId.trim().toLowerCase().slice(0, 64),
+    harnessName: (raw.harnessName || raw.harnessId).trim().slice(0, 80),
+    supportsCreate: raw.supportsCreate === true,
+    ...(models.length > 0 ? { models } : {}),
+    syncedAt: raw.syncedAt,
+  };
+}
+
 interface StoredInMemoryEntry {
   entry: HostSessionCatalogEntry;
+  expiresAtMs: number;
+}
+
+interface StoredInMemoryHarnessEntry {
+  entry: HostSessionCatalogHarnessEntry;
   expiresAtMs: number;
 }
 
@@ -127,13 +170,16 @@ export class InMemoryHostSessionCatalogStore implements HostSessionCatalogStore 
   private readonly ttlMs: number;
   private readonly maxPerOwner: number;
   private readonly maxTotal: number;
+  private readonly maxHarnessesPerOwner: number;
   private readonly now: () => number;
   private readonly byOwner = new Map<string, Map<string, StoredInMemoryEntry>>();
+  private readonly harnessesByOwner = new Map<string, Map<string, StoredInMemoryHarnessEntry>>();
 
   public constructor(options: InMemoryHostSessionCatalogStoreOptions = {}) {
     this.ttlMs = Math.max(1_000, options.ttlMs ?? DEFAULT_CATALOG_TTL_SECONDS * 1_000);
     this.maxPerOwner = Math.max(1, options.maxPerOwner ?? DEFAULT_CATALOG_MAX_PER_OWNER);
     this.maxTotal = Math.max(this.maxPerOwner, options.maxTotal ?? DEFAULT_CATALOG_MAX_TOTAL);
+    this.maxHarnessesPerOwner = DEFAULT_CATALOG_MAX_HARNESS_DEVICES_PER_OWNER * HOST_SESSION_MAX_HARNESSES;
     this.now = options.now ?? (() => Date.now());
   }
 
@@ -176,6 +222,62 @@ export class InMemoryHostSessionCatalogStore implements HostSessionCatalogStore 
     return row ? { ...row.entry } : undefined;
   }
 
+  public async upsertHarnesses(
+    ownerWebId: string,
+    deviceId: string,
+    entries: readonly HostSessionCatalogHarnessEntry[],
+  ): Promise<void> {
+    const cleanDeviceId = deviceId.trim();
+    if (!cleanDeviceId || entries.length === 0) return;
+    this.pruneExpired();
+    const expiresAtMs = this.now() + this.ttlMs;
+
+    let ownerMap = this.harnessesByOwner.get(ownerWebId);
+    if (!ownerMap) {
+      ownerMap = new Map();
+      this.harnessesByOwner.set(ownerWebId, ownerMap);
+    }
+
+    for (const raw of entries.slice(0, HOST_SESSION_MAX_HARNESSES)) {
+      const clean = sanitizeHarnessEntry(raw, ownerWebId, cleanDeviceId);
+      if (!clean.harnessId) continue;
+      ownerMap.set(`${cleanDeviceId}\0${clean.harnessId}`, { entry: clean, expiresAtMs });
+    }
+
+    while (ownerMap.size > this.maxHarnessesPerOwner) {
+      let oldestKey: string | undefined;
+      let oldestTs = Infinity;
+      for (const [key, row] of ownerMap.entries()) {
+        const ts = Date.parse(row.entry.syncedAt) || 0;
+        if (ts < oldestTs) {
+          oldestTs = ts;
+          oldestKey = key;
+        }
+      }
+      if (!oldestKey) break;
+      ownerMap.delete(oldestKey);
+    }
+  }
+
+  public async listHarnesses(
+    ownerWebId: string,
+    deviceId?: string,
+  ): Promise<HostSessionCatalogHarnessEntry[]> {
+    this.pruneExpired();
+    const ownerMap = this.harnessesByOwner.get(ownerWebId);
+    if (!ownerMap) return [];
+    const targetDevice = deviceId?.trim();
+    const results: HostSessionCatalogHarnessEntry[] = [];
+    for (const row of ownerMap.values()) {
+      if (targetDevice && row.entry.deviceId !== targetDevice) continue;
+      results.push({
+        ...row.entry,
+        ...(row.entry.models ? { models: row.entry.models.map((m) => ({ ...m })) } : {}),
+      });
+    }
+    return results.sort((a, b) => (Date.parse(b.syncedAt) || 0) - (Date.parse(a.syncedAt) || 0));
+  }
+
   private pruneExpired(): void {
     const nowMs = this.now();
     for (const [owner, ownerMap] of this.byOwner.entries()) {
@@ -186,6 +288,16 @@ export class InMemoryHostSessionCatalogStore implements HostSessionCatalogStore 
       }
       if (ownerMap.size === 0) {
         this.byOwner.delete(owner);
+      }
+    }
+    for (const [owner, ownerMap] of this.harnessesByOwner.entries()) {
+      for (const [key, row] of ownerMap.entries()) {
+        if (row.expiresAtMs <= nowMs) {
+          ownerMap.delete(key);
+        }
+      }
+      if (ownerMap.size === 0) {
+        this.harnessesByOwner.delete(owner);
       }
     }
   }
@@ -260,6 +372,11 @@ export function redisCatalogKey(ownerWebId: string, keyPrefix = 'xpod:host-sessi
   return `${keyPrefix}${hash}`;
 }
 
+export function redisCatalogHarnessesKey(ownerWebId: string, keyPrefix = 'xpod:host-sessions:catalog:'): string {
+  const hash = createHash('sha256').update(ownerWebId).digest('hex').slice(0, 32);
+  return `${keyPrefix}harnesses:${hash}`;
+}
+
 export class RedisHostSessionCatalogStore implements HostSessionCatalogStore {
   private readonly client: HostSessionCatalogRedisClient;
   private readonly keyPrefix: string;
@@ -319,5 +436,46 @@ export class RedisHostSessionCatalogStore implements HostSessionCatalogStore {
     } catch {
       return undefined;
     }
+  }
+
+  public async upsertHarnesses(
+    ownerWebId: string,
+    deviceId: string,
+    entries: readonly HostSessionCatalogHarnessEntry[],
+  ): Promise<void> {
+    const cleanDeviceId = deviceId.trim();
+    if (!cleanDeviceId || entries.length === 0) return;
+    const key = redisCatalogHarnessesKey(ownerWebId, this.keyPrefix);
+    const values: Record<string, string> = {};
+    for (const raw of entries.slice(0, HOST_SESSION_MAX_HARNESSES)) {
+      const clean = sanitizeHarnessEntry(raw, ownerWebId, cleanDeviceId);
+      if (!clean.harnessId) continue;
+      values[`${cleanDeviceId}\0${clean.harnessId}`] = JSON.stringify(clean);
+    }
+    if (Object.keys(values).length === 0) return;
+    await this.client.hset(key, values);
+    await this.client.expire(key, this.ttlSeconds);
+  }
+
+  public async listHarnesses(
+    ownerWebId: string,
+    deviceId?: string,
+  ): Promise<HostSessionCatalogHarnessEntry[]> {
+    const key = redisCatalogHarnessesKey(ownerWebId, this.keyPrefix);
+    const rawMap = await this.client.hgetall(key);
+    const targetDevice = deviceId?.trim();
+    const results: HostSessionCatalogHarnessEntry[] = [];
+    for (const raw of Object.values(rawMap)) {
+      try {
+        const parsed = JSON.parse(raw) as HostSessionCatalogHarnessEntry;
+        if (parsed && parsed.ownerWebId === ownerWebId && typeof parsed.deviceId === 'string' && typeof parsed.harnessId === 'string') {
+          if (targetDevice && parsed.deviceId !== targetDevice) continue;
+          results.push(sanitizeHarnessEntry(parsed, ownerWebId, parsed.deviceId));
+        }
+      } catch {
+        // Skip corrupt harness metadata entries cleanly.
+      }
+    }
+    return results.sort((a, b) => (Date.parse(b.syncedAt) || 0) - (Date.parse(a.syncedAt) || 0));
   }
 }

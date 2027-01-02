@@ -229,6 +229,7 @@ function modelCapabilitiesFromWire(value: Record<string, unknown>): string[] | u
   // Catalog-provided embedding models carry the capability as an object flag, the
   // same way the AI Config embedding assignment reads them.
   if (value.capabilities.embedding === true) capabilities.push('embedding')
+  if (value.capabilities.decision === true) capabilities.push('decision')
   return capabilities.length > 0 ? capabilities : undefined
 }
 

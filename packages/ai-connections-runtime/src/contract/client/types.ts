@@ -190,7 +190,7 @@ export interface AiBuiltinProviderSummary {
  * embedding model stays selectable for embedding instead of being stored as an
  * ordinary chat model.
  */
-export type DiscoveredProviderModelType = 'chat' | 'embedding'
+export type DiscoveredProviderModelType = 'chat' | 'embedding' | 'decision'
 
 export interface DiscoveredProviderModel {
   id: string

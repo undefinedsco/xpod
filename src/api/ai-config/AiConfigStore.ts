@@ -261,6 +261,7 @@ const modelKeys: AiConfigModelAssignment[] = [
   'embeddingModel',
   'indexerModel',
   'rerankerModel',
+  'decisionModel',
 ];
 
 async function createAiConfigDb(input: {

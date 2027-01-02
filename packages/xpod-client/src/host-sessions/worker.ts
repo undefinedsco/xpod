@@ -13,6 +13,7 @@ import {
 } from './continue.js';
 import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
+import { sanitizeMessageActivities } from './scanners/activity-utils.js';
 import type { HostHarnessSessionMessage } from './types.js';
 import { HostDirectHttpServer } from './direct-http-server.js';
 import {
@@ -121,6 +122,7 @@ export interface HostSessionContinueWorkerOptions {
   queue?: PerSessionContinuationQueue;
   scannerRegistry?: HostHarnessScannerRegistry;
   homeDir?: string;
+  cwd?: string;
   allowedSessionRoots?: readonly string[];
   runner?: ContinueCommandRunner;
   timeoutMs?: number;
@@ -277,13 +279,17 @@ export async function executeReadMessagesJob(
     }
   }
 
-  const slice = all.slice(startIndex, startIndex + limit).map((msg) => ({
-    key: msg.key,
-    role: msg.role,
-    content: redactSecrets(msg.content),
-    createdAt: msg.createdAt,
-    ...(msg.senderName ? { senderName: redactSecrets(msg.senderName) } : {}),
-  }));
+  const slice = all.slice(startIndex, startIndex + limit).map((msg) => {
+    const activities = sanitizeMessageActivities(msg.activities);
+    return {
+      key: msg.key,
+      role: msg.role,
+      content: redactSecrets(msg.content),
+      createdAt: msg.createdAt,
+      ...(msg.senderName ? { senderName: redactSecrets(msg.senderName) } : {}),
+      ...(activities ? { activities } : {}),
+    };
+  });
   const hasMore = startIndex + limit < all.length;
   const nextCursor = hasMore && slice.length > 0 ? slice[slice.length - 1]!.key : null;
   return { messages: slice, nextCursor, hasMore };
@@ -450,7 +456,7 @@ export async function runHostSessionContinueWorkerLoop(
     });
 
     let outcome:
-      | { ok: true; replyText: string; newNativeSessionId?: string; model?: string; queued?: boolean; queuedMessageId?: string }
+      | { ok: true; replyText: string; cwd?: string; newNativeSessionId?: string; model?: string; queued?: boolean; queuedMessageId?: string }
       | { ok: true; messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
       | { ok: true; answer: WebRtcSessionDescriptionPayload }
       | {
@@ -482,7 +488,8 @@ export async function runHostSessionContinueWorkerLoop(
         const execResult = await executeCreateSession({
           harnessId: req.harnessId,
           prompt: req.prompt ?? '',
-          cwd: req.cwd ?? '',
+          ...(req.cwd !== undefined ? { cwd: req.cwd } : {}),
+          defaultCwd: options.cwd ?? process.cwd(),
           ...(req.model !== undefined ? { model: req.model } : {}),
           timeoutMs: options.timeoutMs,
           registry,
@@ -492,6 +499,7 @@ export async function runHostSessionContinueWorkerLoop(
           outcome = {
             ok: true,
             replyText: redactSecrets(execResult.replyText),
+            cwd: execResult.cwd,
             ...(execResult.newNativeSessionId ? { newNativeSessionId: execResult.newNativeSessionId } : {}),
             ...(execResult.model ? { model: execResult.model } : {}),
           };
@@ -534,6 +542,7 @@ export async function runHostSessionContinueWorkerLoop(
           nativeSessionId: req.nativeSessionId,
           prompt: req.prompt ?? '',
           mode,
+          ...(typeof req.model === 'string' ? { model: req.model } : {}),
           sourcePath: req.sourcePath,
           cwd: req.cwd,
           handoffContext: req.handoffContext,

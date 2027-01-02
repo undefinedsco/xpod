@@ -10,7 +10,7 @@ export function podCapabilityNames(capabilities: string[]): string[] {
   });
 }
 export function podModelsForAssignment(models: AiConfigModelOption[], assignment: AiConfigModelAssignment): AiConfigModelOption[] {
-  const capability = { chatModel: 'chat', ocrModel: 'vision', readerModel: 'document_understanding', embeddingModel: 'embedding', indexerModel: 'indexing', rerankerModel: 'reranking' }[assignment];
+  const capability = { chatModel: 'chat', ocrModel: 'vision', readerModel: 'document_understanding', embeddingModel: 'embedding', indexerModel: 'indexing', rerankerModel: 'reranking', decisionModel: 'decision' }[assignment];
   return models.filter(model => podCapabilityNames(model.capabilities).includes(capability));
 }
 

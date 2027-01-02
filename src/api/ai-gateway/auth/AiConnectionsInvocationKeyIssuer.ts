@@ -14,6 +14,7 @@ import { normalizeVerifiedPodRoot } from '../pod/PodBaseUrlResolver';
 import { LOCAL_EXECUTION_PROOF_SCOPE, type LocalExecutionGrant, type LocalExecutionProofInput } from './LocalExecutionProof';
 
 const WORKER_INVOCATION_SCOPES = ['models:read', 'inference:write'];
+const AUDIO_INVOCATION_SCOPES = ['inference:write'];
 const SUPERAGENT_INVOCATION_SCOPES = ['models:read', 'inference:write', 'sparql:read', 'orchestrate:tasks'];
 
 // ACP can remain in an interactive authentication wait for five minutes.
@@ -153,6 +154,16 @@ export class AiConnectionsInvocationKeyIssuer {
     return this.issueScoped(auth, ['client-config:read', 'client-config:write']);
   }
 
+  /**
+   * Issues a stateless short-lived audio-only invocation token (`scopes: ['inference:write']`)
+   * for native voice bridges (`POST /v1/audio/transcriptions` and `POST /v1/audio/speech`).
+   * Only an interactive Solid DPoP caller may mint one; existing invocation tokens are rejected.
+   */
+  public async issueAudioInvocation(context: StoreContext): Promise<AIConnectionInvocationConfig> {
+    const auth = requireInteractiveSolidAuth(context.auth as AuthContext | undefined, context);
+    return this.issueScoped(auth, AUDIO_INVOCATION_SCOPES);
+  }
+
   private async resolveOwnerModel(auth: SolidAuthContext): Promise<string | undefined> {
     if (!this.resolveModel) {
       return undefined;
@@ -284,6 +295,8 @@ function requireInteractiveSolidAuth(auth: AuthContext | undefined, context: Sto
     || typeof auth.webId !== 'string'
     || auth.webId.trim().length === 0
     || auth.viaApiKey === true
+    || auth.viaGatewayApiKey === true
+    || auth.internalInvocation === true
     || auth.taskCredential !== undefined
     || auth.actor !== undefined
     || context.taskCredential !== undefined

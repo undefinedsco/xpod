@@ -130,14 +130,17 @@ export class GatewayApiKeyAuthenticator implements Authenticator {
       || (this.invocationTokenIssuer && claims.issuer !== this.invocationTokenIssuer)
       || claims.issuedAt.getTime() > now + this.maxClockSkewMs
       || claims.expiresAt.getTime() <= now
-      || !hasRequiredScopes(claims.scopes, this.requiredScopes)
     ) {
       return false;
     }
     if (claims.taskCredential !== undefined || claims.actor !== undefined) {
-      return isAllowedTaskInvocationRequest(claims, request);
+      return hasRequiredScopes(claims.scopes, this.requiredScopes)
+        && isAllowedTaskInvocationRequest(claims, request);
     }
-    return true;
+    if (isAudioOnlyInvocationScopes(claims.scopes)) {
+      return isAllowedAudioInvocationRequest(request);
+    }
+    return hasRequiredScopes(claims.scopes, this.requiredScopes);
   }
 
   private readBearer(request: IncomingMessage): string | undefined {
@@ -193,7 +196,11 @@ function isAllowedTaskInvocationRequest(claims: InvocationTokenClaims, request: 
   return true;
 }
 
-function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocationPermission | undefined {
+function isAudioOnlyInvocationScopes(scopes: readonly string[]): boolean {
+  return scopes.length === 1 && scopes[0] === 'inference:write';
+}
+
+function parseStrictRequestPathname(request: IncomingMessage): { method: string; pathname: string } | undefined {
   if (typeof request.url !== 'string' || !request.url.startsWith('/') || request.url.startsWith('//')) {
     return undefined;
   }
@@ -201,17 +208,32 @@ function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocat
     return undefined;
   }
   const method = request.method.toUpperCase();
-  let pathname: string;
   try {
     const parsed = new URL(request.url, 'http://localhost');
     const rawPath = request.url.split('?', 1)[0];
     if (parsed.hash || parsed.pathname !== rawPath) {
       return undefined;
     }
-    pathname = parsed.pathname;
+    return { method, pathname: parsed.pathname };
   } catch {
     return undefined;
   }
+}
+
+function isAllowedAudioInvocationRequest(request: IncomingMessage): boolean {
+  const parsed = parseStrictRequestPathname(request);
+  if (!parsed || parsed.method !== 'POST') {
+    return false;
+  }
+  return parsed.pathname === '/v1/audio/transcriptions' || parsed.pathname === '/v1/audio/speech';
+}
+
+function requiredTaskInvocationPermission(request: IncomingMessage): TaskInvocationPermission | undefined {
+  const parsed = parseStrictRequestPathname(request);
+  if (!parsed) {
+    return undefined;
+  }
+  const { method, pathname } = parsed;
   if (method === 'GET' && pathname === '/v1/models') {
     return { scope: 'models:read' };
   }

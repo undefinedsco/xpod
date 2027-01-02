@@ -13,12 +13,23 @@ function contentText(value: unknown): string | undefined {
 }
 function stopped(reason: unknown): boolean { return reason === 'stop' || reason === 'end_turn'; }
 
-export function chatCompletionBodyMatches(body: unknown, marker: string): boolean {
+/** Why an answer was not accepted. Fixed words only, so it may be published. */
+export type ChatMismatch = 'error-body' | 'unfinished' | 'no-answer' | 'extra-words' | 'other-answer';
+
+export function chatCompletionMismatch(body: unknown, marker: string): ChatMismatch | undefined {
   const value = object(body);
   const choices = value?.choices;
-  if (value?.error || !Array.isArray(choices) || choices.length !== 1) return false;
+  if (value?.error || !Array.isArray(choices) || choices.length !== 1) return 'error-body';
   const choice = object(choices[0]);
-  return choice?.finish_reason === 'stop' && contentText(object(choice.message)?.content)?.trim() === marker;
+  if (choice?.finish_reason !== 'stop') return 'unfinished';
+  const answer = contentText(object(choice.message)?.content)?.trim();
+  if (answer === marker) return undefined;
+  if (!answer) return 'no-answer';
+  return answer.includes(marker) ? 'extra-words' : 'other-answer';
+}
+
+export function chatCompletionBodyMatches(body: unknown, marker: string): boolean {
+  return chatCompletionMismatch(body, marker) === undefined;
 }
 
 /** Reasoning, HTTP success and a partial marker cannot establish an answer.

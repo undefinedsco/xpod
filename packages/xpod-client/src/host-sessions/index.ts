@@ -14,3 +14,16 @@ export { ClaudeCodeSessionScanner } from './scanners/claude-code.js';
 export { CodexSessionScanner } from './scanners/codex.js';
 export { OpenCodeSessionScanner } from './scanners/opencode.js';
 export { PiSessionScanner } from './scanners/pi.js';
+export {
+  buildActivityLabel,
+  classifyActivityKind,
+  extractActivityDetail,
+  isToolOutputError,
+  MAX_ACTIVITY_DETAIL_CHARS,
+  MAX_ACTIVITY_ID_CHARS,
+  MAX_ACTIVITY_LABEL_CHARS,
+  MAX_ACTIVITY_TOOL_NAME_CHARS,
+  MAX_MESSAGE_ACTIVITIES,
+  sanitizeMessageActivities,
+  summarizeActivitiesForPreview,
+} from './scanners/activity-utils.js';

@@ -468,4 +468,25 @@ describe('AiConfigHandler embedding model policy', () => {
     expect(res.statusCode).toBe(200);
     expect(store.update).toHaveBeenCalled();
   });
+
+  it('accepts decisionModel assignment updates and clears', async () => {
+    const { routes, store } = register(createEmbeddingModelPolicy({ deployment: 'cloud', catalog: localCatalog }));
+    const setRes = response();
+    await routes['PATCH /api/ai/config'](request('PATCH', { type: 'solid', webId: WEB_ID }, {
+      models: { decisionModel: '/settings/providers/bailian.ttl#decision-model-stable' },
+    }), setRes, {});
+    expect(setRes.statusCode).toBe(200);
+    expect(store.update).toHaveBeenCalledWith(expect.objectContaining({
+      patch: { models: { decisionModel: '/settings/providers/bailian.ttl#decision-model-stable' } },
+    }));
+
+    const clearRes = response();
+    await routes['PATCH /api/ai/config'](request('PATCH', { type: 'solid', webId: WEB_ID }, {
+      models: { decisionModel: null },
+    }), clearRes, {});
+    expect(clearRes.statusCode).toBe(200);
+    expect(store.update).toHaveBeenLastCalledWith(expect.objectContaining({
+      patch: { models: { decisionModel: null } },
+    }));
+  });
 });

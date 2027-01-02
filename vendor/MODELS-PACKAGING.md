@@ -1,7 +1,7 @@
 # Same-source models packaging repair
 
-`models-without-comunica-0.2.68.tgz` is a deterministic repack of the immutable npm
-archive identified by `models-0.2.68.upstream.json`. It is a consumption artifact,
+`models-without-comunica-0.2.71.tgz` is a deterministic repack of the immutable npm
+archive identified by `models-0.2.71.upstream.json`. It is a consumption artifact,
 not an independently maintained schema source. The upstream models repository
 and npm artifact remain authoritative for every model definition.
 
@@ -13,7 +13,7 @@ upstream licence are checked byte for byte before emission.
 Download the exact upstream tarball URL from the JSON metadata, then run:
 
 ```
-bun vendor/repack-models.ts /path/to/models-0.2.68.tgz
+bun vendor/repack-models.ts /path/to/models-0.2.71.tgz
 ```
 
 The script verifies npm's SHA-512 integrity before extracting and rebuilding.

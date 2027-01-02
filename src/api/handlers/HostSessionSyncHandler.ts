@@ -1,4 +1,5 @@
 import type { ServerResponse } from 'node:http';
+import { sanitizeMessageActivities } from '@undefineds.co/xpod-client';
 import type { ApiServer, RouteHandler } from '../ApiServer';
 import { isSolidAuth } from '../auth/AuthContext';
 import type { NodeTokenAuthenticator } from '../auth/NodeTokenAuthenticator';
@@ -23,6 +24,15 @@ import { readBoundedRequestBody } from './readBoundedRequestBody';
 
 const MAX_SYNC_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CONTINUE_BODY_BYTES = 512 * 1024;
+const MAX_OUTCOME_CWD_CHARS = 1024;
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/gu;
+
+function sanitizeOutcomeCwd(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const cleaned = raw.replace(CONTROL_CHAR_RE, '').trim();
+  if (!cleaned) return undefined;
+  return cleaned.slice(0, MAX_OUTCOME_CWD_CHARS);
+}
 
 export interface HostSessionSyncHandlerOptions {
   /** Legacy Pod-backed service (retained for backward compatibility). */
@@ -105,6 +115,7 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
           const role: 'user' | 'assistant' | 'system' = item.role === 'user' || item.role === 'assistant' || item.role === 'system'
             ? item.role
             : 'user';
+          const activities = sanitizeMessageActivities(item.activities);
           return {
             key: typeof item.key === 'string' ? item.key : '',
             role,
@@ -113,6 +124,7 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
             ...(typeof item.senderName === 'string' && item.senderName.trim()
               ? { senderName: item.senderName.trim().slice(0, 160) }
               : {}),
+            ...(activities ? { activities } : {}),
           };
         });
       return {
@@ -125,9 +137,11 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
     if (typeof obj.replyText !== 'string') {
       throw Object.assign(new Error('outcome.replyText must be a string (or messages array) when ok=true'), { statusCode: 400 });
     }
+    const sanitizedCwd = sanitizeOutcomeCwd(obj.cwd);
     return {
       ok: true,
       replyText: obj.replyText,
+      ...(sanitizedCwd ? { cwd: sanitizedCwd } : {}),
       ...(typeof obj.newNativeSessionId === 'string' && obj.newNativeSessionId.trim()
         ? { newNativeSessionId: obj.newNativeSessionId.trim().slice(0, 256) }
         : {}),
@@ -266,20 +280,19 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
       const broker = options.broker;
       const directEndpoints = options.directEndpoints;
       const ownerWebId = isSolidAuth(context.auth) ? context.auth.webId : undefined;
+      const sessions = result.sessions.map((session) => {
+        const directBaseUrl = directEndpoints?.getPublicBaseUrl(session.deviceId, ownerWebId);
+        return {
+          ...session,
+          ...(broker ? { webrtcSupported: broker.isDeviceWebRtcSupported(session.deviceId) } : {}),
+          ...(directBaseUrl ? { directBaseUrl } : {}),
+        };
+      });
       return {
-        payload: (broker || directEndpoints)
-          ? {
-            ...result,
-            sessions: result.sessions.map((session) => {
-              const directBaseUrl = directEndpoints?.getPublicBaseUrl(session.deviceId, ownerWebId);
-              return {
-                ...session,
-                ...(broker ? { webrtcSupported: broker.isDeviceWebRtcSupported(session.deviceId) } : {}),
-                ...(directBaseUrl ? { directBaseUrl } : {}),
-              };
-            }),
-          }
-          : result,
+        payload: {
+          ...result,
+          sessions,
+        },
       };
     }
     if (!options.service) {

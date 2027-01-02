@@ -53,17 +53,25 @@ function PodPageContent({ section, onSection, accountUrl }: PodPageProps) {
   const assignment = (id: AiConfigModelAssignment, label: string, group: string, defaultLabel: string): PodModelRow => {
     const models = podModelsForAssignment(state.models, id);
     const selected = models.find(model => model.ref === config?.models[id]);
-    return { id, label, group, defaultLabel, value: config?.models[id], models: models.map(option), supported: true, status: config?.models[id] && !selected ? 'unavailable' : undefined, testable: Boolean(selected && aiConfigModelProbe(selected, routeFacts) && podCapabilityNames(selected.capabilities).some(value => ['chat', 'embedding'].includes(value))) };
+    return { id, label, group, defaultLabel, value: config?.models[id], models: models.map(option), supported: true, status: config?.models[id] && !selected ? 'unavailable' : undefined, testable: Boolean(selected && aiConfigModelProbe(selected, routeFacts) && podCapabilityNames(selected.capabilities).some(value => ['chat', 'embedding', 'decision'].includes(value))) };
   };
   const smartDefault = platformCatalogModel(state.gatewayCatalog.models, 'smart');
   const fastDefault = platformCatalogModel(state.gatewayCatalog.models, 'fast');
+  const decisionDefault = platformCatalogModel(state.gatewayCatalog.models, 'decision');
   const smartProbe = platformDefaultProbe(smartDefault, routeFacts);
   const fastProbe = platformDefaultProbe(fastDefault, routeFacts);
+  const decisionProbe = platformDefaultProbe(decisionDefault, routeFacts);
   const smart = assignment('chatModel', '智能', '对话', smartDefault?.displayName ?? 'Xpod 提供');
   if (!smart.value) {
     smart.status = gatewayStatus;
     smart.testable = state.gatewayCatalog.status === 'available' && Boolean(smartProbe);
     smart.testValue = smartProbe;
+  }
+  const decision = assignment('decisionModel', '决策', '决策', decisionDefault ? 'Xpod 提供（免费默认）' : '不使用');
+  if (!decision.value && decisionDefault) {
+    decision.status = gatewayStatus;
+    decision.testable = state.gatewayCatalog.status === 'available' && Boolean(decisionProbe);
+    decision.testValue = decisionProbe;
   }
   const modelRows: PodModelRow[] = [
     smart,
@@ -73,7 +81,7 @@ function PodPageContent({ section, onSection, accountUrl }: PodPageProps) {
     { id: 'embeddingModel', label: '语义检索', group: '向量', defaultLabel: '' },
     ...['语音合成', '语音识别'].map(label => ({ id: label, label, group: '语音', defaultLabel: '不使用' })),
     ...['图像生成', '视频生成'].map(label => ({ id: label, label, group: '图像与视频', defaultLabel: '不使用' })),
-    { id: 'decision', label: '决策', group: '决策', defaultLabel: '不使用' },
+    decision,
   ];
   const embedding = state.models.find(model => model.ref === config?.models.embeddingModel);
   const target = rebuildTargetForCapabilities(state.capabilities);
@@ -105,7 +113,7 @@ function PodPageContent({ section, onSection, accountUrl }: PodPageProps) {
       { label: 'AI 用量', value: usage ? `${usage.tokensUsed.toLocaleString()} tokens` : '—' },
       { label: '计算时长', value: usage ? `${usage.computeSeconds.toLocaleString()} 秒` : '—' },
     ]}
-    onModel={async (id, value) => { if (id === 'chatModel' || id === 'ocrModel' || id === 'readerModel') await state.save({ models: { [id]: value || null } }); }}
+    onModel={async (id, value) => { if (id === 'chatModel' || id === 'ocrModel' || id === 'readerModel' || id === 'decisionModel') await state.save({ models: { [id]: value || null } }); }}
     onTest={async (id, ref) => {
       if (id === 'fast') {
         if (!fastProbe) throw new Error('Model unavailable');
@@ -121,6 +129,10 @@ function PodPageContent({ section, onSection, accountUrl }: PodPageProps) {
       }
       if (id === 'chatModel' && smartProbe) {
         await testAiConfigModel(runtime.fetch, { id: smartProbe, capabilities: ['chat'] });
+        return;
+      }
+      if (id === 'decisionModel' && decisionProbe) {
+        await testAiConfigModel(runtime.fetch, { id: decisionProbe, capabilities: ['decision'] });
         return;
       }
       throw new Error('Model unavailable');

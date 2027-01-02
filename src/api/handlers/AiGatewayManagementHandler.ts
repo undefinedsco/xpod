@@ -20,7 +20,11 @@ import type { ProviderQuotaService } from '../ai-gateway/quota';
 import { ProviderModelsFetchError, ProviderModelsResponseError, type ProviderCustomModelsService, type ProviderModelsService } from '../ai-gateway/models';
 import { createAiConnectionsServiceAccess } from '../ai-gateway/service-access/AiConnectionsServiceAccess';
 import type { DeploymentBuiltinConnection } from '../ai-gateway/builtin/DeploymentBuiltinConnection';
-import { DEPLOYMENT_BUILTIN_CONNECTION_ID } from '../ai-gateway/builtin/DeploymentBuiltinConnection';
+import {
+  DEPLOYMENT_BUILTIN_CONNECTION_ID,
+  DEPLOYMENT_BUILTIN_STT_MODEL_ID,
+  DEPLOYMENT_BUILTIN_TTS_MODEL_ID,
+} from '../ai-gateway/builtin/DeploymentBuiltinConnection';
 import { isPodAccessFailure } from '../ai-gateway/pod/OwnerPodAccess';
 import { sendPodAccessFailure } from './PodAccessFailureResponse';
 import type { AiConnectionsInvocationKeyIssuer } from '../ai-gateway/auth/AiConnectionsInvocationKeyIssuer';
@@ -53,10 +57,12 @@ export interface AiGatewayManagementHandlerOptions {
     getServicePrincipal(): Promise<{ webId: string }>;
   };
   aiClientConfiguration?: AiClientConfigurationCapabilityDescriptor;
-  aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue' | 'issueClientConfiguration'>;
+  aiConnectionInvocationKeyIssuer?: Pick<AiConnectionsInvocationKeyIssuer, 'issue' | 'issueClientConfiguration'>
+    & Partial<Pick<AiConnectionsInvocationKeyIssuer, 'issueAudioInvocation'>>;
   jsonBodyLimitBytes?: number;
   /** Cloud only: the deployment-owned built-in connection, listed read-only at the top of providers. */
-  deploymentBuiltin?: Pick<DeploymentBuiltinConnection, 'id' | 'label' | 'modelIds'>;
+  deploymentBuiltin?: Pick<DeploymentBuiltinConnection, 'id' | 'label' | 'modelIds'>
+    & Partial<Pick<DeploymentBuiltinConnection, 'hasSttModel' | 'hasTtsModel'>>;
 }
 
 export function registerAiGatewayManagementRoutes(
@@ -116,6 +122,44 @@ export function registerAiGatewayManagementRoutes(
       });
     } catch (error) {
       sendAiConnectionsServiceAccessError(response, error);
+    }
+  });
+
+  server.post('/api/ai/audio-token', async (request, response) => {
+    const auth = request.auth;
+    if (!auth) {
+      sendJson(response, 401, { error: 'Authentication required' });
+      return;
+    }
+    if (
+      auth.type !== 'solid'
+      || !auth.webId
+      || isGatewayApiKeyPrincipal(auth)
+      || isInternalGatewayInvocationPrincipal(auth)
+      || auth.viaApiKey === true
+      || auth.taskCredential !== undefined
+      || auth.actor !== undefined
+    ) {
+      sendJson(response, 403, { error: 'Audio token minting requires an interactive Solid DPoP identity' });
+      return;
+    }
+    const issueAudio = options.aiConnectionInvocationKeyIssuer?.issueAudioInvocation;
+    if (!issueAudio) {
+      sendJson(response, 503, { error: 'Audio token issuer is not configured' });
+      return;
+    }
+    try {
+      const issued = await issueAudio.call(options.aiConnectionInvocationKeyIssuer, { auth });
+      response.setHeader('Cache-Control', 'no-store');
+      sendJson(response, 200, {
+        token: issued.apiKey,
+        expiresAt: issued.expiresAt,
+        baseUrl: issued.baseUrl,
+        defaultSttModel: options.deploymentBuiltin?.hasSttModel?.() ? DEPLOYMENT_BUILTIN_STT_MODEL_ID : null,
+        defaultTtsModel: options.deploymentBuiltin?.hasTtsModel?.() ? DEPLOYMENT_BUILTIN_TTS_MODEL_ID : null,
+      });
+    } catch {
+      sendJson(response, 500, { error: 'Failed to mint audio token' });
     }
   });
 
