@@ -472,12 +472,6 @@ const MESSAGE_COLUMNS = {
   status: Message.status, createdAt: Message.createdAt, toolName: Message.toolName, toolCallId: Message.toolCallId,
 } as any;
 
-/** The ORM reads the document of every row again when a table has an inline object, selected or not. */
-function withoutMetadata(table: typeof Message): typeof Message {
-  const { metadata: _metadata, ...columns } = (table as unknown as { columns: Record<string, unknown> }).columns;
-  return Object.create(table, { columns: { value: columns } }) as typeof Message;
-}
-
 /**
  * The same table, asked only in the folder of one chat: everything of a chat is
  * there, and a query over the whole of `/.data/` takes seconds in a grown Pod.
@@ -1676,7 +1670,7 @@ export class PodChatKitStore implements ChatKitStore<StoreContext>, RunStore<Sto
 
     const read = (table: typeof Message) => latest === undefined
       ? db.select({ ...MESSAGE_COLUMNS, metadata: Message.metadata } as any).from(table).where(eq(Message.thread, resolvedThread.thread)).orderBy(asc(Message.createdAt as any)).execute()
-      : db.select(MESSAGE_COLUMNS).from(withoutMetadata(table)).where(eq(Message.thread, resolvedThread.thread))
+      : db.select(MESSAGE_COLUMNS).from(table).where(eq(Message.thread, resolvedThread.thread))
         .orderBy(desc(Message.createdAt as any)).limit(latest).execute();
     const scoped = scopedToChat(Message, resolvedThread.threadId);
     const records = await (scoped ? read(scoped).catch(() => read(Message)) : read(Message)) as Array<{
