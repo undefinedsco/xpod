@@ -20,33 +20,13 @@ import type {
   HostHarnessSessionScanner,
   HostHarnessSessionSummary,
 } from '../types.js';
+import { openSqliteDatabase, type SqliteLikeDatabase } from '../sqlite-loader.js';
 
 const USER_REQUEST_RE = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/u;
 const SKIPPED_TYPES = new Set(['SYSTEM_MESSAGE', 'CHECKPOINT', 'ERROR_MESSAGE', 'GENERIC']);
 const HEAD_PRECHECK_BYTES = 64 * 1024;
 const MAX_CANDIDATES_SAFETY_CAP = 1_000;
 const ANTIGRAVITY_SUMMARIES_QUERY = "SELECT conversation_id, title FROM conversation_summaries WHERE title IS NOT NULL AND trim(title) != ''";
-const BUN_SQLITE_SPECIFIER = 'bun:sqlite';
-const NODE_SQLITE_SPECIFIER = 'node:sqlite';
-
-interface SqliteLikeStatement {
-  all(): unknown[];
-}
-
-interface SqliteLikeDatabase {
-  prepare?(sql: string): SqliteLikeStatement;
-  query?(sql: string): SqliteLikeStatement;
-  close(): void;
-}
-
-type SqliteDatabaseCtor = new (
-  filename: string,
-  options?: Record<string, unknown>,
-) => SqliteLikeDatabase;
-
-function isBunRuntime(): boolean {
-  return typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
-}
 
 async function hasNonEmptyWal(dbPath: string): Promise<boolean> {
   try {
@@ -58,36 +38,17 @@ async function hasNonEmptyWal(dbPath: string): Promise<boolean> {
 }
 
 async function openReadOnlySqlite(dbPath: string): Promise<SqliteLikeDatabase | null> {
-  if (isBunRuntime()) {
-    try {
-      const mod = await import(/* @vite-ignore */ BUN_SQLITE_SPECIFIER) as { Database?: SqliteDatabaseCtor };
-      if (typeof mod.Database === 'function') {
-        try {
-          return new mod.Database(dbPath, { readonly: true });
-        } catch {
-          // WAL-mode DBs without an existing -shm sidecar can fail with SQLITE_CANTOPEN in read-only mode.
-          if (await hasNonEmptyWal(dbPath)) {
-            return null;
-          }
-          const immutableUrl = pathToFileURL(dbPath);
-          immutableUrl.searchParams.set('immutable', '1');
-          return new mod.Database(immutableUrl.toString(), { readonly: true });
-        }
-      }
-    } catch {
-      // Fall through to node:sqlite when bun:sqlite is unavailable or open fails.
-    }
+  const direct = await openSqliteDatabase(dbPath, { readonly: true });
+  if (direct) {
+    return direct;
   }
-
-  try {
-    const mod = await import(/* @vite-ignore */ NODE_SQLITE_SPECIFIER) as { DatabaseSync?: SqliteDatabaseCtor };
-    if (typeof mod.DatabaseSync === 'function') {
-      return new mod.DatabaseSync(dbPath, { readOnly: true });
-    }
-  } catch {
-    // Fail open when node:sqlite is unavailable or the DB cannot be opened.
+  // WAL-mode DBs without an existing -shm sidecar can fail with SQLITE_CANTOPEN in read-only mode.
+  if (await hasNonEmptyWal(dbPath)) {
+    return null;
   }
-  return null;
+  const immutableUrl = pathToFileURL(dbPath);
+  immutableUrl.searchParams.set('immutable', '1');
+  return openSqliteDatabase(immutableUrl.toString(), { readonly: true });
 }
 
 async function loadAntigravityTitlesFromDb(dbPath: string, titleById: Map<string, string>): Promise<void> {
