@@ -1,5 +1,5 @@
 import type { ServerResponse } from 'node:http';
-import { sanitizeMessageActivities } from '@undefineds.co/xpod-client';
+import { parsePage, requirePageInfo, sanitizeMessageActivities } from '@undefineds.co/xpod-client';
 import type { ApiServer, RouteHandler } from '../ApiServer';
 import { isSolidAuth } from '../auth/AuthContext';
 import type { NodeTokenAuthenticator } from '../auth/NodeTokenAuthenticator';
@@ -132,6 +132,7 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
         messages,
         nextCursor: typeof obj.nextCursor === 'string' ? obj.nextCursor : null,
         hasMore: Boolean(obj.hasMore),
+        ...(obj.pageInfo !== undefined ? { pageInfo: requirePageInfo(obj.pageInfo) } : {}),
       };
     }
     if (typeof obj.replyText !== 'string') {
@@ -180,7 +181,7 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
         ...(typeof obj.message === 'string' ? { message: obj.message } : {}),
       };
     }
-    if (obj.code === 'execution_failed' || obj.code === 'invalid_request' || obj.code === 'create_unsupported') {
+    if (obj.code === 'execution_failed' || obj.code === 'invalid_request' || obj.code === 'create_unsupported' || obj.code === 'unsupported_pagination' || obj.code === 'cursor_invalid' || obj.code === 'history_unavailable' || obj.code === 'scan_limit_exceeded') {
       return {
         ok: false,
         code: obj.code,
@@ -275,8 +276,20 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
     const device = url.searchParams.get('device') ?? undefined;
     const rawLimit = url.searchParams.get('limit');
     const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
+    const mode = url.searchParams.get('page');
+    const cursor = url.searchParams.get('cursor');
+    if (url.searchParams.getAll('page').length > 1 || url.searchParams.getAll('cursor').length > 1 ||
+        (mode !== null && mode !== 'latest' && mode !== 'before') ||
+        (mode === null && cursor !== null) || (mode === 'latest' && cursor !== null) ||
+        (mode === 'before' && !cursor) ||
+        (mode !== null && rawLimit !== null && (!/^[1-9]\d*$/.test(rawLimit) || Number(rawLimit) > 200))) {
+      throw Object.assign(new Error('invalid_pagination'), { statusCode: 400 });
+    }
     if (options.dataPlane) {
-      const result = await options.dataPlane.listSessions(context, { harness, host, device, limit });
+      const page: { mode: 'latest' | 'before'; cursor?: string; limit?: number } | undefined = mode === 'latest' || mode === 'before'
+        ? { mode, ...(cursor ? { cursor } : {}), limit }
+        : undefined;
+      const result = await options.dataPlane.listSessions(context, { harness, host, device, limit }, page);
       const broker = options.broker;
       const directEndpoints = options.directEndpoints;
       const ownerWebId = isSolidAuth(context.auth) ? context.auth.webId : undefined;
@@ -295,6 +308,7 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
         },
       };
     }
+    if (mode) throw Object.assign(new Error('unsupported_pagination'), { statusCode: 400 });
     if (!options.service) {
       throw Object.assign(new Error('Host session sync service is not configured'), { statusCode: 503 });
     }
@@ -332,12 +346,23 @@ export function registerHostSessionRoutes(server: ApiServer, options: HostSessio
     }));
     server.get('/api/host-sessions/:sessionKey/messages', guarded(async (request, context, params) => {
       const url = new URL(request.url ?? '', 'http://localhost');
-      const afterCursor = url.searchParams.get('after') ?? undefined;
-      const rawLimit = url.searchParams.get('limit');
+      const search = url.searchParams;
+      const afterCursor = search.get('after') ?? undefined;
+      const pageMode = search.get('page') ?? undefined;
+      const cursor = search.get('cursor') ?? undefined;
+      if ((pageMode !== undefined || cursor !== undefined)
+        && [ 'page', 'cursor', 'after', 'limit' ].some((key) => search.getAll(key).length > 1)) {
+        throw Object.assign(new Error('invalid_request'), { statusCode: 400 });
+      }
+      const page = parsePage(pageMode, cursor, afterCursor);
+      const rawLimit = search.get('limit');
+      if (page && rawLimit !== null && (!/^[1-9][0-9]*$/u.test(rawLimit) || Number(rawLimit) > 200)) {
+        throw Object.assign(new Error('invalid_request'), { statusCode: 400 });
+      }
       const limit = rawLimit ? Number.parseInt(rawLimit, 10) : undefined;
       const sessionKey = decodePathParam(params.sessionKey);
       return {
-        ...(await dataPlane.readMessages(context, sessionKey, { afterCursor, limit })),
+        ...(await dataPlane.readMessages(context, sessionKey, { afterCursor, page, limit })),
         headers: { 'Cache-Control': 'no-store' },
       };
     }));

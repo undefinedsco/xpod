@@ -1,6 +1,9 @@
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import {
   createDefaultContinuationRegistry,
+  requirePageInfo,
+  type HistoryPage,
+  type HistoryPageInfo,
   defaultPiSessionRoots,
   executeContinuation,
   sanitizeMessageActivities,
@@ -75,6 +78,7 @@ export interface HostSessionReadMessagesJobRequest {
   hostId: string;
   sourcePath?: string;
   afterCursor?: string;
+  page?: HistoryPage;
   limit: number;
 }
 
@@ -102,6 +106,7 @@ export type HostSessionContinueJobOutcome =
     messages: HostSessionReadMessagesItem[];
     nextCursor?: string | null;
     hasMore?: boolean;
+    pageInfo?: HistoryPageInfo;
   }
   | {
     ok: true;
@@ -117,7 +122,7 @@ export type HostSessionContinueJobOutcome =
   }
   | {
     ok: false;
-    code: 'execution_failed' | 'invalid_request' | 'create_unsupported';
+    code: 'execution_failed' | 'invalid_request' | 'create_unsupported' | 'unsupported_pagination' | 'cursor_invalid' | 'history_unavailable' | 'scan_limit_exceeded';
     message?: string;
   };
 
@@ -663,6 +668,7 @@ export class HostSessionContinueBroker {
           messages: sanitizedMessages,
           nextCursor: typeof input.outcome.nextCursor === 'string' ? input.outcome.nextCursor : null,
           hasMore: Boolean(input.outcome.hasMore),
+          ...(input.outcome.pageInfo !== undefined ? { pageInfo: requirePageInfo(input.outcome.pageInfo) } : {}),
         };
         record.status = 'completed';
       } else if (input.outcome.ok && 'answer' in input.outcome) {
@@ -741,7 +747,7 @@ export class HostSessionContinueBroker {
         );
         record.status = 'failed';
         record.error = message;
-        if (input.outcome.code === 'invalid_request' || input.outcome.code === 'create_unsupported') {
+        if (['invalid_request','create_unsupported','unsupported_pagination','cursor_invalid','history_unavailable','scan_limit_exceeded'].includes(input.outcome.code)) {
           record.result = { error: input.outcome.code, message };
         }
       }
@@ -754,6 +760,12 @@ export class HostSessionContinueBroker {
     } finally {
       this.completingJobs.delete(record.jobId);
     }
+  }
+
+  /** Discard relay message bodies once the waiting read has consumed its result. */
+  public clearReadMessagesResult(jobId: string): void {
+    const record = this.jobs.get(jobId);
+    if (record?.op === 'read_messages') delete record.result;
   }
 
   public getJobStatus(jobId: string, ownerWebId: string): HostSessionContinueJobPublicView | undefined {

@@ -14,6 +14,7 @@ import type { HostHarnessScannerRegistry } from './registry.js';
 import { sanitizeMessageActivities } from './scanners/activity-utils.js';
 import type { HostHarnessSessionMessage } from './types.js';
 import { executeReadMessagesJob } from './worker.js';
+import { HistoryPageError, historyErrorCode, parsePageObject, type HistoryPageInfo } from './history-protocol.js';
 
 export type HostRpcOp = 'read_messages' | 'continue' | 'start';
 
@@ -21,7 +22,7 @@ export type HostRpcResult =
   | {
     ok: true;
     result:
-      | { messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
+      | { messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean; pageInfo?: HistoryPageInfo }
       | {
         replyText: string;
         newNativeSessionId?: string;
@@ -43,6 +44,7 @@ export type HostRpcResult =
   };
 
 export interface HostRpcExecutorOptions {
+  deviceId?: string;
   scannerRegistry?: HostHarnessScannerRegistry;
   continuationRegistry?: HostHarnessContinuationRegistry;
   queue?: PerSessionContinuationQueue;
@@ -78,11 +80,17 @@ export async function executeHostRpc(
           error: { code: 'invalid_request', message: 'harnessId and nativeSessionId are required' },
         };
       }
+      const requestedPage = payload.page !== undefined ? parsePageObject(payload.page, payload.afterCursor) : undefined;
+      if (requestedPage && (!options.deviceId || payload.deviceId !== options.deviceId)) {
+        throw new HistoryPageError('invalid_request');
+      }
       const page = await executeReadMessagesJob(
         {
           harnessId,
           nativeSessionId,
+          deviceId: options.deviceId ?? '',
           ...(typeof payload.afterCursor === 'string' ? { afterCursor: payload.afterCursor } : {}),
+          ...(requestedPage ? { page: requestedPage } : {}),
           ...(typeof payload.limit === 'number' ? { limit: payload.limit } : {}),
         },
         { scannerRegistry: options.scannerRegistry, homeDir: options.homeDir },
@@ -103,6 +111,7 @@ export async function executeHostRpc(
           }),
           nextCursor: page.nextCursor,
           hasMore: page.hasMore,
+          ...(page.pageInfo ? { pageInfo: page.pageInfo } : {}),
         },
       };
     }
@@ -231,8 +240,8 @@ export async function executeHostRpc(
     return {
       ok: false,
       error: {
-        code: 'execution_failed',
-        message: redactSecrets(error instanceof Error ? error.message : String(error)),
+        code: historyErrorCode(error) ?? 'execution_failed',
+        message: historyErrorCode(error) ?? 'execution_failed',
       },
     };
   }

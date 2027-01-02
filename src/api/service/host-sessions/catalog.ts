@@ -76,9 +76,22 @@ export interface HostSessionCatalogHarnessEntry {
   syncedAt: string;
 }
 
+export interface HostSessionCatalogPageRequest {
+  mode: 'latest' | 'before';
+  cursor?: string;
+  limit?: number;
+  podUrl: string;
+}
+
+export interface HostSessionCatalogPage {
+  sessions: HostSessionCatalogEntry[];
+  pageInfo: { version: 1; nextCursor: string | null; hasOlder: boolean };
+}
+
 export interface HostSessionCatalogStore {
   upsertBatch(ownerWebId: string, entries: readonly HostSessionCatalogEntry[]): Promise<void>;
   list(ownerWebId: string, filter?: HostSessionCatalogFilter): Promise<HostSessionCatalogEntry[]>;
+  listPage?(ownerWebId: string, filter: HostSessionCatalogFilter, page: HostSessionCatalogPageRequest): Promise<HostSessionCatalogPage>;
   get(ownerWebId: string, sessionKey: string): Promise<HostSessionCatalogEntry | undefined>;
   upsertHarnesses?(ownerWebId: string, deviceId: string, entries: readonly HostSessionCatalogHarnessEntry[]): Promise<void>;
   listHarnesses?(ownerWebId: string, deviceId?: string): Promise<HostSessionCatalogHarnessEntry[]>;
@@ -175,6 +188,46 @@ function sortAndLimit(
   return selected.sort(compareByUpdatedAtDesc);
 }
 
+function digest(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function catalogPage(
+  entries: HostSessionCatalogEntry[], owner: string, filter: HostSessionCatalogFilter,
+  page: HostSessionCatalogPageRequest,
+): HostSessionCatalogPage {
+  const invalid = (): never => { throw Object.assign(new Error('cursor_invalid'), { statusCode: 400 }); };
+  const scope = digest([owner, page.podUrl, filter.harness?.trim().toLowerCase() || '', filter.host?.trim() || '', filter.device?.trim() || '']);
+  const ordered = entries.filter((entry) => matchesFilter(entry, filter)).map((entry) => ({
+    entry,
+    time: Number.isFinite(Date.parse(entry.updatedAt)) ? Date.parse(entry.updatedAt) : 0,
+    key: digest(entry.sessionKey),
+  })).sort((a, b) => b.time - a.time || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  let start = 0;
+  if (page.mode === 'before') {
+    if (!page.cursor || !/^[A-Za-z0-9_-]{1,512}$/.test(page.cursor)) return invalid();
+    let cursor: unknown;
+    try {
+      const bytes = Buffer.from(page.cursor, 'base64url');
+      if (bytes.toString('base64url') !== page.cursor) return invalid();
+      cursor = JSON.parse(bytes.toString('utf8'));
+    } catch { return invalid(); }
+    if (!Array.isArray(cursor) || cursor.length !== 4 || cursor[0] !== 1 || cursor[1] !== scope ||
+        !Number.isSafeInteger(cursor[2]) || typeof cursor[3] !== 'string' || !/^[a-f0-9]{64}$/.test(cursor[3])) return invalid();
+    const index = ordered.findIndex((row) => row.time === cursor[2] && row.key === cursor[3]);
+    if (index < 0) return invalid();
+    start = index + 1;
+  } else if (page.mode !== 'latest' || page.cursor !== undefined) {
+    return invalid();
+  }
+  const limit = page.limit && Number.isFinite(page.limit) ? Math.max(1, Math.min(200, Math.floor(page.limit))) : 50;
+  const selected = ordered.slice(start, start + limit);
+  const hasOlder = start + selected.length < ordered.length;
+  const last = selected[selected.length - 1];
+  const nextCursor = hasOlder && last ? Buffer.from(JSON.stringify([1, scope, last.time, last.key])).toString('base64url') : null;
+  return { sessions: selected.map((row) => row.entry), pageInfo: { version: 1, nextCursor, hasOlder } };
+}
+
 export interface InMemoryHostSessionCatalogStoreOptions {
   ttlMs?: number;
   maxPerOwner?: number;
@@ -257,6 +310,13 @@ export class InMemoryHostSessionCatalogStore implements HostSessionCatalogStore 
     if (!ownerMap) return [];
     const results = Array.from(ownerMap.values(), (row) => ({ ...row.entry }));
     return sortAndLimit(results, filter);
+  }
+
+  public async listPage(ownerWebId: string, filter: HostSessionCatalogFilter, page: HostSessionCatalogPageRequest): Promise<HostSessionCatalogPage> {
+    this.pruneExpired();
+    const ownerMap = this.byOwner.get(ownerWebId);
+    const entries = ownerMap ? Array.from(ownerMap.values(), (row) => ({ ...row.entry })) : [];
+    return catalogPage(entries, ownerWebId, filter, page);
   }
 
   public async get(
@@ -475,6 +535,18 @@ export class RedisHostSessionCatalogStore implements HostSessionCatalogStore {
       }
     }
     return sortAndLimit(entries, filter);
+  }
+
+  public async listPage(ownerWebId: string, filter: HostSessionCatalogFilter, page: HostSessionCatalogPageRequest): Promise<HostSessionCatalogPage> {
+    const rawMap = await this.client.hgetall(redisCatalogKey(ownerWebId, this.keyPrefix));
+    const entries: HostSessionCatalogEntry[] = [];
+    for (const raw of Object.values(rawMap)) {
+      try {
+        const entry = JSON.parse(raw) as HostSessionCatalogEntry;
+        if (entry && entry.ownerWebId === ownerWebId && typeof entry.sessionKey === 'string') entries.push(stripMessageBodies(entry));
+      } catch { /* Invalid cached entries are ignored as in list(). */ }
+    }
+    return catalogPage(entries, ownerWebId, filter, page);
   }
 
   public async get(
