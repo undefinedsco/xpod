@@ -135,7 +135,7 @@ describe('UrlAwareRedisLocker deadlock resilience', () => {
       // 1 acquire + 5 release attempts (initial + 4 retries)
       expect(evalsha).toHaveBeenCalledTimes(6);
       const args = evalsha.mock.calls[0] ?? [];
-      const owner = args[args.length - 4];
+      const owner = args[args.length - 5];
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('test:__XPOD_OWNER_LOCK__rw:https://pod.example/stranded.ttl'));
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining(String(owner)));
     } finally {
@@ -166,6 +166,11 @@ describe('UrlAwareRedisLocker deadlock resilience', () => {
       fencingEnabled: false,
       writerLeaseTtlMs: 5_000,
     })).toThrow(/fencingEnabled=true/);
+  });
+
+  it('refuses readerLeaseTtlMs > 0 when fencingEnabled is false', () => {
+    expect(() => new UrlAwareRedisLocker({ redisClient: '127.0.0.1:6379', fencingEnabled: false, readerLeaseTtlMs: 1_000 }))
+      .toThrow('refuses readerLeaseTtlMs > 0 without fencingEnabled=true');
   });
 
   it('marks the active fencing lease expired when renewal returns 0 (ownership lost)', async () => {

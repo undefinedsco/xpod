@@ -23,11 +23,17 @@ export interface UrlAwareRedisLockerOptions {
    */
   fencingEnabled?: boolean;
   /**
-   * Bounded TTL (ms) for writer locks. Defaults to `30_000` when fenced, `0`
+   * Bounded TTL (ms) for writer locks. Defaults to `15_000` when fenced, `0`
    * (non-expiring persistent barrier) when `fencingEnabled: false`.
    * Healthy slow writes stay alive via owner-checked Lua heartbeat renewal.
    */
   writerLeaseTtlMs?: number;
+  /**
+   * Lease (ms) of a reader, renewed while it reads. A writer removes readers whose
+   * lease ran out, so a killed process cannot block a resource for good.
+   * Defaults to `15_000` when fenced, `0` (readers never expire) otherwise.
+   */
+  readerLeaseTtlMs?: number;
   namespacePrefix?: string;
 }
 
@@ -41,8 +47,14 @@ const ENTRY_DEFERRAL_MS = 6000;
 // Bounded wait for hierarchy-lock waiters so a missed disconnect signal can
 // never spin forever while holding ancestor read locks.
 const DEFAULT_HIERARCHY_MAX_WAIT_MS = 30_000;
-// Bounded writer lease TTL paired with monotonic fencing tokens and renewal.
-export const DEFAULT_WRITER_LEASE_TTL_MS = 30_000;
+// Bounded leases, renewed while the lock is held; writers also carry a monotonic fencing token.
+// Shorter than a request waits for a lock, so after a crash others are delayed and do not fail.
+// Three renewals fit in, which leaves room for a busy event loop.
+export const DEFAULT_WRITER_LEASE_TTL_MS = 15_000;
+export const DEFAULT_READER_LEASE_TTL_MS = 15_000;
+// A reader without a lease comes from a release that had none. It may still be
+// reading during a rolling update, so it gets this long from when a writer first meets it.
+const UNLEASED_READER_GRACE_MS = 600_000;
 // RELEASE Lua is owner-checked and idempotent; retry transient Redis failures
 // so a brief failover/socket blip cannot strand a durable lock.
 const RELEASE_RETRY_DELAYS_MS = [50, 100, 200, 400] as const;
@@ -66,6 +78,39 @@ const ACQUIRE = `
   return 1
 `;
 
+// KEYS: [lockKey, leasesKey] or [lockKey, leasesKey, hintKey]
+// ARGV: [owner, ttlMs]
+// Leases are kept beside the lock, not in it: a release without leases still
+// understands the lock, and never finds a field that it would not remove.
+const ACQUIRE_LEASED_READ = `
+  if redis.call('hexists', KEYS[1], 'writer') == 1 then return -1 end
+  local field = 'reader:'..ARGV[1]
+  if redis.call('hexists', KEYS[1], field) == 0 and KEYS[3] and redis.call('exists', KEYS[3]) == 1 then return 0 end
+  local time = redis.call('time')
+  local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+  redis.call('hset', KEYS[1], field, ARGV[1])
+  redis.call('zadd', KEYS[2], now + tonumber(ARGV[2]), ARGV[1])
+  redis.call('pexpire', KEYS[2], ${2 * UNLEASED_READER_GRACE_MS})
+  return 1
+`;
+
+// KEYS: [lockKey, leasesKey], ARGV: [owner, ttlMs]
+const RENEW_READ = `
+  if redis.call('hexists', KEYS[1], 'reader:'..ARGV[1]) == 0 then return 0 end
+  local time = redis.call('time')
+  local now = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+  redis.call('zadd', KEYS[2], now + tonumber(ARGV[2]), ARGV[1])
+  redis.call('pexpire', KEYS[2], ${2 * UNLEASED_READER_GRACE_MS})
+  return 1
+`;
+
+// KEYS: [lockKey, leasesKey], ARGV: [owner]
+const RELEASE_LEASED_READ = `
+  redis.call('zrem', KEYS[2], ARGV[1])
+  redis.call('hdel', KEYS[1], 'reader:'..ARGV[1])
+  return 1
+`;
+
 // Atomic fenced writer acquire:
 // - Returns { 1, epoch, seq } on grant (with PEXPIRE on KEYS[1] and monotonic
 //   (epoch, seq) persisted on fence hash without TTL).
@@ -73,8 +118,9 @@ const ACQUIRE = `
 //   or restarts without the fence key, post-recovery tokens stay above earlier
 //   tokens issued before the current wall-clock ms (no 64-bit float precision
 //   loss in Lua).
-// KEYS: [lockKey, fenceKey] (hasHint='0') or [lockKey, hintKey, fenceKey] (hasHint='1')
-// ARGV: [owner, ttlMs, nowMs, hasHint]
+// - Removes readers whose lease ran out before it gives way to readers.
+// KEYS: [lockKey, fenceKey, leasesKey] (hasHint='0') or [lockKey, hintKey, fenceKey, leasesKey] (hasHint='1')
+// ARGV: [owner, ttlMs, nowMs, hasHint, hasReaderLeases]
 const ACQUIRE_FENCED_WRITE = `
   local owner = ARGV[1]
   local ttl = tonumber(ARGV[2])
@@ -83,12 +129,28 @@ const ACQUIRE_FENCED_WRITE = `
   local lockKey = KEYS[1]
   local hintKey = hasHint and KEYS[2] or nil
   local fenceKey = hasHint and KEYS[3] or KEYS[2]
+  local leasesKey = hasHint and KEYS[4] or KEYS[3]
 
   if redis.call('hget', lockKey, 'writer') == owner then
     if ttl > 0 then redis.call('pexpire', lockKey, ttl) end
     local epoch = redis.call('hget', fenceKey, 'epoch') or tostring(now)
     local seq = redis.call('hget', fenceKey, 'seq') or '1'
     return { 1, epoch, seq }
+  end
+  if ARGV[5] == '1' and redis.call('hexists', lockKey, 'writer') == 0 then
+    local time = redis.call('time')
+    local clock = tonumber(time[1]) * 1000 + math.floor(tonumber(time[2]) / 1000)
+    for _, field in ipairs(redis.call('hkeys', lockKey)) do
+      local reader = string.sub(field, 8)
+      local deadline = redis.call('zscore', leasesKey, reader)
+      if not deadline then
+        redis.call('zadd', leasesKey, clock + ${UNLEASED_READER_GRACE_MS}, reader)
+        redis.call('pexpire', leasesKey, ${2 * UNLEASED_READER_GRACE_MS})
+      elseif tonumber(deadline) <= clock then
+        redis.call('hdel', lockKey, field)
+        redis.call('zrem', leasesKey, reader)
+      end
+    end
   end
   if redis.call('hlen', lockKey) > 0 then
     if hintKey and redis.call('pttl', hintKey) < 150 then
@@ -135,18 +197,26 @@ const ACQUIRE_SHA = createHash('sha1').update(ACQUIRE).digest('hex');
 const ACQUIRE_FENCED_WRITE_SHA = createHash('sha1').update(ACQUIRE_FENCED_WRITE).digest('hex');
 const RENEW_WRITE_SHA = createHash('sha1').update(RENEW_WRITE).digest('hex');
 const RELEASE_SHA = createHash('sha1').update(RELEASE).digest('hex');
+const ACQUIRE_LEASED_READ_SHA = createHash('sha1').update(ACQUIRE_LEASED_READ).digest('hex');
+const RENEW_READ_SHA = createHash('sha1').update(RENEW_READ).digest('hex');
+const RELEASE_LEASED_READ_SHA = createHash('sha1').update(RELEASE_LEASED_READ).digest('hex');
 
 function isNoScriptError(error: unknown): boolean {
   return error instanceof Error && error.message.includes('NOSCRIPT');
 }
 
-function fenceKeyFor(lockKey: string): string {
+function companionKeyFor(prefix: string, lockKey: string): string {
   // Preserve Redis Cluster slot co-location: reuse an existing {tag} if present,
   // otherwise hash-tag the lockKey itself.
-  if (/[{}]/u.test(lockKey)) {
-    return `__XPOD_FENCE__:${lockKey}`;
-  }
-  return `__XPOD_FENCE__:{${lockKey}}`;
+  return /[{}]/u.test(lockKey) ? `${prefix}:${lockKey}` : `${prefix}:{${lockKey}}`;
+}
+
+function fenceKeyFor(lockKey: string): string {
+  return companionKeyFor('__XPOD_FENCE__', lockKey);
+}
+
+function readerLeasesKeyFor(lockKey: string): string {
+  return companionKeyFor('__XPOD_READER_LEASES__', lockKey);
 }
 
 interface ResourceOwnerEntry {
@@ -157,11 +227,12 @@ interface ResourceOwnerEntry {
 /**
  * Shared owner-checked Redis locks.
  *
- * By default (`fencingEnabled: true`, `writerLeaseTtlMs: 30_000`), writer locks
+ * By default (`fencingEnabled: true`, `writerLeaseTtlMs: 15_000`), writer locks
  * issue a strictly monotonic fencing token propagated via `AsyncLocalStorage`
  * and enforce a bounded lease TTL kept alive by an owner-checked Lua heartbeat.
  * Crashed/SIGKILLed owners self-heal within `<= writerLeaseTtlMs`, and stale
- * late writes are rejected atomically by storage fencing guards.
+ * late writes are rejected atomically by storage fencing guards. Readers hold a
+ * renewed lease too, so the locks of a killed process run out on both sides.
  *
  * Setting `writerLeaseTtlMs > 0` with `fencingEnabled: false` is forbidden.
  * Destructive cross-system barriers (such as `PodLifecycleRedisLocker`) opt out
@@ -179,6 +250,7 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
   private readonly hierarchyMaxWaitMs: number;
   public readonly fencingEnabled: boolean;
   public readonly writerLeaseTtlMs: number;
+  public readonly readerLeaseTtlMs: number;
   private readonly renewIntervalMs: number;
   private readonly resourceOwners = new Map<string, ResourceOwnerEntry>();
   private shuttingDown = false;
@@ -196,6 +268,14 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
     if (requestedTtl > 0 && !this.fencingEnabled) {
       throw new Error('UrlAwareRedisLocker refuses writerLeaseTtlMs > 0 without fencingEnabled=true');
     }
+    const readerTtl = options.readerLeaseTtlMs ?? (this.fencingEnabled ? DEFAULT_READER_LEASE_TTL_MS : 0);
+    if (!Number.isFinite(readerTtl) || readerTtl < 0) {
+      throw new Error('UrlAwareRedisLocker readerLeaseTtlMs must be a non-negative finite number');
+    }
+    if (readerTtl > 0 && !this.fencingEnabled) {
+      throw new Error('UrlAwareRedisLocker refuses readerLeaseTtlMs > 0 without fencingEnabled=true');
+    }
+    this.readerLeaseTtlMs = readerTtl;
     this.writerLeaseTtlMs = requestedTtl;
     this.renewIntervalMs = this.writerLeaseTtlMs > 0
       ? Math.max(20, Math.floor(this.writerLeaseTtlMs / 3))
@@ -280,7 +360,9 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
       const lease = await this.claim(lockPath, id.path, mode, owner);
       const stopRenewal = lease && this.writerLeaseTtlMs > 0
         ? this.startWriterRenewal(lockPath, owner, lease)
-        : undefined;
+        : mode === 'read' && this.readerLeaseTtlMs > 0
+          ? this.startReaderRenewal(lockPath, owner)
+          : undefined;
       try {
         if (lease) {
           return await runWithFencingLease(lease, () => action(() => undefined));
@@ -291,6 +373,38 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
         await this.releaseOwner(lockPath, mode, owner);
       }
     } finally { this.endOperation(); }
+  }
+
+  private startReaderRenewal(lockPath: string, owner: string): () => void {
+    const key = `${this.namespace}${lockPath}`;
+    let inFlight = false;
+    const tick = async (): Promise<void> => {
+      if (inFlight) return;
+      inFlight = true;
+      try {
+        const result = await this.evalScript(
+          RENEW_READ, RENEW_READ_SHA, 2, key, readerLeasesKeyFor(key), owner, this.readerLeaseTtlMs,
+        );
+        if (result !== 1 && !stopped) {
+          stop();
+          this.logger.error(`Reader lock lease ran out while still reading key=${key} owner=${owner}`);
+        }
+      } catch (error) {
+        if (!stopped) {
+          this.logger.warn(`Reader lock renewal error for key=${key} owner=${owner}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+    let stopped = false;
+    const timer = setInterval(() => { void tick(); }, Math.max(20, Math.floor(this.readerLeaseTtlMs / 3)));
+    timer.unref?.();
+    const stop = (): void => {
+      stopped = true;
+      clearInterval(timer);
+    };
+    return stop;
   }
 
   private startWriterRenewal(lockPath: string, owner: string, lease: FencingLease): () => void {
@@ -381,7 +495,7 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
 
       let result: unknown;
       if (useFencedWrite && fenceKey) {
-        const keys = hint ? [key, hint, fenceKey] : [key, fenceKey];
+        const keys = [key, ...hint ? [hint] : [], fenceKey, readerLeasesKeyFor(key)];
         const raw = await this.evalScript(
           ACQUIRE_FENCED_WRITE,
           ACQUIRE_FENCED_WRITE_SHA,
@@ -391,6 +505,7 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
           this.writerLeaseTtlMs,
           Date.now(),
           hint ? '1' : '0',
+          this.readerLeaseTtlMs > 0 ? '1' : '0',
         );
         if (Array.isArray(raw) && raw[0] === 1) {
           if (raw.length < 3 || raw[1] === undefined || raw[2] === undefined) {
@@ -403,8 +518,14 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
       } else {
         // A reader can be nested under an existing read. Bound the preference
         // per caller so such a reader cannot deadlock with a queued writer.
-        const keys = hint && (mode === 'write' || performance.now() < admitAt) ? [key, hint] : [key];
-        result = await this.evalScript(ACQUIRE, ACQUIRE_SHA, keys.length, ...keys, mode, owner);
+        const hints = hint && (mode === 'write' || performance.now() < admitAt) ? [hint] : [];
+        if (mode === 'read' && this.readerLeaseTtlMs > 0) {
+          const keys = [key, readerLeasesKeyFor(key), ...hints];
+          result = await this.evalScript(ACQUIRE_LEASED_READ, ACQUIRE_LEASED_READ_SHA, keys.length, ...keys, owner, this.readerLeaseTtlMs);
+        } else {
+          const keys = [key, ...hints];
+          result = await this.evalScript(ACQUIRE, ACQUIRE_SHA, keys.length, ...keys, mode, owner);
+        }
         if (result === 1) return undefined;
       }
 
@@ -422,7 +543,10 @@ export class UrlAwareRedisLocker extends Initializer implements ExpiringReadWrit
     let lastError: unknown;
     for (let attempt = 0; attempt <= RELEASE_RETRY_DELAYS_MS.length; attempt += 1) {
       try {
-        if (await this.evalScript(RELEASE, RELEASE_SHA, 1, key, mode, owner) !== 1) {
+        const released = mode === 'read' && this.readerLeaseTtlMs > 0
+          ? await this.evalScript(RELEASE_LEASED_READ, RELEASE_LEASED_READ_SHA, 2, key, readerLeasesKeyFor(key), owner)
+          : await this.evalScript(RELEASE, RELEASE_SHA, 1, key, mode, owner);
+        if (released !== 1) {
           const message = `Redis lock ownership lost for key=${key} mode=${mode} owner=${owner}; refusing to release another owner`;
           this.logger.error(message);
           throw new Error(message);
