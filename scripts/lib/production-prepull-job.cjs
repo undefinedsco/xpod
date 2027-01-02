@@ -41,7 +41,10 @@ function selectActiveNodeName(pods) {
     }
     const leftTime = String(left.metadata?.creationTimestamp ?? '');
     const rightTime = String(right.metadata?.creationTimestamp ?? '');
-    return rightTime.localeCompare(leftTime);
+    if (leftTime !== rightTime) {
+      return leftTime < rightTime ? 1 : -1;
+    }
+    return 0;
   });
 
   return candidates[0].spec.nodeName.trim();
@@ -96,7 +99,10 @@ function buildPrepullPlan({ deployment, pods, targetImageReference, jobName, nam
     };
   }
 
-  const deploymentName = typeof deployment.metadata?.name === 'string' && K8S_NAME_REGEX.test(deployment.metadata.name)
+  const deploymentName = typeof deployment.metadata?.name === 'string'
+    && deployment.metadata.name.length > 0
+    && deployment.metadata.name.length <= 63
+    && K8S_NAME_REGEX.test(deployment.metadata.name)
     ? deployment.metadata.name
     : undefined;
   const podSpec = deployment.spec?.template?.spec;

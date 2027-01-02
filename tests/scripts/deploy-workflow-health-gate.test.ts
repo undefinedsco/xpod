@@ -132,7 +132,7 @@ describe('production deployment workflow', () => {
     expect(runText).not.toContain('xpod:replace-me');
     expect(runText).not.toMatch(/kubectl\s+(?:-n\s+"\$SEALOS_NAMESPACE"\s+)?(?:apply|patch)\b/);
     const createCommands = runText.match(/kubectl[^\n]*\bcreate\b[^\n]*/g) ?? [];
-    expect(createCommands).toEqual([ 'kubectl -n "$SEALOS_NAMESPACE" create -f "$job_file" > /dev/null' ]);
+    expect(createCommands).toEqual([ 'kubectl -n "$SEALOS_NAMESPACE" create -f "$job_file" > /dev/null; then' ]);
     const deleteCommands = runText.match(/kubectl[^\n]*\bdelete\b[^\n]*/g) ?? [];
     expect(deleteCommands).toEqual([
       'kubectl -n "$SEALOS_NAMESPACE" delete job "$prepull_job" --ignore-not-found --cascade=background --wait=false || true',
@@ -155,9 +155,15 @@ describe('production deployment workflow', () => {
     expect(cleanupIndex).toBeLessThan(captureIndex);
     expect(captureIndex).toBeLessThan(deployIndex);
 
+    const prepullRun = cnSteps[prepullIndex].run as string;
     expect(cnSteps[prepullIndex].env.PREPULL_JOB_NAME).toBe('xpod-cn-prepull-${{ github.run_id }}-${{ github.run_attempt }}');
-    expect(cnSteps[prepullIndex].run).toContain('scripts/lib/production-prepull-job.cjs');
-    expect(cnSteps[prepullIndex].run).toContain('umask 077');
+    expect(prepullRun).toContain('scripts/lib/production-prepull-job.cjs');
+    expect(prepullRun.match(/umask 077/g)).toHaveLength(2);
+    expect(prepullRun).toContain('::warning::Could not create pre-pull job/$PREPULL_JOB_NAME');
+    expect(prepullRun).toContain('::warning::Transient failure reading pre-pull job/$PREPULL_JOB_NAME');
+    expect(prepullRun).toContain('::warning::Timed out waiting for pre-pull job/$PREPULL_JOB_NAME');
+    expect(prepullRun).toContain('::error::Pre-pull job/$PREPULL_JOB_NAME failed due to image/config error');
+    expect(prepullRun).toContain('::error::Pre-pull job/$PREPULL_JOB_NAME encountered $pull_error');
     expect(cnSteps[cleanupIndex].if).toBe('always()');
     expect(cnSteps[cleanupIndex].run).toContain('delete job "$prepull_job" --ignore-not-found');
     expect(workflow.jobs['deploy-co'].steps.some((step: any) => step.name === 'Pre-pull target image')).toBe(false);

@@ -174,6 +174,22 @@ test('rejects tag-based images, invalid Kubernetes names, and malformed pull sec
   }), /imagePullSecret name/);
 });
 
+test('omits target-deployment label when deployment metadata.name exceeds 63 characters', () => {
+  const deployment = structuredClone(loadOverlay('cn'));
+  deployment.metadata.name = 'a'.repeat(64);
+  const plan = buildPrepullPlan({
+    deployment,
+    pods: { items: [ pod({ nodeName: 'node-long' }) ] },
+    targetImageReference: TARGET,
+    jobName: JOB_NAME,
+    namespace: NAMESPACE,
+  });
+
+  assert.equal(plan.action, 'prepull');
+  assert.equal(plan.job.metadata.labels['xpod.undefineds.co/target-deployment'], undefined);
+  assert.equal(plan.job.spec.template.metadata.labels['xpod.undefineds.co/target-deployment'], undefined);
+});
+
 test('CLI reads JSON files and emits the pre-pull plan without leaking secrets', () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'xpod-prepull-test-'));
   try {

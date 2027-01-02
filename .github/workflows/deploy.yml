@@ -382,8 +382,11 @@ jobs:
           set -euo pipefail
           deployment_json="$RUNNER_TEMP/xpod-prepull-deployment.json"
           pods_json="$RUNNER_TEMP/xpod-prepull-pods.json"
-          kubectl -n "$SEALOS_NAMESPACE" get deployment "$XPOD_DEPLOYMENT" -o json > "$deployment_json"
-          kubectl -n "$SEALOS_NAMESPACE" get pod -l "app=$XPOD_DEPLOYMENT" -o json > "$pods_json"
+          (
+            umask 077
+            kubectl -n "$SEALOS_NAMESPACE" get deployment "$XPOD_DEPLOYMENT" -o json > "$deployment_json"
+            kubectl -n "$SEALOS_NAMESPACE" get pod -l "app=$XPOD_DEPLOYMENT" -o json > "$pods_json"
+          )
           plan="$(node scripts/lib/production-prepull-job.cjs \
             --deployment-json "$deployment_json" \
             --pods-json "$pods_json" \
@@ -405,28 +408,55 @@ jobs:
           )
           printf '%s' "$PREPULL_JOB_NAME" > "$RUNNER_TEMP/xpod-prepull-job-name"
           echo "Pre-pulling $TARGET_IMAGE on node $node_name via job/$PREPULL_JOB_NAME"
-          kubectl -n "$SEALOS_NAMESPACE" create -f "$job_file" > /dev/null
+          if ! kubectl -n "$SEALOS_NAMESPACE" create -f "$job_file" > /dev/null; then
+            echo "::warning::Could not create pre-pull job/$PREPULL_JOB_NAME (possible ResourceQuota or admission limit); continuing with rollout"
+            exit 0
+          fi
           for attempt in $(seq 1 60); do
-            job_status="$(kubectl -n "$SEALOS_NAMESPACE" get job "$PREPULL_JOB_NAME" -o json)"
+            if ! job_status="$(kubectl -n "$SEALOS_NAMESPACE" get job "$PREPULL_JOB_NAME" -o json)"; then
+              echo "::warning::Transient failure reading pre-pull job/$PREPULL_JOB_NAME (attempt $attempt/60); retrying"
+              sleep 5
+              continue
+            fi
             if jq -e '(.status.conditions // []) | any(.type == "Complete" and .status == "True")' <<< "$job_status" > /dev/null; then
               echo "Pre-pull completed on node $node_name"
               exit 0
             fi
+            pod_status=""
+            if ! pod_status="$(kubectl -n "$SEALOS_NAMESPACE" get pod -l "job-name=$PREPULL_JOB_NAME" -o json)"; then
+              echo "::warning::Transient failure reading pre-pull pods for job/$PREPULL_JOB_NAME (attempt $attempt/60); retrying"
+              pod_status=""
+            fi
+            pull_error=""
+            if [[ -n "$pod_status" ]]; then
+              pull_error="$(jq -r '
+                [(.items // [])[]
+                  | (.status.containerStatuses // [])[]
+                  | (.state.waiting.reason // empty), (.state.terminated.reason // empty), (.lastState.terminated.reason // empty)
+                  | select(. == "ImagePullBackOff" or . == "InvalidImageName" or . == "CreateContainerConfigError" or . == "ErrImagePull")
+                ] | first // empty
+              ' <<< "$pod_status")"
+            fi
             if jq -e '(.status.conditions // []) | any(.type == "Failed" and .status == "True")' <<< "$job_status" > /dev/null; then
-              echo "::error::Pre-pull job/$PREPULL_JOB_NAME failed before stopping $XPOD_DEPLOYMENT"
+              job_pull_reason="$(jq -r '
+                [(.status.conditions // [])[]
+                  | select(.type == "Failed" and .status == "True")
+                  | ((.reason // "") + " " + (.message // ""))
+                  | select(test("ImagePullBackOff|ErrImagePull|InvalidImageName|CreateContainerConfigError|pull image|image pull"; "i"))
+                ] | first // empty
+              ' <<< "$job_status")"
+              if [[ -n "$pull_error" || -n "$job_pull_reason" ]]; then
+                echo "::error::Pre-pull job/$PREPULL_JOB_NAME failed due to image/config error before stopping $XPOD_DEPLOYMENT"
+                kubectl -n "$SEALOS_NAMESPACE" describe job "$PREPULL_JOB_NAME" || true
+                kubectl -n "$SEALOS_NAMESPACE" describe pod -l "job-name=$PREPULL_JOB_NAME" || true
+                exit 1
+              fi
+              echo "::warning::Pre-pull job/$PREPULL_JOB_NAME failed for a non-image reason (scheduling/deadline/quota); continuing with rollout"
               kubectl -n "$SEALOS_NAMESPACE" describe job "$PREPULL_JOB_NAME" || true
               kubectl -n "$SEALOS_NAMESPACE" describe pod -l "job-name=$PREPULL_JOB_NAME" || true
-              exit 1
+              exit 0
             fi
-            pod_status="$(kubectl -n "$SEALOS_NAMESPACE" get pod -l "job-name=$PREPULL_JOB_NAME" -o json)"
-            pull_error="$(jq -r '
-              [(.items // [])[]
-                | (.status.containerStatuses // [])[]
-                | .state.waiting.reason // empty
-                | select(. == "ImagePullBackOff" or . == "InvalidImageName" or . == "CreateContainerConfigError")
-              ] | first // empty
-            ' <<< "$pod_status")"
-            if [[ -n "$pull_error" ]]; then
+            if [[ "$pull_error" == "ImagePullBackOff" || "$pull_error" == "InvalidImageName" || "$pull_error" == "CreateContainerConfigError" ]]; then
               echo "::error::Pre-pull job/$PREPULL_JOB_NAME encountered $pull_error before stopping $XPOD_DEPLOYMENT"
               kubectl -n "$SEALOS_NAMESPACE" describe job "$PREPULL_JOB_NAME" || true
               kubectl -n "$SEALOS_NAMESPACE" describe pod -l "job-name=$PREPULL_JOB_NAME" || true
@@ -434,10 +464,10 @@ jobs:
             fi
             sleep 5
           done
-          echo "::error::Timed out waiting for pre-pull job/$PREPULL_JOB_NAME"
+          echo "::warning::Timed out waiting for pre-pull job/$PREPULL_JOB_NAME (possible scheduling/ResourceQuota delay); continuing with rollout"
           kubectl -n "$SEALOS_NAMESPACE" describe job "$PREPULL_JOB_NAME" || true
           kubectl -n "$SEALOS_NAMESPACE" describe pod -l "job-name=$PREPULL_JOB_NAME" || true
-          exit 1
+          exit 0
 
       - name: Clean up pre-pull job
         if: always()
