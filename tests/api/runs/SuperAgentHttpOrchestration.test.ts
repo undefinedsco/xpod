@@ -187,7 +187,7 @@ function createInMemorySolidPod(seedDocuments: Record<string, string> = {}) {
           if (term.termType === 'NamedNode') {
             entry[key.value] = { type: 'uri', value: term.value };
           } else if (term.termType === 'Literal') {
-            entry[key.value] = { type: 'literal', value: term.value };
+            entry[key.value] = { type: 'literal', value: term.value, datatype: term.datatype.value };
           } else {
             entry[key.value] = { type: 'bnode', value: term.value };
           }
