@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   SuperAgentAlignmentStatus,
@@ -22,10 +26,18 @@ const DEVICE_ID = 'dev_mini';
 const ROADMAP_URL = `${POD_IRI}projects/alpha/ROADMAP.md`;
 
 const openSyncs: SuperAgentBindingSync[] = [];
+const tempRoots: string[] = [];
 
 afterEach(async () => {
   await Promise.all(openSyncs.splice(0).map((sync) => sync.close()));
+  await Promise.all(tempRoots.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
+
+async function makeTempRoot(): Promise<string> {
+  const dir = await mkdtemp(path.join(tmpdir(), 'superagent-binding-sync-'));
+  tempRoots.push(dir);
+  return dir;
+}
 
 function makeBinding(overrides: Partial<SuperAgentBindingEntry> = {}): SuperAgentBindingEntry {
   const sessionKey = overrides.sessionKey ?? 'hs_codex_1';
@@ -572,5 +584,284 @@ describe('SuperAgentBindingSync', () => {
     expect(closed).toBe(true);
     expect(updates).toHaveLength(1);
     expect(updates[0]!.patch.alignmentStatus).toBe(SuperAgentAlignmentStatus.ALIGNED);
+  });
+
+  it('does not re-send prompt when Pod writeback persistently fails and retries writeback until Pod succeeds', async () => {
+    const fixedNow = new Date('2027-01-01T15:00:00.000Z');
+    const binding = makeBinding({
+      sessionKey: 'hs_writeback_403',
+      alignmentError: 'stale error',
+    });
+    const { store, rows, updates } = makeStore([binding]);
+    let writeAttempts = 0;
+    let failWriteback = true;
+    const flakyStore: SuperAgentBindingStore = {
+      list: store.list,
+      findById: store.findById,
+      updateById: vi.fn(async (id, patch) => {
+        writeAttempts += 1;
+        if (failWriteback) {
+          throw new Error(writeAttempts === 1 ? 'HTTP 403 Forbidden' : 'network outage');
+        }
+        await store.updateById(id, patch);
+      }),
+    };
+    const execute = vi.fn(async () => makeOkResult());
+    const report = vi.fn();
+
+    const sync = new SuperAgentBindingSync({
+      login: { podIri: POD_IRI, webId: WEB_ID },
+      deviceId: DEVICE_ID,
+      podFetch: noWsPodFetch(),
+      report,
+      store: flakyStore,
+      execute,
+      now: () => fixedNow,
+    });
+    openSyncs.push(sync);
+
+    // Tick 1: prompt executes once, Pod writeback fails with 403.
+    await sync.syncOnce();
+    await vi.waitFor(() => expect(writeAttempts).toBe(1));
+    await vi.waitFor(() => expect(report).toHaveBeenCalledTimes(1));
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    // Tick 2: network outage; MUST retry writeback only without calling execute again.
+    await sync.syncOnce();
+    await vi.waitFor(() => expect(writeAttempts).toBe(2));
+    await vi.waitFor(() => expect(report).toHaveBeenCalledTimes(2));
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    // Tick 3: Pod recovers; writes back the original recorded outcome and clears prior alignmentError.
+    failWriteback = false;
+    await sync.syncOnce();
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(writeAttempts).toBe(3);
+    expect(updates[0]!.patch.alignmentStatus).toBe(SuperAgentAlignmentStatus.ALIGNED);
+    expect(updates[0]!.patch.lastAlignedAt).toEqual(fixedNow);
+    expect(updates[0]!.patch.updatedAt).toEqual(fixedNow);
+    expect(updates[0]!.patch.alignmentError).toBeNull();
+    expect(rows.get(binding.id)?.alignmentStatus).toBe(SuperAgentAlignmentStatus.ALIGNED);
+
+    // Tick 4: settled row is skipped cleanly.
+    await sync.syncOnce();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(execute).toHaveBeenCalledTimes(1);
+    expect(writeAttempts).toBe(3);
+  });
+
+  it('persists dispatched outcome across restarts so a new instance retries only Pod writeback', async () => {
+    const root = await makeTempRoot();
+    const fixedNow = new Date('2027-01-01T15:10:00.000Z');
+    const binding = makeBinding({ sessionKey: 'hs_restart_dedupe' });
+    const { store, rows, updates } = makeStore([binding]);
+    const failingStore: SuperAgentBindingStore = {
+      list: store.list,
+      findById: store.findById,
+      updateById: vi.fn(async () => {
+        throw new Error('HTTP 403 Forbidden');
+      }),
+    };
+    const execute1 = vi.fn(async () => makeOkResult());
+    const report1 = vi.fn();
+
+    const sync1 = new SuperAgentBindingSync({
+      login: { podIri: POD_IRI, webId: WEB_ID },
+      deviceId: DEVICE_ID,
+      root,
+      podFetch: noWsPodFetch(),
+      report: report1,
+      store: failingStore,
+      execute: execute1,
+      now: () => fixedNow,
+    });
+    await sync1.syncOnce();
+    await vi.waitFor(() => expect(report1).toHaveBeenCalledTimes(1));
+    await sync1.close();
+
+    expect(execute1).toHaveBeenCalledTimes(1);
+    const files = await readdir(root);
+    expect(files).toHaveLength(1);
+    const persisted = JSON.parse(await readFile(path.join(root, files[0]!), 'utf8')) as {
+      entries: Record<string, { state: string }>;
+    };
+    expect(persisted.entries[binding.id]?.state).toBe('pending_writeback');
+
+    // Restart with a fresh instance pointing at the same root directory and a recovered Pod.
+    const execute2 = vi.fn(async () => makeOkResult());
+    const sync2 = new SuperAgentBindingSync({
+      login: { podIri: POD_IRI, webId: WEB_ID },
+      deviceId: DEVICE_ID,
+      root,
+      podFetch: noWsPodFetch(),
+      report: vi.fn(),
+      store,
+      execute: execute2,
+      now: () => new Date('2027-01-01T15:20:00.000Z'),
+    });
+    openSyncs.push(sync2);
+
+    await sync2.syncOnce();
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+
+    expect(execute2).not.toHaveBeenCalled();
+    expect(updates[0]!.patch.alignmentStatus).toBe(SuperAgentAlignmentStatus.ALIGNED);
+    expect(updates[0]!.patch.lastAlignedAt).toEqual(fixedNow);
+    expect(updates[0]!.patch.updatedAt).toEqual(fixedNow);
+    expect(rows.get(binding.id)?.alignmentStatus).toBe(SuperAgentAlignmentStatus.ALIGNED);
+
+    const afterClear = JSON.parse(await readFile(path.join(root, files[0]!), 'utf8')) as {
+      entries: Record<string, unknown>;
+    };
+    expect(afterClear.entries[binding.id]).toBeUndefined();
+  });
+
+  it('dispatches once cleanly when a genuinely newer binding revision arrives', async () => {
+    const root = await makeTempRoot();
+    const binding = makeBinding({
+      sessionKey: 'hs_new_revision',
+      skillsChecksum: 'sha256-0000000000000001',
+    });
+    const { store, rows, updates } = makeStore([binding]);
+    let failWriteback = true;
+    const flakyStore: SuperAgentBindingStore = {
+      list: store.list,
+      findById: store.findById,
+      updateById: vi.fn(async (id, patch) => {
+        if (failWriteback) throw new Error('HTTP 403 Forbidden');
+        await store.updateById(id, patch);
+      }),
+    };
+    const execute = vi.fn(async (_entry: SuperAgentBindingEntry, _prompt: string) => makeOkResult());
+    const report = vi.fn();
+
+    const sync = new SuperAgentBindingSync({
+      login: { podIri: POD_IRI, webId: WEB_ID },
+      deviceId: DEVICE_ID,
+      root,
+      podFetch: noWsPodFetch(),
+      report,
+      store: flakyStore,
+      execute,
+    });
+    openSyncs.push(sync);
+
+    await sync.syncOnce();
+    await vi.waitFor(() => expect(report).toHaveBeenCalledTimes(1));
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    // Newer revision arrives via status/updatedAt/skillsChecksum change while old writeback was still failing.
+    rows.set(binding.id, {
+      ...rows.get(binding.id)!,
+      status: SuperAgentBindingStatus.DEMOTED,
+      skillsChecksum: 'sha256-0000000000000002',
+      updatedAt: new Date('2027-01-01T15:30:00.000Z'),
+    });
+    failWriteback = false;
+
+    await sync.syncOnce();
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(execute.mock.calls[1]![1]).toContain('SuperAgent Demotion Notice');
+    expect(rows.get(binding.id)?.status).toBe(SuperAgentBindingStatus.DEMOTED);
+    expect(rows.get(binding.id)?.alignmentStatus).toBe(SuperAgentAlignmentStatus.ALIGNED);
+  });
+
+  it('does not permanently suppress retry when execute throws before delivery', async () => {
+    const root = await makeTempRoot();
+    const binding = makeBinding({ sessionKey: 'hs_throw_retry' });
+    const { store, rows, updates } = makeStore([binding]);
+    let failWriteback = true;
+    const flakyStore: SuperAgentBindingStore = {
+      list: store.list,
+      findById: store.findById,
+      updateById: vi.fn(async (id, patch) => {
+        if (failWriteback) throw new Error('HTTP 403 Forbidden');
+        await store.updateById(id, patch);
+      }),
+    };
+    let attempt = 0;
+    const execute = vi.fn(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        throw new Error('spawn ENOENT');
+      }
+      return makeOkResult();
+    });
+    const report = vi.fn();
+
+    const sync = new SuperAgentBindingSync({
+      login: { podIri: POD_IRI, webId: WEB_ID },
+      deviceId: DEVICE_ID,
+      root,
+      podFetch: noWsPodFetch(),
+      report,
+      store: flakyStore,
+      execute,
+    });
+    openSyncs.push(sync);
+
+    // Tick 1: pre-delivery throw AND writeback failure.
+    await sync.syncOnce();
+    await vi.waitFor(() => expect(report).toHaveBeenCalledTimes(1));
+    expect(execute).toHaveBeenCalledTimes(1);
+
+    // Tick 2: retries cleanly because the dispatching marker was cleared on throw.
+    failWriteback = false;
+    await sync.syncOnce();
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+
+    expect(execute).toHaveBeenCalledTimes(2);
+    expect(rows.get(binding.id)?.alignmentStatus).toBe(SuperAgentAlignmentStatus.ALIGNED);
+  });
+
+  it('prunes expired and excess entries so the durable ledger stays bounded', async () => {
+    const root = await makeTempRoot();
+    const nowMs = Date.parse('2027-01-10T00:00:00.000Z');
+    const ledgerKey = createHash('sha256').update(`${POD_IRI}\n${DEVICE_ID}`).digest('hex').slice(0, 32);
+    const ledgerFile = path.join(root, `${ledgerKey}.json`);
+    const entries: Record<string, { fingerprint: string; recordedAt: number; state: 'dispatching' }> = {};
+    // 10 expired entries + 515 fresh entries = 525 total.
+    for (let i = 0; i < 10; i += 1) {
+      entries[`expired_${i}`] = {
+        fingerprint: `fp_exp_${i}`,
+        recordedAt: nowMs - 8 * 24 * 60 * 60 * 1000,
+        state: 'dispatching',
+      };
+    }
+    for (let i = 0; i < 515; i += 1) {
+      entries[`fresh_${i}`] = {
+        fingerprint: `fp_fresh_${i}`,
+        recordedAt: nowMs - 60_000 + i,
+        state: 'dispatching',
+      };
+    }
+    await writeFile(ledgerFile, JSON.stringify({ entries }), { mode: 0o600 });
+
+    const binding = makeBinding({ sessionKey: 'hs_prune_trigger' });
+    const { store, updates } = makeStore([binding]);
+    const sync = new SuperAgentBindingSync({
+      login: { podIri: POD_IRI, webId: WEB_ID },
+      deviceId: DEVICE_ID,
+      root,
+      podFetch: noWsPodFetch(),
+      report: vi.fn(),
+      store,
+      execute: vi.fn(async () => makeOkResult()),
+      now: () => new Date(nowMs),
+    });
+    openSyncs.push(sync);
+
+    await sync.syncOnce();
+    await vi.waitFor(() => expect(updates).toHaveLength(1));
+
+    const persisted = JSON.parse(await readFile(ledgerFile, 'utf8')) as { entries: Record<string, unknown> };
+    const remainingKeys = Object.keys(persisted.entries);
+    expect(remainingKeys.length).toBeLessThanOrEqual(500);
+    expect(persisted.entries.expired_0).toBeUndefined();
+    expect(persisted.entries.fresh_0).toBeUndefined();
+    expect(persisted.entries.fresh_514).toBeDefined();
   });
 });
