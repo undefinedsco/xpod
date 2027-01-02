@@ -3,9 +3,12 @@ import { chmod, copyFile, cp, lstat, mkdir, mkdtemp, realpath, rename, rm, stat 
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import {
+  openSqliteDatabase,
+  type SqliteLikeDatabase as SqliteDatabase,
+  type SqliteLikeStatement as SqliteStatement,
+} from './sqlite-loader.js';
 
-const BUN_SQLITE_SPECIFIER = 'bun:sqlite';
-const NODE_SQLITE_SPECIFIER = 'node:sqlite';
 const SAFE_MIGRATION_SESSION_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/u;
 
 export const ANTIGRAVITY_MIGRATION_NOTE =
@@ -22,28 +25,6 @@ export interface MigrateAntigravitySessionResult {
   migrated: true;
   sourcePath: string;
   note: string;
-}
-
-interface SqliteStatement {
-  all(...params: unknown[]): unknown[];
-  get(...params: unknown[]): unknown;
-  run(...params: unknown[]): unknown;
-}
-
-interface SqliteDatabase {
-  prepare?(sql: string): SqliteStatement;
-  query?(sql: string): SqliteStatement;
-  exec?(sql: string): void;
-  close(): void;
-}
-
-type SqliteCtor = new (
-  filename: string,
-  options?: Record<string, unknown>,
-) => SqliteDatabase;
-
-function isBunRuntime(): boolean {
-  return typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 }
 
 function getStmt(db: SqliteDatabase, sql: string): SqliteStatement {
@@ -146,31 +127,6 @@ function validateMigrationSessionId(raw: string): string {
     throw new Error('Invalid nativeSessionId: contains disallowed characters');
   }
   return value;
-}
-
-async function openSqliteDatabase(
-  filename: string,
-  options: { readonly: boolean },
-): Promise<SqliteDatabase | null> {
-  if (isBunRuntime()) {
-    try {
-      const mod = await import(/* @vite-ignore */ BUN_SQLITE_SPECIFIER) as { Database?: SqliteCtor };
-      if (typeof mod.Database === 'function') {
-        return new mod.Database(filename, options.readonly ? { readonly: true } : {});
-      }
-    } catch {
-      // Fall through to node:sqlite when bun:sqlite fails or is unavailable.
-    }
-  }
-  try {
-    const mod = await import(/* @vite-ignore */ NODE_SQLITE_SPECIFIER) as { DatabaseSync?: SqliteCtor };
-    if (typeof mod.DatabaseSync === 'function') {
-      return new mod.DatabaseSync(filename, options.readonly ? { readOnly: true } : {});
-    }
-  } catch {
-    // Caller decides whether null is fatal.
-  }
-  return null;
 }
 
 function escapeSqlLiteral(value: string): string {
