@@ -110,6 +110,8 @@ export type HostSessionSyncBatchInput = {
   hostName?: string;
   deviceId?: string;
   syncedAt?: string;
+  pruneMissing?: boolean;
+  scannedHarnesses?: string[];
   harnesses?: HostHarnessCapabilityInput[];
   sessions: HostSessionInput[];
 };
@@ -461,11 +463,25 @@ function sanitizeBatchHarnesses(raw: unknown): SanitizedHostHarnessCapability[] 
   return byId.size > 0 ? [...byId.values()] : undefined;
 }
 
+function sanitizeScannedHarnesses(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const normalized = new Set<string>();
+  for (const item of raw.slice(0, HOST_SESSION_MAX_HARNESSES)) {
+    if (typeof item !== 'string') continue;
+    const candidate = item.trim().toLowerCase();
+    if (!candidate || !/^[a-z0-9][a-z0-9._-]{0,63}$/u.test(candidate)) continue;
+    normalized.add(candidate);
+  }
+  return normalized.size > 0 ? [...normalized] : undefined;
+}
+
 export function validateAndSanitizeBatch(raw: unknown): {
   hostId: string;
   hostName: string;
   deviceId: string;
   syncedAt: string;
+  pruneMissing?: boolean;
+  scannedHarnesses?: string[];
   harnesses?: SanitizedHostHarnessCapability[];
   sessions: Array<{
     harnessId: string;
@@ -604,12 +620,16 @@ export function validateAndSanitizeBatch(raw: unknown): {
     };
   });
 
+  const pruneMissing = raw.pruneMissing === true;
+  const scannedHarnesses = sanitizeScannedHarnesses(raw.scannedHarnesses);
   const harnesses = sanitizeBatchHarnesses(raw.harnesses);
   return {
     hostId,
     hostName,
     deviceId,
     syncedAt,
+    ...(pruneMissing ? { pruneMissing: true } : {}),
+    ...(scannedHarnesses ? { scannedHarnesses } : {}),
     ...(harnesses ? { harnesses } : {}),
     sessions,
   };

@@ -159,6 +159,8 @@ export function buildHostSessionSyncPayload(params: {
   hostName?: string;
   syncedAt?: string;
   hostname?: string;
+  pruneMissing?: boolean;
+  scannedHarnesses?: string[];
   harnesses?: HostHarnessSyncCapability[];
   sessions: HostHarnessSessionSummary[];
 }): HostHarnessSyncBatch {
@@ -172,6 +174,8 @@ export function buildHostSessionSyncPayload(params: {
     hostName,
     deviceId,
     syncedAt,
+    ...(params.pruneMissing ? { pruneMissing: true } : {}),
+    ...(params.scannedHarnesses && params.scannedHarnesses.length > 0 ? { scannedHarnesses: params.scannedHarnesses } : {}),
     ...(params.harnesses && params.harnesses.length > 0 ? { harnesses: params.harnesses } : {}),
     sessions: params.sessions,
   };
@@ -478,7 +482,13 @@ export async function runHostSessionSyncLoop(
       const hasDiscoveredModels = harnesses.some((h) => (h.models?.length ?? 0) > 0);
       const harnessesChanged = hasDiscoveredModels && harnessesFingerprint !== lastSyncedHarnessesFingerprint;
 
-      if (changed.length === 0 && !harnessesChanged) {
+      const isFullResync = lastFullResyncAtMs === undefined || fullResyncInProgress;
+      const scannedHarnesses = harnessFilter
+        ? [...harnessFilter]
+        : [...new Set(registry.list().map((scanner) => scanner.id.trim().toLowerCase()).filter(Boolean))];
+      const shouldEmptyPrune = isFullResync && scannedCount === 0 && scannedHarnesses.length > 0;
+
+      if (changed.length === 0 && !harnessesChanged && !shouldEmptyPrune) {
         if (lastFullResyncAtMs === undefined || fullResyncInProgress) {
           lastFullResyncAtMs = cycleNowMs;
           fullResyncInProgress = false;
@@ -493,6 +503,11 @@ export async function runHostSessionSyncLoop(
       } else {
         const hostname = hostnameImpl();
         const chunks = changed.length > 0 ? chunkHostSessions(changed, batchSize) : [[]];
+        const shouldPruneMissing = isFullResync
+          && scannedCount < limit
+          && changed.length === scannedCount
+          && chunks.length === 1
+          && scannedHarnesses.length > 0;
         let cycleError: string | undefined;
         let cycleUnsupported404 = false;
         let epochResyncTriggered = false;
@@ -506,6 +521,7 @@ export async function runHostSessionSyncLoop(
             hostName: options.hostName,
             hostname,
             syncedAt: nowImpl().toISOString(),
+            ...(shouldPruneMissing ? { pruneMissing: true, scannedHarnesses } : {}),
             ...(chunkIndex === 0 && harnesses.length > 0 ? { harnesses } : {}),
             sessions: chunk,
           });

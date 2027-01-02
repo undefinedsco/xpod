@@ -918,4 +918,185 @@ describe('HostSessionSyncService real drizzle-solid persistence & idempotency', 
       'only-10',
     ]);
   });
+
+  it('prunes vanished entries on POST /api/host-sessions/sync only when pruneMissing is true', async () => {
+    const catalog = new InMemoryHostSessionCatalogStore();
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, {
+      dataPlane: new HostSessionDataPlane({ catalog, router: new HostTransportRouter([]) }),
+    });
+    const auth = { type: 'solid', webId: WEB_ID, requestedPodUrl: POD_URL };
+    const headers = { 'x-xpod-pod-url': POD_URL };
+    const postSync = routes.get('POST /api/host-sessions/sync')!;
+    const getSessions = routes.get('GET /api/host-sessions')!;
+
+    const makeItem = (harnessId: string, nativeSessionId: string) => ({
+      harnessId,
+      harnessName: harnessId,
+      nativeSessionId,
+      title: `${harnessId} ${nativeSessionId}`,
+      status: 'completed',
+      resumable: true,
+      createdAt: '2026-12-30T01:00:00.000Z',
+      updatedAt: '2026-12-30T01:00:00.000Z',
+      messageCount: 1,
+    });
+
+    const seedDev1 = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_prune_1',
+        deviceId: 'dev_prune_1',
+        sessions: [
+          makeItem('codex', 'cx-keep'),
+          makeItem('codex', 'cx-gone'),
+          makeItem('claude-code', 'cc-keep'),
+        ],
+      },
+    });
+    expect(seedDev1.status).toBe(200);
+    expect(seedDev1.json.pruned).toBe(0);
+
+    const seedDev2 = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_prune_2',
+        deviceId: 'dev_prune_2',
+        sessions: [makeItem('codex', 'cx-other-dev')],
+      },
+    });
+    expect(seedDev2.status).toBe(200);
+
+    // Omitting pruneMissing keeps vanished entries intact.
+    const noPrune = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_prune_1',
+        deviceId: 'dev_prune_1',
+        sessions: [makeItem('codex', 'cx-keep')],
+      },
+    });
+    expect(noPrune.status).toBe(200);
+    expect(noPrune.json.pruned).toBe(0);
+
+    const afterNoPrune = await invokeRoute(getSessions, {
+      method: 'GET',
+      url: '/api/host-sessions?limit=50',
+      auth,
+      headers,
+    });
+    expect(afterNoPrune.json.sessions.map((s: any) => s.nativeSessionId).sort()).toEqual([
+      'cc-keep',
+      'cx-gone',
+      'cx-keep',
+      'cx-other-dev',
+    ]);
+
+    // Scoped pruneMissing removes only vanished codex entries on dev_prune_1.
+    const scopedPrune = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_prune_1',
+        deviceId: 'dev_prune_1',
+        pruneMissing: true,
+        scannedHarnesses: [' Codex ', ''],
+        sessions: [makeItem('codex', 'cx-keep')],
+      },
+    });
+    expect(scopedPrune.status).toBe(200);
+    expect(scopedPrune.json.pruned).toBe(1);
+
+    const afterScoped = await invokeRoute(getSessions, {
+      method: 'GET',
+      url: '/api/host-sessions?limit=50',
+      auth,
+      headers,
+    });
+    expect(afterScoped.json.sessions.map((s: any) => s.nativeSessionId).sort()).toEqual([
+      'cc-keep',
+      'cx-keep',
+      'cx-other-dev',
+    ]);
+
+    // Non-empty scannedHarnesses containing only invalid IDs must fail closed (prune nothing).
+    const invalidScope = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_prune_1',
+        deviceId: 'dev_prune_1',
+        pruneMissing: true,
+        scannedHarnesses: ['bad id!'],
+        sessions: [],
+      },
+    });
+    expect(invalidScope.status).toBe(200);
+    expect(invalidScope.json.pruned).toBe(0);
+
+    // Scoped empty full resync deletes the last remaining codex entry on dev_prune_1 only.
+    const emptyScopedPrune = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_prune_1',
+        deviceId: 'dev_prune_1',
+        pruneMissing: true,
+        scannedHarnesses: ['codex'],
+        sessions: [],
+      },
+    });
+    expect(emptyScopedPrune.status).toBe(200);
+    expect(emptyScopedPrune.json.pruned).toBe(1);
+
+    const afterEmptyScoped = await invokeRoute(getSessions, {
+      method: 'GET',
+      url: '/api/host-sessions?limit=50',
+      auth,
+      headers,
+    });
+    expect(afterEmptyScoped.json.sessions.map((s: any) => s.nativeSessionId).sort()).toEqual([
+      'cc-keep',
+      'cx-other-dev',
+    ]);
+
+    // Unscoped pruneMissing removes remaining dev_prune_1 entry while leaving dev_prune_2 intact.
+    const unscopedPrune = await invokeRoute(postSync, {
+      method: 'POST',
+      url: '/api/host-sessions/sync',
+      auth,
+      headers,
+      body: {
+        hostId: 'host_prune_1',
+        deviceId: 'dev_prune_1',
+        pruneMissing: true,
+        sessions: [],
+      },
+    });
+    expect(unscopedPrune.status).toBe(200);
+    expect(unscopedPrune.json.pruned).toBe(1);
+
+    const afterUnscoped = await invokeRoute(getSessions, {
+      method: 'GET',
+      url: '/api/host-sessions?limit=50',
+      auth,
+      headers,
+    });
+    expect(afterUnscoped.json.sessions.map((s: any) => s.nativeSessionId)).toEqual(['cx-other-dev']);
+  });
 });

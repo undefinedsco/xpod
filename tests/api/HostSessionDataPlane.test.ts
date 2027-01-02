@@ -54,6 +54,15 @@ function createMockRedis(): {
       const map = hashes.get(key);
       return map ? Object.fromEntries(map.entries()) : {};
     },
+    async hdel(key, ...fields) {
+      const map = hashes.get(key);
+      if (!map) return 0;
+      let deleted = 0;
+      for (const field of fields) {
+        if (map.delete(field)) deleted += 1;
+      }
+      return deleted;
+    },
     async expire(key, seconds) {
       ttls.set(key, seconds);
     },
@@ -1311,5 +1320,109 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
     const tiedList = await tiedStore.list(ALICE_WEB_ID, { limit: 3 });
     expect(countByHarness(tiedList)).toEqual({ antigravity: 2, codex: 1 });
     assertNewestFirst(tiedList);
+  });
+
+  it('prunes vanished device sessions with exact owner/device/harness scoping in both InMemory and Redis catalogs', async () => {
+    const nowMs = Date.parse('2026-12-30T12:00:00.000Z');
+    const inMem = new InMemoryHostSessionCatalogStore({ now: () => nowMs });
+    const mockRedis = createMockRedis();
+    const redisStore = new RedisHostSessionCatalogStore({ client: mockRedis.client });
+
+    const makeEntry = (
+      ownerWebId: string,
+      podUrl: string,
+      deviceId: string,
+      harnessId: string,
+      nativeSessionId: string,
+      updatedAtMs: number,
+    ): HostSessionCatalogEntry => ({
+      sessionKey: deriveHostSessionCatalogKey(deviceId, harnessId, nativeSessionId),
+      ownerWebId,
+      podUrl,
+      harnessId,
+      harnessName: harnessId,
+      nativeSessionId,
+      title: `${harnessId} ${nativeSessionId}`,
+      deviceId,
+      hostId: `host_${deviceId}`,
+      hostName: deviceId,
+      status: 'completed',
+      sessionStatus: 'completed',
+      resumable: true,
+      canTakeover: true,
+      canFork: true,
+      messageCount: 1,
+      createdAt: new Date(updatedAtMs - 1_000).toISOString(),
+      updatedAt: new Date(updatedAtMs).toISOString(),
+      syncedAt: new Date(nowMs).toISOString(),
+      surfaceRole: 'worker',
+      hideableAsWorker: true,
+      source: 'host-harness',
+    });
+
+    const aliceKeep = makeEntry(ALICE_WEB_ID, ALICE_POD, 'dev_1', 'codex', 'cx-keep', nowMs - 1_000);
+    const aliceGone1 = makeEntry(ALICE_WEB_ID, ALICE_POD, 'dev_1', 'codex', 'cx-gone-1', nowMs - 2_000);
+    const aliceGone2 = makeEntry(ALICE_WEB_ID, ALICE_POD, 'dev_1', 'codex', 'cx-gone-2', nowMs - 3_000);
+    const aliceOtherHarness = makeEntry(ALICE_WEB_ID, ALICE_POD, 'dev_1', 'claude-code', 'cc-keep', nowMs - 4_000);
+    const aliceOtherDevice = makeEntry(ALICE_WEB_ID, ALICE_POD, 'dev_2', 'codex', 'cx-dev2', nowMs - 5_000);
+    const bobSameDevice = makeEntry(BOB_WEB_ID, BOB_POD, 'dev_1', 'codex', 'cx-bob', nowMs - 6_000);
+
+    for (const store of [inMem, redisStore]) {
+      await store.upsertBatch(ALICE_WEB_ID, [
+        aliceKeep,
+        aliceGone1,
+        aliceGone2,
+        aliceOtherHarness,
+        aliceOtherDevice,
+      ]);
+      await store.upsertBatch(BOB_WEB_ID, [bobSameDevice]);
+      await store.upsertHarnesses?.(ALICE_WEB_ID, 'dev_1', [
+        {
+          ownerWebId: ALICE_WEB_ID,
+          deviceId: 'dev_1',
+          harnessId: 'codex',
+          harnessName: 'Codex',
+          supportsCreate: true,
+          syncedAt: new Date(nowMs).toISOString(),
+        },
+      ]);
+    }
+
+    // Inject a corrupt entry in Alice's Redis hash to verify pruning leaves unparseable records intact.
+    const aliceRedisKey = redisCatalogKey(ALICE_WEB_ID);
+    mockRedis.hashes.get(aliceRedisKey)!.set('corrupt_entry', '{not-json');
+
+    const keepSet = new Set([aliceKeep.sessionKey]);
+    const harnessScope = new Set([' CODEX ']);
+    const memPrunedScoped = await inMem.pruneDeviceSessions(ALICE_WEB_ID, 'dev_1', keepSet, harnessScope);
+    const redisPrunedScoped = await redisStore.pruneDeviceSessions(ALICE_WEB_ID, 'dev_1', keepSet, harnessScope);
+    expect(memPrunedScoped).toBe(2);
+    expect(redisPrunedScoped).toBe(2);
+
+    const expectedAfterScoped = [
+      aliceKeep.sessionKey,
+      aliceOtherHarness.sessionKey,
+      aliceOtherDevice.sessionKey,
+    ];
+    expect((await inMem.list(ALICE_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual(expectedAfterScoped);
+    expect((await redisStore.list(ALICE_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual(expectedAfterScoped);
+    expect(mockRedis.hashes.get(aliceRedisKey)?.has(aliceGone1.sessionKey)).toBe(false);
+    expect(mockRedis.hashes.get(aliceRedisKey)?.has(aliceGone2.sessionKey)).toBe(false);
+    expect(mockRedis.hashes.get(aliceRedisKey)?.has('corrupt_entry')).toBe(true);
+    expect((await redisStore.list(BOB_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual([bobSameDevice.sessionKey]);
+    expect((await inMem.list(BOB_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual([bobSameDevice.sessionKey]);
+    expect(await redisStore.listHarnesses(ALICE_WEB_ID, 'dev_1')).toHaveLength(1);
+
+    // Unscoped prune on (ALICE_WEB_ID, 'dev_1') removes the remaining claude-code entry on dev_1 only.
+    const memPrunedAll = await inMem.pruneDeviceSessions(ALICE_WEB_ID, 'dev_1', keepSet);
+    const redisPrunedAll = await redisStore.pruneDeviceSessions(ALICE_WEB_ID, 'dev_1', keepSet);
+    expect(memPrunedAll).toBe(1);
+    expect(redisPrunedAll).toBe(1);
+
+    const expectedAfterAll = [aliceKeep.sessionKey, aliceOtherDevice.sessionKey];
+    expect((await inMem.list(ALICE_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual(expectedAfterAll);
+    expect((await redisStore.list(ALICE_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual(expectedAfterAll);
+    expect((await redisStore.list(BOB_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual([bobSameDevice.sessionKey]);
+    expect(await redisStore.listHarnesses(ALICE_WEB_ID, 'dev_1')).toHaveLength(1);
   });
 });

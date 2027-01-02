@@ -83,6 +83,8 @@ export interface HostHarnessSyncBatch {
   deviceId: string;
   syncedAt: string;
   webrtcSupported?: boolean;
+  pruneMissing?: boolean;
+  scannedHarnesses?: string[];
   harnesses?: HostHarnessSyncCapability[];
   sessions: HostHarnessSessionSummary[];
 }
