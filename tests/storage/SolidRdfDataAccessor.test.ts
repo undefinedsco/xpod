@@ -315,6 +315,72 @@ describe('SolidRdfDataAccessor', () => {
     }
   });
 
+  it.each([
+    [
+      'fails closed for an empty allowedGraphUrls list',
+      { basePath: `${baseUrl}alice/`, mode: 'read', allowedGraphUrls: [] },
+      { mode: 'read', basePath: `${baseUrl}alice/`, deniedGraphPrefixes: [`${baseUrl}alice/`] },
+    ],
+    [
+      'fails closed for an empty allowedSourceUrls list',
+      { basePath: `${baseUrl}alice/`, mode: 'read', allowedSourceUrls: [] },
+      { mode: 'read', basePath: `${baseUrl}alice/`, deniedGraphPrefixes: [`${baseUrl}alice/`] },
+    ],
+    [
+      'strips basePath when forwarding a non-empty allowedGraphUrls allow-list',
+      {
+        basePath: `${baseUrl}alice/`,
+        mode: 'read',
+        allowedGraphUrls: [`${baseUrl}alice/public.ttl`, 'https://other.example/b.ttl'],
+      },
+      {
+        mode: 'read',
+        allowedGraphUrls: [`${baseUrl}alice/public.ttl`],
+      },
+    ],
+    [
+      'preserves deny-list scopes unchanged',
+      {
+        basePath: `${baseUrl}alice/`,
+        mode: 'read',
+        deniedGraphUrls: [`${baseUrl}alice/private.ttl`],
+      },
+      {
+        basePath: `${baseUrl}alice/`,
+        mode: 'read',
+        deniedGraphUrls: [`${baseUrl}alice/private.ttl`],
+      },
+    ],
+  ])('native prepareSparqlUpdate %s', async (_name, inputScope, expectedScope) => {
+    const container = `${baseUrl}alice/`;
+    const sparqlQuery = vi.fn().mockResolvedValue({
+      status: 'ok',
+      mediaType: 'application/vnd.xpod.rdf-prepared-delta+json;version=1',
+      body: JSON.stringify({ version: 1, graphs: [] }),
+    });
+    const nativeEngine = {
+      open: vi.fn(),
+      close: vi.fn(),
+      refreshDerivedIndexes: vi.fn(),
+      sparqlQuery,
+    } as any;
+    const nativeAccessor = new SolidRdfDataAccessor(nativeEngine, new SimpleIdentifierStrategy(baseUrl));
+    try {
+      await nativeAccessor.prepareSparqlUpdate(
+        `INSERT { GRAPH <${container}target.ttl> { <urn:x> <urn:p> ?o } } WHERE { GRAPH <${container}private.ttl> { ?s <urn:p> ?o } }`,
+        container,
+        inputScope,
+      );
+      expect(sparqlQuery).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({
+        basePath: container,
+        operation: 'prepareUpdate',
+        accessScope: expectedScope,
+      }));
+    } finally {
+      await nativeAccessor.finalize();
+    }
+  });
+
   it('prepares a public RDF query update delta when no native QLever seam exists', async () => {
     const id = { path: `${baseUrl}alice/public-prepared.ttl` };
     const { literal, namedNode, quad } = DataFactory;

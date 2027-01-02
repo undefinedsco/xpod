@@ -479,11 +479,76 @@ describe('SubgraphSparqlHttpHandler', () => {
           basePath: 'http://localhost:3000/alice/',
           mode: 'read',
           principal: 'https://example.org/alice#me',
-          deniedGraphUrls: [privateGraph],
+          allowedGraphUrls: ['http://localhost:3000/alice/public.ttl'],
         }),
         { defaultDataset: 'scopedUnion' },
       );
+      expect(mockQueryEngine.queryBindings.mock.calls.at(-1)![2].deniedGraphUrls).toBeUndefined();
       expect(mockAuthorizer.handleSafe).toHaveBeenCalledTimes(3);
+    });
+
+    it('should omit newly created graphs from the allow-list when they appear after listing', async () => {
+      const query = '/alice/-/sparql?query=SELECT%20*%20WHERE%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D';
+      const publicGraph = 'http://localhost:3000/alice/public.ttl';
+      const racePrivateGraph = 'http://localhost:3000/alice/race-private.ttl';
+      const listed = new Set([ publicGraph ]);
+
+      mockQueryEngine.listGraphs.mockResolvedValue(listed);
+      mockAuthorizer.handleSafe.mockImplementation(async ({ requestedModes }: any) => {
+        if ([ ...requestedModes.keys() ][0].path === publicGraph) {
+          // Simulate a concurrent private file created between listGraphs and query execution.
+          listed.add(racePrivateGraph);
+        }
+      });
+      mockQueryEngine.queryBindings.mockResolvedValue({
+        [Symbol.asyncIterator]: () => ({
+          next: () => Promise.resolve({ done: true }),
+        }),
+        metadata: () => Promise.resolve({ variables: [] }),
+      });
+
+      await handler.handle({ request: createMockRequest(query), response: createMockResponse() });
+
+      const scope = mockQueryEngine.queryBindings.mock.calls.at(-1)![2];
+      expect(scope.allowedGraphUrls).toEqual([ publicGraph ]);
+      expect(scope.allowedGraphUrls).not.toContain(racePrivateGraph);
+      expect(scope.deniedGraphUrls).toBeUndefined();
+    });
+
+    it('should fail closed with an empty allow-list when no graphs are authorized or listed', async () => {
+      const query = '/alice/-/sparql?query=SELECT%20*%20WHERE%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D';
+      mockQueryEngine.listGraphs.mockResolvedValue(new Set());
+      mockQueryEngine.queryBindings.mockResolvedValue({
+        [Symbol.asyncIterator]: () => ({
+          next: () => Promise.resolve({ done: true }),
+        }),
+        metadata: () => Promise.resolve({ variables: [] }),
+      });
+
+      await handler.handle({ request: createMockRequest(query), response: createMockResponse() });
+
+      const scope = mockQueryEngine.queryBindings.mock.calls.at(-1)![2];
+      expect(scope.allowedGraphUrls).toEqual([]);
+      expect(scope.deniedGraphUrls).toBeUndefined();
+      expect(scope.version).toBe('graphs:0:allowed:none');
+    });
+
+    it('should keep scope.version bounded with a digest when many graphs are allowed', async () => {
+      const query = '/alice/-/sparql?query=SELECT%20*%20WHERE%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D';
+      const manyGraphs = Array.from({ length: 200 }, (_, i) => `http://localhost:3000/alice/doc-${i}.ttl`);
+      mockQueryEngine.listGraphs.mockResolvedValue(new Set(manyGraphs));
+      mockQueryEngine.queryBindings.mockResolvedValue({
+        [Symbol.asyncIterator]: () => ({
+          next: () => Promise.resolve({ done: true }),
+        }),
+        metadata: () => Promise.resolve({ variables: [] }),
+      });
+
+      await handler.handle({ request: createMockRequest(query), response: createMockResponse() });
+
+      const scope = mockQueryEngine.queryBindings.mock.calls.at(-1)![2];
+      expect(scope.allowedGraphUrls).toHaveLength(200);
+      expect(scope.version).toMatch(/^graphs:200:allowed:200:[0-9a-f]{64}$/);
     });
 
     it('should authorize each distinct graph resource once per SELECT', async () => {
@@ -524,7 +589,7 @@ describe('SubgraphSparqlHttpHandler', () => {
         metadata: () => Promise.resolve({ variables: [] }),
       });
 
-      // First request: the child graph is denied and must land in the access scope.
+      // First request: the child graph is denied and must be excluded from the allow-list.
       mockAuthorizer.handleSafe.mockImplementation(async ({ requestedModes }: any) => {
         if ([ ...requestedModes.keys() ][0].path === privateGraph) {
           throw new Error('child graph read denied');
@@ -532,20 +597,22 @@ describe('SubgraphSparqlHttpHandler', () => {
       });
       await handler.handle({ request: createMockRequest(query), response: createMockResponse() });
       const firstScope = mockQueryEngine.queryBindings.mock.calls.at(-1)![2];
-      expect(firstScope.deniedGraphUrls).toEqual([ privateGraph ]);
+      expect(firstScope.allowedGraphUrls).toEqual([]);
+      expect(firstScope.deniedGraphUrls).toBeUndefined();
 
       // Second request with the same credentials/base but now allowed: the stale denial must not be reused.
       mockAuthorizer.handleSafe.mockImplementation(async () => undefined);
       await handler.handle({ request: createMockRequest(query), response: createMockResponse() });
       const secondScope = mockQueryEngine.queryBindings.mock.calls.at(-1)![2];
+      expect(secondScope.allowedGraphUrls).toEqual([ privateGraph ]);
       expect(secondScope.deniedGraphUrls).toBeUndefined();
     });
 
-    it('should deny both a resource and its metadata alias when the shared resource is denied', async () => {
+    it('should exclude both a resource and its metadata alias when the shared resource is denied, and omit metadata aliases when allowed', async () => {
       const query = '/alice/-/sparql?query=SELECT%20*%20WHERE%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D';
       const resource = 'http://localhost:3000/alice/private.ttl';
       const metaAlias = `meta:${resource}`;
-      // Both graphs resolve to the same resource, so one decision must deny the whole group.
+      // Both graphs resolve to the same resource, so one decision must control the whole group.
       mockQueryEngine.listGraphs.mockResolvedValue(new Set([ resource, metaAlias ]));
       mockAuthorizer.handleSafe.mockImplementation(async ({ requestedModes }: any) => {
         if ([ ...requestedModes.keys() ][0].path === resource) {
@@ -561,13 +628,20 @@ describe('SubgraphSparqlHttpHandler', () => {
 
       await handler.handle({ request: createMockRequest(query), response: createMockResponse() });
 
-      const scope = mockQueryEngine.queryBindings.mock.calls.at(-1)![2];
-      // Every alias of the denied resource must be excluded; denying only the first graph would leak the alias.
-      expect(scope.deniedGraphUrls).toEqual([ metaAlias, resource ].sort());
+      const deniedScope = mockQueryEngine.queryBindings.mock.calls.at(-1)![2];
+      // Neither alias is allowed when the resource is denied.
+      expect(deniedScope.allowedGraphUrls).toEqual([]);
+      expect(deniedScope.deniedGraphUrls).toBeUndefined();
       // The base request still asks for Read (mode unchanged by the dedupe).
       const baseCall = mockAuthorizer.handleSafe.mock.calls.find((call) =>
         [ ...call[0].requestedModes.keys() ].some((identifier) => identifier.path === 'http://localhost:3000/alice/'));
       expect([ ...baseCall![0].requestedModes.values() ].flat()).toContain(PERMISSIONS.Read);
+
+      // Even when the resource is allowed, ordinary read scopes keep `meta:` facets invisible.
+      mockAuthorizer.handleSafe.mockImplementation(async () => undefined);
+      await handler.handle({ request: createMockRequest(query), response: createMockResponse() });
+      const allowedScope = mockQueryEngine.queryBindings.mock.calls.at(-1)![2];
+      expect(allowedScope.allowedGraphUrls).toEqual([ resource ]);
     });
 
     it('should authorize prefixed metadata graphs against their source resource', async () => {
@@ -598,10 +672,11 @@ describe('SubgraphSparqlHttpHandler', () => {
         expect.any(String),
         'http://localhost:3000/alice/',
         expect.objectContaining({
-          deniedGraphUrls: [privateMetaGraph],
+          allowedGraphUrls: [],
         }),
         { defaultDataset: 'scopedUnion' },
       );
+      expect(mockQueryEngine.queryBindings.mock.calls.at(-1)![2].deniedGraphUrls).toBeUndefined();
       const checkedIdentifiers = mockAuthorizer.handleSafe.mock.calls.map((call) => [...call[0].requestedModes.keys()][0].path);
       expect(checkedIdentifiers).toContain(privateResource);
     });
@@ -933,6 +1008,7 @@ describe('SubgraphSparqlHttpHandler', () => {
         expect.objectContaining({
           basePath: 'http://localhost:3000/alice/',
           mode: 'read',
+          allowedGraphUrls: [],
         }),
       );
       expect(mockQueryEngine.queryVoid).toHaveBeenCalledWith(
@@ -944,6 +1020,7 @@ describe('SubgraphSparqlHttpHandler', () => {
         }),
         undefined,
       );
+      expect(mockQueryEngine.queryVoid.mock.calls.at(-1)![2].allowedGraphUrls).toBeUndefined();
     });
 
     it('should pass ACL/ACR read scope into UPDATE WHERE execution', async () => {
