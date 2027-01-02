@@ -311,8 +311,14 @@ export async function createMountedKeyInUi(page: Page, phase: MountedPodPermissi
   } finally { page.off('response', response); }
 }
 
-/** Send once in the real renderer using the wrapper the user UI just issued.
- * Body equality and the observed network count are separate mandatory facts.
+/** A model may add words or misspell the marker. That says nothing about the
+ * product, so it is asked again; only an exact answer is ever accepted.
+ */
+const FIRST_CHAT_ATTEMPTS = 3;
+const WORDING: readonly ChatMismatch[] = ['extra-words', 'other-answer'];
+
+/** Ask in the real renderer using the wrapper the user UI just issued.
+ * Body equality and one observed request per question are separate mandatory facts.
  */
 export async function acceptMountedFirstChat(page: Page, input: {
   gateway: string; podUrl: string; key: string; model: string; marker: string;
@@ -322,20 +328,22 @@ export async function acceptMountedFirstChat(page: Page, input: {
   const observe = (request: Request): void => { if (request.url() === endpoint && request.method() === 'POST') dispatches++; };
   page.on('request', observe);
   try {
-    const result = await page.evaluate(async input => {
-      if (new URL(input.endpoint).origin !== window.location.origin) throw new Error('Chat is outside the owned Gateway');
-      const response = await fetch(input.endpoint, { method: 'POST', redirect: 'error',
-        headers: { Authorization: `Bearer ${input.key}`, 'X-Xpod-Pod-Url': input.podUrl, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ model: input.model, messages: [{ role: 'user', content: `Reply exactly ${input.marker}` }], temperature: 0, max_tokens: input.maxOutputTokens }),
-        signal: AbortSignal.timeout(90_000) });
-      return { status: response.status, body: await response.json() as unknown };
-    }, { ...input, endpoint, maxOutputTokens: CHAT_ACCEPTANCE_MAX_OUTPUT_TOKENS });
-    const mismatch = chatCompletionMismatch(result.body, input.marker);
-    const failed = result.status !== 200 ? 'status' : mismatch ?? (dispatches !== 1 ? 'dispatch-count' : undefined);
-    if (failed) {
+    for (let attempt = 1; ; attempt += 1) {
+      dispatches = 0;
+      const result = await page.evaluate(async input => {
+        if (new URL(input.endpoint).origin !== window.location.origin) throw new Error('Chat is outside the owned Gateway');
+        const response = await fetch(input.endpoint, { method: 'POST', redirect: 'error',
+          headers: { Authorization: `Bearer ${input.key}`, 'X-Xpod-Pod-Url': input.podUrl, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ model: input.model, messages: [{ role: 'user', content: `Reply exactly ${input.marker}` }], temperature: 0, max_tokens: input.maxOutputTokens }),
+          signal: AbortSignal.timeout(90_000) });
+        return { status: response.status, body: await response.json() as unknown };
+      }, { ...input, endpoint, maxOutputTokens: CHAT_ACCEPTANCE_MAX_OUTPUT_TOKENS });
+      const mismatch = chatCompletionMismatch(result.body, input.marker);
+      const failed = result.status !== 200 ? 'status' : dispatches !== 1 ? 'dispatch-count' : mismatch;
+      if (!failed) return { status: 200, bodyMatches: true, dispatches: 1 };
+      if (attempt < FIRST_CHAT_ATTEMPTS && WORDING.some(wording => wording === failed)) continue;
       throw new PackagedOperationError(`first-chat:${failed}`, new Error(`Actual Chat failed: HTTP ${result.status}, ${dispatches} dispatches`));
     }
-    return { status: 200, bodyMatches: true, dispatches: 1 };
   } finally { page.off('request', observe); }
 }
 

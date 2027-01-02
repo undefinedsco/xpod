@@ -323,7 +323,7 @@ it('rejects an internal invocation before dispatching a Pod models request', asy
 });
 
 
-it.each(['complete', 'truncated', 'wrong-body', 'rejected'] as const)('checks a single real-protocol Chat response with a reasoning budget (%s)', async outcome => {
+it.each(['complete', 'truncated', 'wrong-body', 'wrong-once', 'rejected'] as const)('checks a real-protocol Chat response with a reasoning budget (%s)', async outcome => {
   const { acceptMountedFirstChat } = await import('../../scripts/helpers/packaged-desktop-operations');
   const endpoint = 'http://127.0.0.1:41234/v1/chat/completions';
   const marker = 'XPOD_REASONING_BUDGET';
@@ -332,12 +332,14 @@ it.each(['complete', 'truncated', 'wrong-body', 'rejected'] as const)('checks a 
     on: vi.fn((_event: string, handler: typeof onRequest) => { onRequest = handler; }),
     off: vi.fn(), evaluate: async (fn: Function, input: unknown) => fn(input),
   } as unknown as Page;
+  let asked = 0;
   const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+    asked += 1;
     onRequest!({ url: () => endpoint, method: () => 'POST' });
     const request = JSON.parse(String(init.body));
     const complete = request.max_tokens >= 512 && outcome !== 'truncated';
     return new Response(JSON.stringify({ choices: [{ message: {
-      content: complete ? outcome === 'wrong-body' ? 'unrelated' : marker : 'XPOD_',
+      content: complete ? outcome === 'wrong-body' || (outcome === 'wrong-once' && asked === 1) ? 'unrelated' : marker : 'XPOD_',
       reasoning_content: 'Reasoning consumes the small output budget first.',
     }, finish_reason: complete ? 'stop' : 'length' }] }), { status: outcome === 'rejected' ? 401 : 200 });
   });
@@ -346,13 +348,13 @@ it.each(['complete', 'truncated', 'wrong-body', 'rejected'] as const)('checks a 
   try {
     const request = acceptMountedFirstChat(page, { gateway: 'http://127.0.0.1:41234/',
       podUrl: 'https://pod.example/a/', key: 'sk-owned-credential', model: 'reasoning-model', marker });
-    if (outcome === 'complete') await expect(request).resolves.toEqual({ status: 200, bodyMatches: true, dispatches: 1 });
+    if (outcome === 'complete' || outcome === 'wrong-once') await expect(request).resolves.toEqual({ status: 200, bodyMatches: true, dispatches: 1 });
     else {
       await expect(request).rejects.toMatchObject({
         condition: { truncated: 'first-chat:unfinished', 'wrong-body': 'first-chat:other-answer', rejected: 'first-chat:status' }[outcome],
       });
     }
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes({ 'wrong-body': 3, 'wrong-once': 2 }[outcome as string] ?? 1);
     const body = JSON.parse(String(fetch.mock.calls[0][1].body));
     expect(body.max_tokens).toBeGreaterThanOrEqual(512);
     expect(body.max_tokens).toBeLessThanOrEqual(1024);

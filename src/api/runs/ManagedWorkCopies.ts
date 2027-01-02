@@ -805,6 +805,8 @@ const MAX_FILE_BYTES = 64 * 1024 * 1024;
 const MAX_TOTAL_BYTES = 1024 * 1024 * 1024;
 const MAX_ENTRIES = 100_000;
 const MAX_METADATA_FILES = 20_000;
+/** A commit starts git's maintenance in the background. Its lock is an empty file, and stays when the task ends first. */
+const MAINTENANCE_LOCK = 'maintenance.lock';
 const SHA_PATTERN = /[0-9a-f]{40}(?:[0-9a-f]{24})?/gu;
 
 function oneLine(text: string): string {
@@ -862,7 +864,11 @@ async function buildTrustedGitDirectory(copy: string, gitDir: string, commit: st
   const objectStat = await lstat(objects);
   if (!objectStat.isDirectory() || objectStat.isSymbolicLink() || await realpath(objects) !== objects) checkFailed();
   for (const name of await readdir(objects)) {
-    const entry = await lstat(path.join(objects, name));
+    const entry = await lstat(path.join(objects, name)).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === 'ENOENT' && name === MAINTENANCE_LOCK) return undefined;
+      throw error;
+    });
+    if (!entry || (name === MAINTENANCE_LOCK && entry.isFile())) continue;
     if (entry.isSymbolicLink() || !entry.isDirectory()) checkFailed();
   }
   for (const name of [ 'alternates', 'http-alternates' ]) {

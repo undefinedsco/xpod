@@ -320,6 +320,23 @@ describe.each(runners)('saving a work copy with %s', (name, makeRunner) => {
     await expect(m.saveChanges(nested.copyId, { title: 'Nested' })).rejects.toMatchObject({ code: 'check_failed' });
   });
 
+  run('saves a copy whose git maintenance was still running, but no other file among its objects', async () => {
+    const m = await manager();
+    const copy = await copyOf(m);
+    writeFileSync(path.join(copy.directory, 'c.txt'), 'c\n');
+    const objects = path.join(copy.directory, '.git', 'objects');
+    writeFileSync(path.join(objects, 'maintenance.lock'), '');
+    await expect(m.saveChanges(copy.copyId, { title: 'Maintained' })).resolves.toMatchObject({ saved: true });
+
+    for (const [ key, name ] of [ [ 'other', 'other.lock' ], [ 'link', 'maintenance.lock' ] ]) {
+      const refused = await copyOf(m, key);
+      writeFileSync(path.join(refused.directory, 'c.txt'), 'c\n');
+      const target = path.join(refused.directory, '.git', 'objects', name);
+      if (key === 'link') symlinkSync('/dev/null', target); else writeFileSync(target, '');
+      await expect(m.saveChanges(refused.copyId, { title: 'Refused' })).rejects.toMatchObject({ code: 'check_failed' });
+    }
+  });
+
   run('never runs anything the copy\'s git settings, hooks or attributes name', async () => {
     const m = await manager();
     const copy = await copyOf(m);
