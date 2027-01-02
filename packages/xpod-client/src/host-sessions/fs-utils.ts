@@ -26,6 +26,7 @@ const HEAD_SAMPLE_BYTES = 64 * 1024;
 const DEFAULT_MAX_WALK_DEPTH = 6;
 const DEFAULT_DISCOVERY_MULTIPLIER = 4;
 const MIN_DISCOVERY_CANDIDATES = 40;
+export const MAX_TARGET_DISCOVERY_CANDIDATES = 10_000;
 
 export function resolveHomeDir(options: HostHarnessScanOptions): string {
   return options.homeDir?.trim() || os.homedir();
@@ -72,10 +73,67 @@ export function resolveMaxFileBytes(options: HostHarnessScanOptions): number {
 }
 
 export function resolveDiscoveryCap(options: HostHarnessScanOptions): number {
+  if (options.nativeSessionId?.trim()) {
+    return MAX_TARGET_DISCOVERY_CANDIDATES;
+  }
   // Read extra candidates when filtering by cwd or skipping empty/meta-only logs.
   const limit = resolveScanLimit(options);
   const multiplier = options.cwd ? 10 : DEFAULT_DISCOVERY_MULTIPLIER;
   return Math.max(MIN_DISCOVERY_CANDIDATES, limit * multiplier);
+}
+
+export interface ScanSessionCandidatesHandlers<TCandidate> {
+  matchesHint?: (candidate: TCandidate, targetSessionId: string) => boolean;
+  parse: (candidate: TCandidate) => Promise<HostHarnessSessionSummary | null>;
+}
+
+/**
+ * Shared candidate scanning engine for all host-session scanners.
+ * When `options.nativeSessionId` is provided, hint-matched candidates are tried
+ * first and scanning continues until an exact match is found (never truncated
+ * by `options.limit`). Otherwise, candidates are parsed in order up to
+ * `resolveScanLimit(options)`.
+ */
+export async function scanSessionCandidates<TCandidate>(
+  candidates: readonly TCandidate[],
+  options: HostHarnessScanOptions,
+  handlers: ScanSessionCandidatesHandlers<TCandidate>,
+): Promise<HostHarnessSessionSummary[]> {
+  const targetSessionId = options.nativeSessionId?.trim() || undefined;
+  if (targetSessionId) {
+    const prioritized: TCandidate[] = [];
+    const fallback: TCandidate[] = [];
+    if (handlers.matchesHint) {
+      for (const candidate of candidates) {
+        if (handlers.matchesHint(candidate, targetSessionId)) {
+          prioritized.push(candidate);
+        } else {
+          fallback.push(candidate);
+        }
+      }
+    } else {
+      fallback.push(...candidates);
+    }
+
+    for (const candidate of [...prioritized, ...fallback]) {
+      const summary = await handlers.parse(candidate);
+      if (!summary || summary.nativeSessionId !== targetSessionId) continue;
+      if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
+      return [summary];
+    }
+    return [];
+  }
+
+  const limit = resolveScanLimit(options);
+  const results: HostHarnessSessionSummary[] = [];
+  for (const candidate of candidates) {
+    if (results.length >= limit) break;
+    const summary = await handlers.parse(candidate);
+    if (!summary) continue;
+    if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
+    results.push(summary);
+  }
+  return results;
 }
 
 /**
@@ -311,6 +369,7 @@ export interface FinalizeSessionInput {
   resumable?: boolean;
   canTakeover?: boolean;
   canFork?: boolean;
+  canMigrate?: boolean;
   executorId?: string;
   messages: HostHarnessSessionMessage[];
   fileMtimeMs: number;
@@ -369,6 +428,7 @@ export function finalizeSession(
     resumable: input.resumable === true,
     ...(input.canTakeover !== undefined ? { canTakeover: input.canTakeover } : {}),
     ...(input.canFork !== undefined ? { canFork: input.canFork } : {}),
+    ...(input.canMigrate !== undefined ? { canMigrate: input.canMigrate } : {}),
     ...(input.executorId ? { executorId: input.executorId } : {}),
     createdAt,
     updatedAt,

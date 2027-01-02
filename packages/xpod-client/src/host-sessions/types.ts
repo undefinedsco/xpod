@@ -37,6 +37,7 @@ export interface HostHarnessSessionSummary {
   resumable: boolean;
   canTakeover?: boolean;
   canFork?: boolean;
+  canMigrate?: boolean;
   canContinueWhileActive?: boolean;
   canQueueUntilIdle?: boolean;
   executorId?: string;
@@ -59,6 +60,12 @@ export interface HostHarnessScanOptions {
   maxFileBytes?: number;
   harnessIds?: string[];
 }
+
+export type HostHarnessFindSessionOptions =
+  Omit<HostHarnessScanOptions, 'harnessIds' | 'limit' | 'perHarnessLimit'> & {
+    harnessId: string;
+    nativeSessionId: string;
+  };
 
 export interface HostHarnessSessionScanner {
   readonly id: string;

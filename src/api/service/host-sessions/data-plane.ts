@@ -231,6 +231,7 @@ export class HostSessionDataPlane {
         resumable: session.resumable,
         canTakeover: session.canTakeover,
         canFork: session.canFork,
+        ...(typeof session.canMigrate === 'boolean' ? { canMigrate: session.canMigrate } : {}),
         ...(typeof session.canContinueWhileActive === 'boolean' ? { canContinueWhileActive: session.canContinueWhileActive } : {}),
         ...(typeof session.canQueueUntilIdle === 'boolean' ? { canQueueUntilIdle: session.canQueueUntilIdle } : {}),
         ...(session.executorId ? { executorId: session.executorId } : {}),
@@ -464,9 +465,13 @@ export class HostSessionDataPlane {
     };
     const canContinueWhileActive = entry.canContinueWhileActive === true || adapterCaps.canContinueWhileActive === true;
     const canQueueUntilIdle = entry.canQueueUntilIdle === true || adapterCaps.canQueueUntilIdle === true;
+    const canMigrate = entry.canMigrate === true || adapterCaps.canMigrate === true;
     const actionCapabilities = {
       canTakeover: entry.canTakeover && adapterCaps.canTakeover,
       canFork: entry.canFork && adapterCaps.canFork,
+      ...(typeof entry.canMigrate === 'boolean' || typeof adapterCaps.canMigrate === 'boolean'
+        ? { canMigrate }
+        : {}),
       ...(typeof entry.canContinueWhileActive === 'boolean' || typeof adapterCaps.canContinueWhileActive === 'boolean'
         ? { canContinueWhileActive }
         : {}),
@@ -573,6 +578,47 @@ export class HostSessionDataPlane {
             ...(queuedMessageId ? { queuedMessageId } : {}),
             replyText: typeof routed.result.replyText === 'string' ? routed.result.replyText : '',
             sessionKey: entry.sessionKey,
+            nativeSessionId: entry.nativeSessionId,
+            mode,
+            transportId: routed.transportId,
+          },
+        };
+      }
+
+      if (mode === 'fork' && routed.result.migrated === true) {
+        const replyText = typeof routed.result.replyText === 'string' ? routed.result.replyText : undefined;
+        const nowIso = this.now().toISOString();
+        const migratedModel = typeof routed.result.model === 'string' && routed.result.model.trim()
+          ? routed.result.model.trim()
+          : entry.model;
+        const { sourcePath: _droppedAppSourcePath, ...entryWithoutSourcePath } = entry;
+
+        await this.catalog.upsertBatch(ownerWebId, [ {
+          ...entryWithoutSourcePath,
+          ...(migratedModel ? { model: migratedModel } : {}),
+          status: 'completed',
+          sessionStatus: 'completed',
+          resumable: true,
+          canTakeover: true,
+          canFork: true,
+          canMigrate: false,
+          canContinueWhileActive: true,
+          messageCount: entry.messageCount + 2,
+          ...(replyText ? { lastMessagePreview: sanitizeHostSessionText(replyText, 240) } : {}),
+          updatedAt: nowIso,
+          syncedAt: nowIso,
+        } ]);
+
+        return {
+          statusCode: 200,
+          payload: {
+            ...routed.result,
+            migrated: true,
+            sessionKey: entry.sessionKey,
+            sourceThreadId: entry.sessionKey,
+            sourceThreadIri,
+            threadId: entry.sessionKey,
+            threadIri: sourceThreadIri,
             nativeSessionId: entry.nativeSessionId,
             mode,
             transportId: routed.transportId,

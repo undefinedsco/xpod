@@ -10,14 +10,13 @@ import {
   finalizeSession,
   isRecord,
   listFilesByMtime,
-  matchesCwdFilter,
   normalizeIsoTimestamp,
   parseJsonLines,
   readBoundedJsonl,
   resolveDiscoveryCap,
   resolveHomeDir,
   resolveMaxFileBytes,
-  resolveScanLimit,
+  scanSessionCandidates,
 } from '../fs-utils.js';
 import type {
   HostHarnessScanOptions,
@@ -97,39 +96,11 @@ export class ClaudeCodeSessionScanner implements HostHarnessSessionScanner {
       return false;
     };
 
-    const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);
-    const targetSessionId = options.nativeSessionId?.trim() || undefined;
-    const results: HostHarnessSessionSummary[] = [];
-
-    if (targetSessionId) {
-      const targetFileName = `${targetSessionId}.jsonl`;
-      const exactMatch = files.find((file) => path.basename(file.path) === targetFileName);
-      if (exactMatch) {
-        const summary = await this.parseFile(exactMatch.path, exactMatch.mtimeMs, maxBytes, options, isOwnedByRemoteControl);
-        if (summary && summary.nativeSessionId === targetSessionId && matchesCwdFilter(summary.cwd, options.cwd)) {
-          return [summary];
-        }
-      }
-      for (const file of files) {
-        if (file === exactMatch) continue;
-        const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options, isOwnedByRemoteControl);
-        if (!summary || summary.nativeSessionId !== targetSessionId) continue;
-        if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
-        return [summary];
-      }
-      return [];
-    }
-
-    for (const file of files) {
-      if (results.length >= limit) break;
-      const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options, isOwnedByRemoteControl);
-      if (!summary) continue;
-      if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
-      results.push(summary);
-    }
-
-    return results;
+    return scanSessionCandidates(files, options, {
+      matchesHint: (file, id) => path.basename(file.path) === `${id}.jsonl`,
+      parse: (file) => this.parseFile(file.path, file.mtimeMs, maxBytes, options, isOwnedByRemoteControl),
+    });
   }
 
   private async parseFile(

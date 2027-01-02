@@ -21,6 +21,7 @@ import { serializeSparqlIri } from './RdfSparqlSerialization';
 import { RdfSparqlBindings } from './RdfSparqlBindings';
 import type {
   RdfEngineLike,
+  RdfNativeSparqlAccessScope,
   RdfNativeSparqlResult,
 } from './types';
 
@@ -35,6 +36,24 @@ const XPOD_RDF_STATUS_BACKEND_ERROR = 100;
 const CONCURRENT_TERM_RESOLUTION_RETRY_DELAYS_MS = [ 25, 75 ] as const;
 const OVERALL_RESULT_TERM_RESOLUTION_ERROR_RE =
   /^(?:Native SPARQL engine failed:\s*)?failed to resolve QLever result terms\b/i;
+
+/**
+ * In an access scope every condition has to hold, and an empty list allows nothing.
+ * The native engine allows a graph that is listed OR lies below the base path, and
+ * takes an empty list for no condition. So a list is sent alone, cut down to the
+ * base path, and where nothing is allowed the base path itself is denied.
+ */
+function nativeAccessScope(scope: RdfAccessScope | undefined): RdfNativeSparqlAccessScope | undefined {
+  if (!scope || (scope.allowedGraphUrls === undefined && scope.allowedSourceUrls?.length !== 0)) {
+    return scope;
+  }
+  const { basePath, allowedGraphUrls, allowedSourceUrls, ...conditions } = scope;
+  const graphs = allowedGraphUrls?.filter(graph => graph.startsWith(basePath)) ?? [];
+  if (graphs.length === 0 || allowedSourceUrls?.length === 0) {
+    return { ...conditions, basePath, deniedGraphPrefixes: [ basePath ] };
+  }
+  return { ...conditions, allowedGraphUrls: graphs, ...(allowedSourceUrls ? { allowedSourceUrls } : {}) };
+}
 
 function isRetryableConcurrentTermResolutionFailure(result: RdfNativeSparqlResult): boolean {
   if (result.status !== 'error') {
@@ -272,6 +291,7 @@ export class QleverSparqlEngine implements SparqlEngine {
     options?: SparqlQueryOptions,
   ): Promise<RdfNativeSparqlResult> {
     assertServerOwnedNativeSparqlQuery(query, basePath);
+    const nativeScope = nativeAccessScope(accessScope);
     const deadline = options?.timeoutMs !== undefined ? Date.now() + options.timeoutMs : undefined;
     let attempt = 0;
 
@@ -281,7 +301,7 @@ export class QleverSparqlEngine implements SparqlEngine {
         basePath,
         operation,
         acceptMediaType,
-        ...(accessScope ? { accessScope } : {}),
+        ...(nativeScope ? { accessScope: nativeScope } : {}),
         ...(options?.sourceUri === undefined ? {} : { sourceUri: options.sourceUri }),
         ...(options?.vectorQuery === undefined ? {} : { vectorQuery: options.vectorQuery }),
         ...(options?.defaultDataset === undefined ? {} : { defaultDataset: options.defaultDataset }),

@@ -93,6 +93,20 @@ describe('QleverSparqlEngine', () => {
     }));
   });
 
+  it.each([
+    [ 'a list, without the base path that would allow everything below it',
+      { allowedGraphUrls: [ 'https://pod.example/a.ttl', 'https://other.example/b.ttl' ] }, { allowedGraphUrls: [ 'https://pod.example/a.ttl' ] } ],
+    [ 'nothing for an empty list', { allowedGraphUrls: [] }, { basePath: 'https://pod.example/', deniedGraphPrefixes: [ 'https://pod.example/' ] } ],
+    [ 'nothing for a list outside of the base path', { allowedGraphUrls: [ 'https://other.example/b.ttl' ] }, { basePath: 'https://pod.example/', deniedGraphPrefixes: [ 'https://pod.example/' ] } ],
+    [ 'nothing for an empty list of sources', { allowedSourceUrls: [] }, { basePath: 'https://pod.example/', deniedGraphPrefixes: [ 'https://pod.example/' ] } ],
+    [ 'the base path when nothing is listed', { deniedGraphUrls: [ 'https://pod.example/a.ttl' ] },
+      { basePath: 'https://pod.example/', deniedGraphUrls: [ 'https://pod.example/a.ttl' ] } ],
+  ])('sends %s', async (_name, conditions, sent) => {
+    const { engine, sparqlQuery } = engineReturning({ status: 'ok', mediaType: 'application/sparql-results+json', body: '{"head":{},"boolean":false}' });
+    await engine.queryBoolean('ASK { ?s ?p ?o }', 'https://pod.example/', { basePath: 'https://pod.example/', mode: 'read', ...conditions });
+    expect(sparqlQuery.mock.calls[0][1].accessScope).toEqual({ mode: 'read', ...sent });
+  });
+
   it('decodes ASK and graph results', async () => {
     const ask = engineReturning({
       status: 'ok',

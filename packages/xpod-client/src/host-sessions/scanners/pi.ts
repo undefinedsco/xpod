@@ -5,14 +5,13 @@ import {
   finalizeSession,
   isRecord,
   listFilesByMtime,
-  matchesCwdFilter,
   normalizeIsoTimestamp,
   parseJsonLines,
   readBoundedJsonl,
   resolveDiscoveryCap,
   resolveHomeDir,
   resolveMaxFileBytes,
-  resolveScanLimit,
+  scanSessionCandidates,
 } from '../fs-utils.js';
 import type {
   HostHarnessMessageActivity,
@@ -43,19 +42,11 @@ export class PiSessionScanner implements HostHarnessSessionScanner {
     );
     if (files.length === 0) return [];
 
-    const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);
-    const results: HostHarnessSessionSummary[] = [];
-
-    for (const file of files) {
-      if (results.length >= limit) break;
-      const summary = await this.parseFile(file.path, file.mtimeMs, maxBytes, options);
-      if (!summary) continue;
-      if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
-      results.push(summary);
-    }
-
-    return results;
+    return scanSessionCandidates(files, options, {
+      matchesHint: (file, id) => path.basename(file.path, '.jsonl') === id || path.basename(file.path).includes(id),
+      parse: (file) => this.parseFile(file.path, file.mtimeMs, maxBytes, options),
+    });
   }
 
   private async parseFile(

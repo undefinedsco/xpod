@@ -152,6 +152,7 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
       ...(typeof obj.queuedMessageId === 'string' && obj.queuedMessageId.trim()
         ? { queuedMessageId: obj.queuedMessageId.trim().slice(0, 256) }
         : {}),
+      ...(obj.migrated === true ? { migrated: true } : {}),
     };
   }
   if (obj.ok === false) {
@@ -168,6 +169,9 @@ function parseJobOutcome(raw: unknown): HostSessionContinueJobOutcome {
             : {}),
           ...(typeof rawCaps.canQueueUntilIdle === 'boolean'
             ? { canQueueUntilIdle: rawCaps.canQueueUntilIdle }
+            : {}),
+          ...(typeof rawCaps.canMigrate === 'boolean'
+            ? { canMigrate: rawCaps.canMigrate }
             : {}),
         }
         : undefined;

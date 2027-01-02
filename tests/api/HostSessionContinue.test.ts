@@ -626,7 +626,7 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     });
     expect(rejected.status).toBe(400);
     expect(rejected.json.error).toBe('takeover_unsupported');
-    expect(rejected.json.capabilities).toEqual({ canTakeover: false, canFork: true, canContinueWhileActive: false });
+    expect(rejected.json.capabilities).toEqual({ canTakeover: false, canFork: true, canMigrate: true, canContinueWhileActive: false });
     expect(capturedExec).toHaveLength(0);
 
     const takenOver = await invokeRoute(handler, {
@@ -955,5 +955,59 @@ describe('POST /api/host-sessions/:threadId/continue', () => {
     expect(capturedExec).toHaveLength(1);
     // No fake assistant "(no output)" turn persisted
     expect(pod.store.getQuads(null, DataFactory.namedNode(RDF_TYPE), DataFactory.namedNode(messageResource.config.type), null)).toHaveLength(1);
+  });
+
+  it('forwards migrated=true from HostSessionContinueService executor responses', async () => {
+    const fixedNow = new Date('2027-01-02T17:40:00.000Z');
+    const pod = createInMemorySolidPod({
+      now: () => fixedNow,
+      executor: {
+        continueSession: async (req) => ({
+          replyText: 'Migrated via service',
+          newNativeSessionId: req.nativeSessionId,
+          migrated: true,
+        }),
+      },
+    });
+    const { routes, server } = makeMockServer();
+    registerHostSessionRoutes(server, { service: pod.syncService, continueService: pod.continueService });
+    const handler = routes.get('POST /api/host-sessions/:threadId/continue')!;
+
+    await pod.syncService.syncBatch(context, {
+      hostId: 'host_agy',
+      deviceId: 'dev_agy',
+      syncedAt: '2027-01-02T17:39:00.000Z',
+      sessions: [
+        {
+          harnessId: 'antigravity',
+          harnessName: 'Antigravity',
+          nativeSessionId: 'agy-app-svc-1',
+          title: 'App session',
+          status: 'completed',
+          resumable: false,
+          canTakeover: false,
+          canFork: true,
+          canMigrate: true,
+          sourcePath: '/Users/alice/.gemini/antigravity/brain/agy-app-svc-1/.system_generated/logs/transcript.jsonl',
+          createdAt: '2027-01-02T17:00:00.000Z',
+          updatedAt: '2027-01-02T17:39:00.000Z',
+          messageCount: 1,
+          messages: [{ key: 'm1', role: 'user', content: 'Hello app', createdAt: '2027-01-02T17:00:00.000Z' }],
+        },
+      ],
+    });
+    const threadLocalId = hostHarnessThreadLocalId('dev_agy', 'antigravity', 'agy-app-svc-1');
+
+    const res = await invokeRoute(handler, {
+      method: 'POST',
+      url: `/api/host-sessions/${threadLocalId}/continue`,
+      params: { threadId: threadLocalId },
+      auth,
+      headers: { 'x-xpod-pod-url': POD_URL },
+      body: { prompt: 'Promote', mode: 'fork', messageKeyPrefix: 'mig1' },
+    });
+    expect(res.status).toBe(200);
+    expect(res.json.migrated).toBe(true);
+    expect(res.json.replyText).toBe('Migrated via service');
   });
 });

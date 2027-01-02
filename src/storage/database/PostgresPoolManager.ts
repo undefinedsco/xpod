@@ -57,6 +57,12 @@ class PoolManager {
         (pool as any).on('error', () => {
           // Ignore pool-level events here; query callers handle errors.
         });
+        // The pool stops listening to a connection while it is checked out. When the
+        // database goes away during a transaction, the query fails for its caller, and
+        // the same loss is an unhandled event here that would end this process.
+        (pool as any).on('connect', (client: any) => {
+          client.on('error', () => {});
+        });
       }
     }
 

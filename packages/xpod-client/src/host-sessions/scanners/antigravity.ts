@@ -5,14 +5,13 @@ import { defaultAntigravityAppBrainRoots, defaultAntigravityCliBrainRoots, isPat
 import {
   asNonEmptyString,
   finalizeSession,
-  matchesCwdFilter,
   normalizeIsoTimestamp,
   parseJsonLines,
   readBoundedJsonl,
   resolveDiscoveryCap,
   resolveHomeDir,
   resolveMaxFileBytes,
-  resolveScanLimit,
+  scanSessionCandidates,
   type DiscoveredFile,
 } from '../fs-utils.js';
 import type {
@@ -233,24 +232,38 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
       }
     }
 
-    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    const targetSessionId = options.nativeSessionId?.trim() || undefined;
+    candidates.sort((a, b) => {
+      if (targetSessionId) {
+        const aMatch = a.sessionId === targetSessionId ? 1 : 0;
+        const bMatch = b.sessionId === targetSessionId ? 1 : 0;
+        if (aMatch !== bMatch) return bMatch - aMatch;
+      }
+      return b.mtimeMs - a.mtimeMs;
+    });
     const discoveryCap = resolveDiscoveryCap(options);
     const maxCandidates = Math.max(discoveryCap, Math.min(discoveryCap * 10, MAX_CANDIDATES_SAFETY_CAP));
     const capped = candidates.slice(0, maxCandidates);
-    const limit = resolveScanLimit(options);
     const maxBytes = resolveMaxFileBytes(options);
-    const results: HostHarnessSessionSummary[] = [];
 
-    for (const candidate of capped) {
-      if (results.length >= limit) break;
-      if (await isLikelySubagentTranscript(candidate.path, candidate.size)) continue;
-      const summary = await this.parseFile(candidate.sessionId, candidate.path, candidate.mtimeMs, maxBytes, options, titleById, cliBrainRoots, appBrainRoots);
-      if (!summary) continue;
-      if (!matchesCwdFilter(summary.cwd, options.cwd)) continue;
-      results.push(summary);
-    }
-
-    return results;
+    return scanSessionCandidates(capped, options, {
+      matchesHint: (candidate, id) => candidate.sessionId === id,
+      parse: async (candidate) => {
+        if (await isLikelySubagentTranscript(candidate.path, candidate.size)) {
+          return null;
+        }
+        return this.parseFile(
+          candidate.sessionId,
+          candidate.path,
+          candidate.mtimeMs,
+          maxBytes,
+          options,
+          titleById,
+          cliBrainRoots,
+          appBrainRoots,
+        );
+      },
+    });
   }
 
   private async parseFile(
@@ -337,6 +350,7 @@ export class AntigravitySessionScanner implements HostHarnessSessionScanner {
       resumable: !isAppOnly,
       canTakeover: !isAppOnly,
       canFork: true,
+      canMigrate: isAppOnly,
       executorId: this.executorId,
       createdAt,
       updatedAt,

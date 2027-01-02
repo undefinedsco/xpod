@@ -1,16 +1,21 @@
+import { EventEmitter } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 const { ends } = vi.hoisted(() => ({ ends: [] as Array<ReturnType<typeof vi.fn>> }));
 
-vi.mock('pg', () => ({
-  Pool: class {
-    public readonly end = vi.fn().mockResolvedValue(undefined);
+vi.mock('pg', async () => {
+  const { EventEmitter } = await import('node:events');
+  return {
+    Pool: class extends EventEmitter {
+      public readonly end = vi.fn().mockResolvedValue(undefined);
 
-    public constructor() {
-      ends.push(this.end);
-    }
-  },
-}));
+      public constructor() {
+        super();
+        ends.push(this.end);
+      }
+    },
+  };
+});
 
 import { closeSharedPostgresPools, getSharedPool, releaseSharedPool } from '../../src/storage/database/PostgresPoolManager';
 
@@ -56,5 +61,11 @@ describe('shared PostgreSQL pool shutdown', () => {
     expect(ends[0]).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(40_000);
     expect(ends[0]).toHaveBeenCalledTimes(1);
+  });
+
+  it('survives the loss of the database while a connection is checked out', () => {
+    const client = new EventEmitter();
+    getSharedPool(config).emit('connect', client as never);
+    expect(() => client.emit('error', new Error('Connection terminated unexpectedly'))).not.toThrow();
   });
 });

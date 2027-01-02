@@ -6681,6 +6681,10 @@ it('keeps PostgreSQL RDF planning statistics exact without an asynchronous proje
       expect(pool.executedSql.some((sql) => sql.includes('xpod_rdf.native_sparql_capabilities()'))).toBe(true);
       expect(pool.nativeSparqlCalls[0].sql).toContain('xpod_rdf.native_sparql_query($1, $2::jsonb)');
       expect(pool.nativeSparqlCalls[0].params[0]).toBe('ASK { ?s ?p ?o }');
+      // The engine reads in many statements; they all have to see one version of the data.
+      const call = pool.executedSql.findIndex((sql) => sql.includes('native_sparql_query('));
+      expect(pool.executedSql[call - 1]).toBe('BEGIN ISOLATION LEVEL REPEATABLE READ');
+      expect(pool.executedSql[call + 1]).toBe('COMMIT');
       const wireOptions = JSON.parse(pool.nativeSparqlCalls[0].params[1] as string);
       const { signal: _signal, ...expectedWireOptions } = sparqlOptions;
       expect(wireOptions).toEqual(expectedWireOptions);
@@ -6771,6 +6775,17 @@ it('keeps PostgreSQL RDF planning statistics exact without an asynchronous proje
       await expect(engine.sparqlQuery?.('ASK { ?s ?p ?o }', {
         basePath: 'https://pod.example/alice/',
       })).rejects.toThrow('Native SPARQL engine failed: connection lost');
+
+      // A query only reads, so one that lost against a write is asked again.
+      let refused = 0;
+      const query = pool.query.bind(pool);
+      pool.nativeSparqlError = undefined;
+      pool.query = async (sql: string, params?: unknown[]) => {
+        if (sql.includes('native_sparql_query(') && refused++ === 0) throw Object.assign(new Error('could not serialize access'), { code: '40001' });
+        return query(sql, params);
+      };
+      await expect(engine.sparqlQuery?.('ASK { ?s ?p ?o }', { basePath: 'https://pod.example/alice/' })).resolves.toMatchObject({ status: 'ok' });
+      expect(refused).toBe(2);
     } finally {
       await engine.close();
       await rm(dataDir, { recursive: true, force: true });
@@ -6892,7 +6907,7 @@ class XpodRdfExtensionPgPool {
 
   public async connect(): Promise<XpodRdfExtensionPgClient> {
     await this.db.waitReady;
-    return new XpodRdfExtensionPgClient(
+    const client = new XpodRdfExtensionPgClient(
       this.db,
       this.executedSql,
       this.customIndexStatements,
@@ -6909,6 +6924,11 @@ class XpodRdfExtensionPgPool {
       this.copyFromRows,
       this.copyFromRowsStatements,
     );
+    const query = client.query.bind(client);
+    client.query = ((sql: unknown, params?: unknown[]) => typeof sql === 'string' && sql.includes('xpod_rdf.native_sparql_query(')
+      ? this.query(sql, params)
+      : query(sql as string, params)) as typeof client.query;
+    return client;
   }
 
   public async end(): Promise<void> {
