@@ -41,8 +41,6 @@ spec:
           value: http://xpod-inngest:8288
         - name: XPOD_API_BASE_URL
           value: https://api.undefineds.cn
-        - name: DEFAULT_DECISION_API_BASE
-          value: http://ai-gateway.ns-iknkxtc8.svc.cluster.local/v1/decisions
         - name: CSS_REDIS_CLIENT
           valueFrom:
             secretKeyRef:
