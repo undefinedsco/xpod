@@ -332,12 +332,14 @@ it.each(['complete', 'truncated', 'wrong-body', 'wrong-once', 'rejected'] as con
     on: vi.fn((_event: string, handler: typeof onRequest) => { onRequest = handler; }),
     off: vi.fn(), evaluate: async (fn: Function, input: unknown) => fn(input),
   } as unknown as Page;
+  let asked = 0;
   const fetch = vi.fn(async (_url: string, init: RequestInit) => {
+    asked += 1;
     onRequest!({ url: () => endpoint, method: () => 'POST' });
     const request = JSON.parse(String(init.body));
     const complete = request.max_tokens >= 512 && outcome !== 'truncated';
     return new Response(JSON.stringify({ choices: [{ message: {
-      content: complete ? outcome === 'wrong-body' || (outcome === 'wrong-once' && fetch.mock.calls.length === 1) ? 'unrelated' : marker : 'XPOD_',
+      content: complete ? outcome === 'wrong-body' || (outcome === 'wrong-once' && asked === 1) ? 'unrelated' : marker : 'XPOD_',
       reasoning_content: 'Reasoning consumes the small output budget first.',
     }, finish_reason: complete ? 'stop' : 'length' }] }), { status: outcome === 'rejected' ? 401 : 200 });
   });
