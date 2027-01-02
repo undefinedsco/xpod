@@ -1405,7 +1405,8 @@ export interface RdfTermRewriteResult {
 }
 
 export interface RdfNativeSparqlAccessScope {
-  basePath: string;
+  /** Allows every graph below it, also next to `allowedGraphUrls`. Left out when a list has to hold. */
+  basePath?: string;
   mode: string;
   resolved?: boolean;
   principal?: string;
