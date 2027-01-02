@@ -5,8 +5,8 @@ import { ASSISTANT_TASK_TOOL_NAMES, createPodAssistantTaskTools } from '../../..
 const POD = 'https://pod.example/alice/';
 const THREAD = `${POD}.data/chat/default/index.ttl#thread_1`;
 const PREFIXES = '@prefix udfs: <https://undefineds.co/ns#> . @prefix dcterms: <http://purl.org/dc/terms/> . @prefix xsd: <http://www.w3.org/2001/XMLSchema#> . @prefix ldp: <http://www.w3.org/ns/ldp#> .\n';
-const target = (device: string, label: string, workspace: string, seen = new Date()): string =>
-  `<#${workspace.length}> a udfs:WorkerTarget ; udfs:executionDeviceId "${device}" ; dcterms:title "${label}" ; udfs:workspace <${workspace}> ; udfs:runner "acp:claude" ; dcterms:modified "${seen.toISOString()}"^^xsd:dateTime .\n`;
+const target = (device: string, label: string, workspace: string, seen = new Date(), runner = 'acp:claude', model?: string, id = `${workspace.length}`): string =>
+  `<#${id}> a udfs:WorkerTarget ; udfs:executionDeviceId "${device}" ; dcterms:title "${label}" ; udfs:workspace <${workspace}> ; udfs:runner "${runner}" ${model ? `; udfs:model "${model}" ` : ''}; dcterms:modified "${seen.toISOString()}"^^xsd:dateTime .\n`;
 
 function setup(documents: Record<string, string>) {
   const store = new InMemoryStore<StoreContext>();
@@ -68,5 +68,37 @@ describe('handing work to the machines of the owner', () => {
     expect((await tasks())[0].status).toBe('cancelled');
     expect(await use('stop_task', { task_id: id })).toContain('already ended');
     expect(await use('get_task_result', { task_id: 'task-none' })).toContain('no such task');
+  });
+
+  it('lists and dispatches the matching WorkerTarget when a runner advertises multiple models', async () => {
+    const workspace = `${POD}workspaces/app/`;
+    const now = new Date();
+    const { use, tasks } = setup({
+      'mini.ttl':
+        target('worker-1', 'Mac mini', workspace, now, 'acp:codex', 'gpt-6.3-astra', 'target-1') +
+        target('worker-1', 'Mac mini', workspace, now, 'acp:codex', 'gpt-6.1-terra', 'target-2'),
+    });
+    const listed = await use('list_devices');
+    expect(listed).toContain(`acp:codex, model gpt-6.3-astra, ${workspace}: online`);
+    expect(listed).toContain(`acp:codex, model gpt-6.1-terra, ${workspace}: online`);
+
+    expect(await use('dispatch_task', {
+      instruction: 'Check models', device_id: 'worker-1', workspace, runner: 'acp:codex', model: 'opus',
+    })).toContain('No machine takes tasks');
+    expect(await tasks()).toEqual([]);
+
+    const replyTerra = await use('dispatch_task', {
+      instruction: 'Check models', device_id: 'worker-1', workspace, runner: 'acp:codex', model: 'gpt-6.1-terra',
+    });
+    expect(replyTerra).toContain('acp:codex, model gpt-6.1-terra');
+
+    const replyAstra = await use('dispatch_task', {
+      instruction: 'Check models', device_id: 'worker-1', workspace, runner: 'acp:codex', model: 'gpt-6.3-astra',
+    });
+    expect(replyAstra).toContain('acp:codex, model gpt-6.3-astra');
+
+    const saved = await tasks();
+    expect(saved).toHaveLength(2);
+    expect(saved.map(task => task.metadata?.model).sort()).toEqual([ 'gpt-6.1-terra', 'gpt-6.3-astra' ]);
   });
 });

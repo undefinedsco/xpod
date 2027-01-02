@@ -7,7 +7,8 @@ import {
 } from './AgentWorkerPodAccess';
 import { cancelRun } from './RunCancellation';
 import {
-  loadApprovedNativeAcpReview, readNativeAcpReviewDocument, type ManagedWorkspaceResolver, type NativeAcpReviewDocument,
+  approvedModelsForExecutor, loadApprovedNativeAcpReview, readNativeAcpReviewDocument,
+  type ManagedWorkspaceResolver, type NativeAcpReviewDocument,
 } from './ApprovedNativeAcpReview';
 import { createApprovalJudge, type ApprovalJudge, type JudgeModels } from './ApprovalJudge';
 import { GroupAssistant } from './GroupAssistant';
@@ -404,7 +405,10 @@ export class AgentWorker {
         const executor = review.executors.find(({ id }) => runner === `acp:${id}`);
         const type = parseRunnerReference(runner)?.type;
         if (!executor || !type || type === 'pi' || !installation.registry.hasProbedRuntime(type)) return [];
-        return [ { workspace, runner, ...(executor.model && { model: executor.model }) } ];
+        const models = approvedModelsForExecutor(executor);
+        return models.length === 0
+          ? [ { workspace, runner } ]
+          : models.map(model => ({ workspace, runner, model }));
       }));
       this.reported.delete('announce');
     } catch (error) {
@@ -524,14 +528,14 @@ export class AgentWorker {
     return this.unapprovedModel(offer, target.runner, opened) ?? target;
   }
 
-  /** Why the model the task asks for is not the one the owner approved for this runner, if it is not. */
+  /** Why the model the task asks for is not one the owner approved for this runner, if it is not. */
   private unapprovedModel(offer: TaskRecordData, runner: string, opened: OpenedDevices): string | undefined {
     const model = offer.metadata?.model;
-    const approvedModel = opened.review.executors.find(({ id }) => runner === `acp:${id}`)?.model;
-    if (typeof model === 'string' && model !== approvedModel) {
-      return `Model ${model} is not approved on this device${approvedModel ? `; it runs ${approvedModel}` : ''}`;
-    }
-    return undefined;
+    if (typeof model !== 'string') return undefined;
+    const executor = opened.review.executors.find(({ id }) => runner === `acp:${id}`);
+    const approvedModels = executor ? approvedModelsForExecutor(executor) : [];
+    if (approvedModels.includes(model)) return undefined;
+    return `Model ${model} is not approved on this device${approvedModels.length ? `; it runs ${approvedModels.join(', ')}` : ''}`;
   }
 
   /**
