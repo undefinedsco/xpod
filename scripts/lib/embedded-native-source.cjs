@@ -364,8 +364,9 @@ async function downloadEmbedDocs(pin, destination) {
   }
 }
 
+/** Outside of the checkout and of the temporary directory, so the next release finds it. */
 function defaultCacheDir() {
-  return path.join(os.tmpdir(), 'xpod-embedded-native-source');
+  return path.join(os.homedir(), '.cache', 'xpod', 'release-downloads', 'embedded-native-source');
 }
 
 function buildNotice(pin, target, manifest, docsObtained) {
