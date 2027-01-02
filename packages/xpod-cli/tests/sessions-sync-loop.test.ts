@@ -385,3 +385,144 @@ test('runHostSessionSyncLoop discovers and caches harness models and syncs them 
     },
   ]);
 });
+
+test('runHostSessionSyncLoop periodically resyncs unchanged sessions once fullResyncIntervalMs elapses', async () => {
+  let nowMs = Date.parse('2026-12-26T05:00:00.000Z');
+  const scannerRegistry = new HostHarnessScannerRegistry().register({
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async () => [makeSession({ nativeSessionId: 'cx-periodic-1' })],
+  });
+
+  const cycles: HostSessionSyncCycleResult[] = [];
+  const timestamps = [
+    nowMs,
+    nowMs + 5 * 60_000,
+    nowMs + 10 * 60_000,
+    nowMs + 15 * 60_000,
+  ];
+  let tick = 0;
+
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-periodic',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry: scannerRegistry,
+    continuationRegistry: new HostHarnessContinuationRegistry(),
+    intervalMs: 1,
+    fullResyncIntervalMs: 10 * 60_000,
+    maxCycles: 4,
+    nowImpl: () => {
+      const value = timestamps[Math.min(tick, timestamps.length - 1)]!;
+      return new Date(value);
+    },
+    sleepImpl: async () => {
+      tick += 1;
+    },
+    fetchImpl: (async () => new Response(JSON.stringify({ syncedCount: 1, catalogEpoch: 'ep-1' }), { status: 200 })) as typeof fetch,
+    onCycle: (cycle) => cycles.push(cycle),
+  });
+
+  expect(stats.cycles).toBe(4);
+  expect(stats.httpCalls).toBe(2);
+  expect(stats.uploaded).toBe(2);
+  expect(stats.skippedUnchanged).toBe(2);
+  expect(cycles.map((c) => c.httpCalled)).toEqual([true, false, true, false]);
+  expect(cycles[1]).toMatchObject({ scanned: 1, skippedUnchanged: 1, uploaded: 0, httpCalled: false });
+  expect(cycles[2]).toMatchObject({ scanned: 1, skippedUnchanged: 0, uploaded: 1, httpCalled: true });
+  expect(cycles[3]).toMatchObject({ scanned: 1, skippedUnchanged: 1, uploaded: 0, httpCalled: false });
+});
+
+test('runHostSessionSyncLoop triggers immediate full resync when catalogEpoch changes without infinite looping', async () => {
+  let scanCount = 0;
+  const s1 = makeSession({ nativeSessionId: 'cx-epoch-1', updatedAt: '2026-12-26T01:00:00.000Z' });
+  const s2 = makeSession({ nativeSessionId: 'cx-epoch-2', updatedAt: '2026-12-26T01:01:00.000Z' });
+  const scannerRegistry = new HostHarnessScannerRegistry().register({
+    id: 'codex',
+    displayName: 'Codex',
+    resumable: true,
+    scan: async () => {
+      scanCount += 1;
+      if (scanCount >= 2) {
+        return [
+          { ...s1, updatedAt: '2026-12-26T01:05:00.000Z', messageCount: 3 },
+          s2,
+        ];
+      }
+      return [s1, s2];
+    },
+  });
+
+  let discoverCalls = 0;
+  const continuationRegistry = new HostHarnessContinuationRegistry().register({
+    harnessId: 'codex',
+    displayName: 'Codex',
+    supportsResume: true,
+    supportsTakeover: true,
+    supportsFork: true,
+    supportsCreate: true,
+    discoverModels: async () => {
+      discoverCalls += 1;
+      return [{ id: 'gpt-5', name: 'GPT-5' }];
+    },
+    buildCommand: (input) => ({
+      harnessId: 'codex',
+      strategy: 'native-resume',
+      executable: 'codex',
+      args: [input.prompt],
+      prompt: input.prompt,
+      usedHandoff: false,
+    }),
+    parseOutput: (stdout) => ({ replyText: stdout }),
+  });
+
+  let sleepCalls = 0;
+  const postedBatches: Array<{ sessions: string[]; hasHarnesses: boolean }> = [];
+  const cycles: HostSessionSyncCycleResult[] = [];
+  let httpCall = 0;
+
+  // Cycle 1: uploads [cx-epoch-1, cx-epoch-2] -> server returns epoch-A
+  // Cycle 2: only cx-epoch-1 changed -> uploads [cx-epoch-1] -> server returns epoch-B (restarted!)
+  //          worker immediately runs Cycle 3 WITHOUT sleeping
+  // Cycle 3: uploads previously skipped [cx-epoch-2] -> server returns epoch-B (no loop!)
+  // Cycle 4: both unchanged -> 0 HTTP requests
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-epoch',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry: scannerRegistry,
+    continuationRegistry,
+    intervalMs: 1,
+    fullResyncIntervalMs: 10 * 60_000,
+    maxCycles: 4,
+    sleepImpl: async () => {
+      sleepCalls += 1;
+    },
+    fetchImpl: (async (_url, init) => {
+      httpCall += 1;
+      const body = JSON.parse(String(init?.body));
+      postedBatches.push({
+        sessions: body.sessions.map((s: any) => s.nativeSessionId),
+        hasHarnesses: Array.isArray(body.harnesses) && body.harnesses.length > 0,
+      });
+      const epoch = httpCall === 1 ? 'epoch-A' : 'epoch-B';
+      return new Response(JSON.stringify({ syncedCount: body.sessions.length, catalogEpoch: epoch }), { status: 200 });
+    }) as typeof fetch,
+    onCycle: (cycle) => cycles.push(cycle),
+  });
+
+  expect(discoverCalls).toBe(1);
+  expect(stats.cycles).toBe(4);
+  expect(stats.httpCalls).toBe(3);
+  expect(stats.uploaded).toBe(4);
+  expect(stats.skippedUnchanged).toBe(4);
+  expect(postedBatches).toEqual([
+    { sessions: ['cx-epoch-2', 'cx-epoch-1'], hasHarnesses: true },
+    { sessions: ['cx-epoch-1'], hasHarnesses: true },
+    { sessions: ['cx-epoch-2'], hasHarnesses: true },
+  ]);
+  expect(cycles.map((c) => c.httpCalled)).toEqual([true, true, true, false]);
+  // Sleep happened after cycle 1 and cycle 3, NOT between cycle 2 (epoch change) and cycle 3 (immediate resync).
+  expect(sleepCalls).toBe(2);
+});
