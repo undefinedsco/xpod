@@ -13,6 +13,13 @@ function setup(documents: Record<string, string>) {
   const context: StoreContext = { userId: 'alice' };
   const fetchPod = (async (url: string) => {
     if (url === `${POD}.data/worker/`) return new Response(`${PREFIXES}<> ldp:contains ${Object.keys(documents).map(name => `<${name}>`).join(', ') || '<none>'} .`);
+    if (url === `${POD}.data/task/index.ttl`) {
+      return new Response(PREFIXES + (await store.listTasks({}, context)).map(({ id, status, title, prompt, notes, metadata }) => {
+        const key = id.split('#')[1];
+        return `<#${key}> udfs:status "${status}" ; dcterms:title "${title}" ; udfs:instruction "${prompt}" ${notes ? `; dcterms:description "${notes}" ` : ''}; udfs:metadata <#${key}-meta> .
+          <#${key}-meta> udfs:executionDeviceId "${metadata!.executionDeviceId}" ; udfs:runner "${metadata!.runner}" .`;
+      }).join('\n'));
+    }
     const text = documents[url.slice(`${POD}.data/worker/`.length)];
     return text === undefined ? new Response('', { status: 404 }) : new Response(PREFIXES + text);
   }) as unknown as typeof fetch;

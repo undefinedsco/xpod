@@ -7,6 +7,7 @@ import { podAssistantTool, type PodAssistantAccess } from './PodAssistant';
 import type { PiCustomToolDefinition } from './RunExecutionBackend';
 
 const WORKERS = '.data/worker/';
+const TASKS = '.data/task/index.ttl';
 const UDFS = 'https://undefineds.co/ns#';
 const DCTERMS = 'http://purl.org/dc/terms/';
 const LDP_CONTAINS = 'http://www.w3.org/ns/ldp#contains';
@@ -22,9 +23,11 @@ export const ASSISTANT_TASK_TOOL_NAMES = [ 'list_devices', 'dispatch_task', 'lis
 /** One directory and executor a machine of the owner takes tasks for. */
 interface Target { deviceId: string; label?: string; workspace: string; runner: string; model?: string; seenAt: number }
 
+interface OfferedTask { id: string; status: string; instruction: string; title?: string; notes?: string; runner?: string; updatedAt: string }
+
 export interface PodAssistantTasksOptions {
   access: PodAssistantAccess;
-  store: Pick<TaskStore<StoreContext>, 'saveTask' | 'listTasks' | 'loadTask' | 'loadCommittedTask'>;
+  store: Pick<TaskStore<StoreContext>, 'saveTask' | 'loadTask' | 'loadCommittedTask'>;
   context: StoreContext;
   /** The chat that asks. Approvals and the result go back there. */
   thread: string;
@@ -37,14 +40,8 @@ export interface PodAssistantTasksOptions {
  */
 export function createPodAssistantTaskTools({ access, store, context, thread }: PodAssistantTasksOptions): PiCustomToolDefinition[] {
   const sent = new Map<string, Promise<string>>();
-  const offered = async (): Promise<TaskRecordData[]> => {
-    const tasks = (await store.listTasks({}, context)).sort((a, b) => b.updatedAt - a.updatedAt).slice(0, LISTED_TASKS * 2);
-    // A collection read can leave out inline metadata.
-    const loaded = await Promise.all(tasks.map(async task => store.loadCommittedTask?.(task.id, context) ?? task));
-    return loaded.filter(task => typeof task.metadata?.executionDeviceId === 'string').slice(0, LISTED_TASKS);
-  };
-  const find = async (id: string): Promise<TaskRecordData> => {
-    const task = (await offered()).find(candidate => fragment(candidate.id) === fragment(id));
+  const find = async (id: string): Promise<OfferedTask> => {
+    const task = (await readOfferedTasks(access)).find(candidate => candidate.id === fragment(id));
     if (!task) throw new Error('There is no such task');
     return task;
   };
@@ -82,17 +79,20 @@ export function createPodAssistantTaskTools({ access, store, context, thread }: 
       return task;
     }),
     podAssistantTool('list_tasks', 'List the latest tasks on the owner\'s machines and how they stand.', {}, [], async () => {
-      const tasks = await offered();
+      const tasks = (await readOfferedTasks(access)).slice(0, LISTED_TASKS);
       return tasks.length > 0 ? tasks.map(task => `${summary(task)}${task.notes ? ` — ${task.notes.slice(0, NOTE_CHARS)}` : ''}`).join('\n') : 'There are no tasks.';
     }),
     podAssistantTool('get_task_result', 'Read what a task was asked to do and what its machine reported.', { task_id: { type: 'string', minLength: 1 } }, [ 'task_id' ], async ({ task_id: id }) => {
       const task = await find(id);
-      return `${summary(task)}\nAsked: ${task.prompt.slice(0, RESULT_CHARS)}\nReported: ${task.notes?.slice(0, RESULT_CHARS) ?? 'nothing yet'}`;
+      return `${summary(task)}\nAsked: ${task.instruction.slice(0, RESULT_CHARS)}\nReported: ${task.notes?.slice(0, RESULT_CHARS) ?? 'nothing yet'}`;
     }),
     podAssistantTool('stop_task', 'Stop a task when the owner asks for it.', { task_id: { type: 'string', minLength: 1 } }, [ 'task_id' ], async ({ task_id: id }) => {
       const task = await find(id);
       if (ENDED.has(task.status)) return `The task has already ended (${task.status}).`;
-      await store.saveTask({ ...task, status: TaskStatus.CANCELLED, updatedAt: nowTimestamp() }, context);
+      const resource = generateTaskResourceId(task.id);
+      const current = await (store.loadCommittedTask?.(resource, context) ?? store.loadTask(resource, context));
+      if (ENDED.has(current.status)) return `The task has already ended (${current.status}).`;
+      await store.saveTask({ ...current, status: TaskStatus.CANCELLED, updatedAt: nowTimestamp() }, context);
       return 'The task is cancelled. Its machine stops it within a minute.';
     }),
   ];
@@ -102,32 +102,50 @@ function fragment(id: string): string {
   return id.slice(id.lastIndexOf('#') + 1);
 }
 
-function summary(task: TaskRecordData): string {
-  return `[${task.status}] ${task.title ?? 'untitled'} (task_id ${fragment(task.id)}, ${String(task.metadata?.runner ?? task.runner)})`;
+function summary({ id, status, title, runner }: OfferedTask): string {
+  return `[${status}] ${title ?? 'untitled'} (task_id ${id}${runner ? `, ${runner}` : ''})`;
 }
 
 function describe({ deviceId, label, workspace, runner, model, seenAt }: Target): string {
   return `- ${label ?? deviceId} (device_id ${deviceId}), ${runner}${model ? `, model ${model}` : ''}, ${workspace}: ${Date.now() - seenAt < SEEN_WITHIN_MS ? 'online' : 'probably off; a task waits until it is back'}`;
 }
 
+async function readDocument({ fetch }: PodAssistantAccess, url: string): Promise<Quad[]> {
+  const response = await fetch(url, { headers: { accept: 'text/turtle' } });
+  if (response.ok) return new Parser({ baseIRI: url }).parse(await response.text());
+  await response.body?.cancel();
+  if (response.status === 404) return [];
+  throw new Error(`The Pod answered HTTP ${response.status}`);
+}
+
+/** The values of one predicate by subject, so that large documents are walked once. */
+function valuesOf(quads: readonly Quad[], predicate: string): Map<string, string> {
+  return new Map(quads.filter(quad => quad.predicate.value === predicate).map(quad => [ quad.subject.value, quad.object.value ]));
+}
+
+/** What machines were asked to do, latest first. All of it is in one document, so it is read once. */
+async function readOfferedTasks(access: PodAssistantAccess): Promise<OfferedTask[]> {
+  const quads = await readDocument(access, `${access.podUrl}${TASKS}`);
+  const [ devices, runners, status, title, notes, instruction, modified ] = [
+    `${UDFS}executionDeviceId`, `${UDFS}runner`, `${UDFS}status`, `${DCTERMS}title`, `${DCTERMS}description`, `${UDFS}instruction`, `${DCTERMS}modified`,
+  ].map(predicate => valuesOf(quads, predicate));
+  return quads.filter(quad => quad.predicate.value === `${UDFS}metadata` && devices.has(quad.object.value)).flatMap(({ subject: { value: task }, object: { value: metadata } }) =>
+    status.has(task) ? [ {
+      id: fragment(task), status: status.get(task)!, instruction: instruction.get(task) ?? '', title: title.get(task), notes: notes.get(task),
+      runner: runners.get(metadata), updatedAt: modified.get(task) ?? '',
+    } ] : []).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
+
 /** Every machine keeps one document about itself; see `AgentWorkerAnnouncement`. */
-async function readTargets({ podUrl, fetch }: PodAssistantAccess): Promise<Target[]> {
-  const read = async (url: string): Promise<Quad[]> => {
-    const response = await fetch(url, { headers: { accept: 'text/turtle' } });
-    if (response.ok) return new Parser({ baseIRI: url }).parse(await response.text());
-    await response.body?.cancel();
-    if (response.status === 404) return [];
-    throw new Error(`The machines cannot be read (HTTP ${response.status})`);
-  };
-  const container = `${podUrl}${WORKERS}`;
-  const documents = (await read(container)).filter(quad => quad.predicate.value === LDP_CONTAINS).map(quad => quad.object.value);
-  const targets = (await Promise.all(documents.map(read))).flatMap((quads) => {
-    const of = (subject: string, predicate: string): string | undefined => quads.find(quad => quad.subject.value === subject && quad.predicate.value === predicate)?.object.value;
-    return quads.filter(quad => quad.object.value === `${UDFS}WorkerTarget`).flatMap(({ subject: { value: subject } }) => {
-      const [ deviceId, workspace, runner, modified ] = [ `${UDFS}executionDeviceId`, `${UDFS}workspace`, `${UDFS}runner`, `${DCTERMS}modified` ].map(predicate => of(subject, predicate));
-      return deviceId && workspace && runner && modified
-        ? [ { deviceId, workspace, runner, seenAt: Date.parse(modified), label: of(subject, `${DCTERMS}title`), model: of(subject, `${UDFS}model`) } ] : [];
-    });
+async function readTargets(access: PodAssistantAccess): Promise<Target[]> {
+  const documents = (await readDocument(access, `${access.podUrl}${WORKERS}`)).filter(quad => quad.predicate.value === LDP_CONTAINS).map(quad => quad.object.value);
+  const targets = (await Promise.all(documents.map(async url => readDocument(access, url)))).flatMap((quads) => {
+    const [ device, workspace, runner, modified, label, model ] = [
+      `${UDFS}executionDeviceId`, `${UDFS}workspace`, `${UDFS}runner`, `${DCTERMS}modified`, `${DCTERMS}title`, `${UDFS}model`,
+    ].map(predicate => valuesOf(quads, predicate));
+    return quads.filter(quad => quad.object.value === `${UDFS}WorkerTarget`).flatMap(({ subject: { value: id } }) =>
+      device.has(id) && workspace.has(id) && runner.has(id) && modified.has(id)
+        ? [ { deviceId: device.get(id)!, workspace: workspace.get(id)!, runner: runner.get(id)!, seenAt: Date.parse(modified.get(id)!), label: label.get(id), model: model.get(id) } ] : []);
   });
   return targets.sort((a, b) => b.seenAt - a.seenAt);
 }
