@@ -103,6 +103,21 @@ describe('ChatKitService Cloud hosted Pi runtime', () => {
     expect(threads.data[0].workspace).toBe(podWorkspace);
   });
 
+  it('lets the assistant of the Pod answer when the deployment offers it', async () => {
+    const inputs: RunExecutionInput[] = [];
+    const service = new ChatKitService<StoreContext>({
+      store: new InMemoryStore<StoreContext>(), enableAgentRuntime: true,
+      runExecutionBackend: { async *start(input) { inputs.push(input); yield { type: 'text', text: 'ok' }; } },
+      aiConnectionInvocationKeyIssuer: { issue: async () => issuedAiConnection },
+      hostedPiRuntime: {
+        defaultModel: 'linx-lite', resolveDefaultWorkspace: async () => podWorkspace,
+        resolveAgent: async () => ({ id: '__secretary__', permissionMode: 'plan', allowedTools: [ 'pod_read' ], systemPrompt: 'You are Linx.' }),
+      },
+    });
+    await collectSseEvents(service, { type: 'threads.create', params: { input: { content: [ { type: 'input_text', text: 'Hi' } ], inference_options: { model: 'linx' } } } }, ownerContext);
+    expect(inputs[0].config.agentConfig).toMatchObject({ id: '__secretary__', model: 'linx', permissionMode: 'plan', allowedTools: [ 'pod_read' ], systemPrompt: 'You are Linx.' });
+  });
+
   it('allows explicit metadata.runtime Pi declaration without localStart when hostedPiRuntime is enabled', async () => {
     const { store, backendInputs, issue, service } = createHarness();
 

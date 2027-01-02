@@ -64,6 +64,7 @@ import {
 } from '../runs/AgentRuntimeTypes';
 import { isWorkspaceRef } from '../workspace/types';
 import type { WorkspaceRef } from '../workspace/types';
+import type { ResolvedAgentConfig } from '../../agents/config/types';
 import {
   normalizeReconcilerOwner,
   reconcilerCoordinationMetadata,
@@ -100,6 +101,8 @@ export interface AiProvider {
 export interface HostedPiRuntimeOptions<TContext = StoreContext> {
   defaultModel?: string;
   resolveDefaultWorkspace?: (context: TContext) => Promise<WorkspaceRef | undefined>;
+  /** The agent that answers when a thread names none. Without it, a bare model answers. */
+  resolveAgent?: (context: TContext) => Promise<Partial<ResolvedAgentConfig> | undefined>;
 }
 
 /**
@@ -881,17 +884,19 @@ export class ChatKitService<TContext = StoreContext> {
       return null;
     }
     const defaultModel = this.hostedPiRuntime.defaultModel?.trim() || undefined;
+    const agent = await this.hostedPiRuntime.resolveAgent?.(context);
     return {
       workspace,
       runner: {
         protocol: 'pi',
         type: 'pi',
       },
-      ...(defaultModel
+      ...(defaultModel || agent
         ? {
             agentConfig: {
               id: 'assistant',
-              model: defaultModel,
+              ...(defaultModel ? { model: defaultModel } : {}),
+              ...agent,
             } as AgentRuntimeConfig['agentConfig'],
           }
         : {}),

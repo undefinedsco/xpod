@@ -124,6 +124,9 @@ import { ClientReconcilerCoordinator, createBuiltinGroupTurnJudge, ServerGroupRe
 import { AgentRuntimeRegistry } from '../runs/AgentRuntimeRegistry';
 import { InlineRunExecutionBackend } from '../runs/InlineRunExecutionBackend';
 import { createPodAgentProfileResolver } from '../runs/AgentProfileResolver';
+import {
+  ASSISTANT_AGENT_ID, ASSISTANT_TOOL_NAMES, createPodAssistantToolsResolver, loadPodAssistantInstructions, resolvePodAssistantAccess,
+} from '../runs/PodAssistant';
 import { PiAgentRuntimeDriver } from '../runs/PiAgentRuntimeDriver';
 import { RunAuthContextRegistry } from '../runs/RunAuthContextRegistry';
 import { RunLiveStepBuffer } from '../runs/RunLiveStepBuffer';
@@ -1216,13 +1219,15 @@ export function registerCommonServices(
           requireSandbox: config.edition === 'cloud',
           sandboxSuperAgent: true,
           allowEphemeralPodWorkspace: config.edition === 'cloud',
+          resolveCustomTools: createPodAssistantToolsResolver({ podAccess: ownerPodAccess, podBaseUrlResolver: podBaseUrlResolver(cradle) }),
         })),
       });
     }).singleton(),
 
     runLiveStepBuffer: asFunction(() => new RunLiveStepBuffer()).singleton(),
 
-    chatKitService: asFunction(({ config, installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver, runLiveStepBuffer }: ApiContainerCradle) => {
+    chatKitService: asFunction((cradle: ApiContainerCradle) => {
+      const { config, installedLocalRunExecution: localExecution, chatKitStore, chatKitAiProvider, runExecutionBackend, runContextRetriever, aiConnectionInvocationKeyIssuer, agentProfileResolver, runLiveStepBuffer, ownerPodAccess } = cradle;
       return new ChatKitService({
         store: chatKitStore,
         localHistory: localExecution?.chatHistory,
@@ -1240,6 +1245,14 @@ export function registerCommonServices(
           ? {
               defaultModel: process.env.DEFAULT_MODEL?.trim() || 'linx-lite',
               resolveDefaultWorkspace: async (context) => chatKitStore.getPodBaseUrl(context),
+              resolveAgent: async (context) => {
+                const access = await resolvePodAssistantAccess(context, { podAccess: ownerPodAccess, podBaseUrlResolver: podBaseUrlResolver(cradle) });
+                // No shell and no base tools: a run with only these needs no OS sandbox.
+                return access && {
+                  id: ASSISTANT_AGENT_ID, permissionMode: 'plan', allowedTools: [ ...ASSISTANT_TOOL_NAMES ],
+                  ...await loadPodAssistantInstructions(access),
+                };
+              },
             }
           : undefined,
       });
