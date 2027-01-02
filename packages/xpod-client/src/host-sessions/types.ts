@@ -1,3 +1,4 @@
+import type { HistoryPage, HistoryPageInfo } from './history-protocol.js';
 import type { HostHarnessModelOption } from './continue.js';
 
 export type HostHarnessMessageRole = 'user' | 'assistant' | 'system';
@@ -68,6 +69,8 @@ export interface HostHarnessSessionScanner {
   readonly canFork?: boolean;
   readonly executorId?: string;
   scan(options: HostHarnessScanOptions): Promise<HostHarnessSessionSummary[]>;
+  readMessagePage?(input: { deviceId: string; nativeSessionId: string; homeDir?: string; page: HistoryPage; limit: number }): Promise<{ messages: HostHarnessSessionMessage[]; pageInfo: HistoryPageInfo }>;
+
 }
 
 export interface HostHarnessSyncCapability {
