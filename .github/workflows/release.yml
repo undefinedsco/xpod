@@ -72,13 +72,13 @@ jobs:
             exit 1
           fi
 
-          # The service is promoted from the completed candidate run that holds
+          # The service is promoted from the candidate run that holds
           # the service acceptance artifact. The run as a whole may have failed on
-          # desktop acceptance: the desktop is accepted and released on its own.
+          # desktop acceptance, or still be busy with it: the desktop is accepted and
+          # released on its own, and never holds the service back.
           runs_json="$(gh run list \
             --workflow "Release Candidate" \
             --commit "$TAG_SHA" \
-            --status completed \
             --limit 20 \
             --json databaseId,headBranch,headSha,name,status,conclusion)"
           CANDIDATE_RUN_ID=""

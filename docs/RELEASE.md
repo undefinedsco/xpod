@@ -128,6 +128,7 @@ policy 为空。上线前必须补齐分支与环境策略；创建/推送 stagi
 - 服务验收只依据它自己的证据：`finalize_acceptance` 不等待桌面验收；`build_desktop_rc` 只为
   其中先行上传的 npm 包消费者证据而被引用，桌面单测和自更新排在该证据上传之后。
 - 候选 run 因桌面失败显示为失败时，服务仍可按 `release-acceptance-<sha>` 提升。
+- 有了 `release-acceptance-<sha>` 就可以打 stable tag，不必等同一轮的桌面验收结束；这样发布的版本先只有服务端，桌面验收通过后按下一条补发。
 - 桌面晚于服务通过（例如对同一候选 "Re-run failed jobs" 后产生了 `desktop-acceptance-<sha>`）时，在
   stable tag 上手动触发：`gh workflow run release-desktop.yml --ref vX.Y.Z -f tag=vX.Y.Z -f candidate_run_id=<run-id>`。
   `scripts/desktop-release-guard.cjs` 要求 tag、候选 run、服务验收、桌面验收一致，且该 tag 的生产

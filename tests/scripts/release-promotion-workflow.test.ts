@@ -183,7 +183,8 @@ describe('stable release promotion workflow', () => {
     expect(runText).toContain('--commit "$TAG_SHA"');
     // The candidate run may have failed on desktop only; the service is promoted
     // from the run that holds the service acceptance artifact.
-    expect(runText).toContain('--status completed');
+    // The service does not wait for the desktop acceptance of the same run.
+    expect(runText).not.toContain('--status completed');
     expect(runText).toContain('artifacts?name=release-acceptance-${TAG_SHA}');
     expect(runText).toContain('artifacts?name=desktop-acceptance-${TAG_SHA}');
     expect(runText).not.toContain('--required-check desktop');
