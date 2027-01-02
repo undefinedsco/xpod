@@ -255,6 +255,47 @@ test('downloads from the pin URL when no archive is supplied, and caches by dige
   } finally { rmSync(root, { recursive: true, force: true }); rmSync(caseRoot, { recursive: true, force: true }); }
 });
 
+test('keeps verified downloads outside of the output, for the next build', async () => {
+  const root = pinnedRoot();
+  const caseRoot = scratch();
+  const downloadCache = path.join(caseRoot, 'kept');
+  const urls: string[] = [];
+  const fetchImpl = (async (url: string) => {
+    urls.push(url);
+    return new Response(url === SOURCE_ARCHIVE_URL ? fixtureSourceArchive() : fixtureArchive(), { status: 200 });
+  }) as unknown as typeof fetch;
+  try {
+    await initializeRuntimeInput({ repoRoot: root, output: path.join(caseRoot, 'one', 'input'), downloadCache, fetchImpl });
+    expect(urls.sort()).toEqual([OFFICIAL_ARCHIVE_URL, SOURCE_ARCHIVE_URL].sort());
+    const next = await initializeRuntimeInput({ repoRoot: root, output: path.join(caseRoot, 'two', 'input'), downloadCache, fetchImpl });
+    expect(next.archiveSource).toBe('cache');
+    expect(urls).toHaveLength(2);
+    // A damaged file is not trusted because it was kept.
+    writeFileSync(path.join(downloadCache, 'bun-1.4.2-darwin-aarch64.zip'), 'damaged');
+    const repaired = await initializeRuntimeInput({ repoRoot: root, output: path.join(caseRoot, 'three', 'input'), downloadCache, fetchImpl });
+    expect(repaired.archiveSource).toBe('pin-download');
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(caseRoot, { recursive: true, force: true }); }
+});
+
+test.each([['serves it', 1], ['serves something else', 2], ['fails', 2]] as const)('asks a mirror first, and the official URL unless it %s', async (kind, expected) => {
+  const root = pinnedRoot();
+  const caseRoot = scratch();
+  const asked: string[] = [];
+  const fetchImpl = (async (url: string) => {
+    if (url === SOURCE_ARCHIVE_URL) return new Response(fixtureSourceArchive(), { status: 200 });
+    asked.push(url);
+    if (url.startsWith('https://mirror.example/')) {
+      if (kind === 'fails') throw new Error('unreachable');
+      if (kind === 'serves something else') return new Response('other bytes', { status: 200 });
+    }
+    return new Response(fixtureArchive(), { status: 200 });
+  }) as unknown as typeof fetch;
+  try {
+    await initializeRuntimeInput({ repoRoot: root, output: scratchOutput(caseRoot), archiveMirror: 'https://mirror.example/bun/', fetchImpl });
+    expect(asked).toEqual(['https://mirror.example/bun/bun-darwin-aarch64.zip', OFFICIAL_ARCHIVE_URL].slice(0, expected));
+  } finally { rmSync(root, { recursive: true, force: true }); rmSync(caseRoot, { recursive: true, force: true }); }
+});
+
 test('makes a broken download again, but takes an answer of the server as it is', async () => {
   const caseRoot = scratch();
   const root = pinnedRoot();

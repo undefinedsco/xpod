@@ -13,7 +13,6 @@ const { stageEmbeddedNativeSource } = require('./lib/embedded-native-source.cjs'
 const { verifyPlatformPackageBudget } = require('./lib/platform-package-budget.cjs');
 
 const repoRoot = path.resolve(__dirname, '..');
-const DEFAULT_SOURCE_CACHE_DIR = path.join(repoRoot, 'node_modules', '.cache', 'xpod-embedded-native-source');
 
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, {
@@ -112,7 +111,7 @@ async function buildPlatformPackage(targetRef, options = {}) {
     nodeModulesRoot: path.join(repoRoot, 'node_modules'),
     artifactPath: options.sourceArtifactPath,
     docsRoot: options.sourceDocsRoot,
-    cacheDir: options.sourceCacheDir ?? DEFAULT_SOURCE_CACHE_DIR,
+    cacheDir: options.sourceCacheDir,
   });
 
   const packageJson = createStagePackageJson(rootPackage, target);

@@ -18,6 +18,7 @@
  */
 import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,6 +30,10 @@ const TARGET = 'darwin-arm64';
 /** Long enough for a slow proxy; a stalled connection is given up and made again. */
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 const DOWNLOAD_ATTEMPTS = 4;
+/** A mirror that is not fast is of no use; the official URL is asked next. */
+const MIRROR_TIMEOUT_MS = 60_000;
+/** Serves the files of the official release; every byte is still checked against the pin. */
+const ARCHIVE_MIRROR = `https://registry.npmmirror.com/-/binary/bun/bun-v${BUN_VERSION}/`;
 
 /** Where the producer keeps its own output, relative to the desktop package. */
 export const GENERATED_DIRECTORY = path.join('.test-data', 'runtime-input');
@@ -86,6 +91,13 @@ export interface RuntimeInputOptions {
   /** Local copy of the official archive; omitted means download from the pin. */
   readonly archive?: string;
   readonly output?: string;
+  /**
+   * Where verified downloads are kept between builds. The build passes a directory
+   * outside of the checkout, which a clean checkout does not empty.
+   */
+  readonly downloadCache?: string;
+  /** Base URL asked for the official archive before its own URL. */
+  readonly archiveMirror?: string;
   /** Test seam only; production uses global fetch. */
   readonly fetchImpl?: typeof fetch;
 }
@@ -179,22 +191,43 @@ async function download(url: string, failure: string, fetchImpl: typeof fetch): 
  * artifact and is never written into the repository. */
 async function fetchCached(
   source: { readonly name: string; readonly sourceUrl: string; readonly sha256: string },
-  parent: string,
+  cacheRoot: string,
   fetchImpl: typeof fetch,
 ): Promise<Buffer> {
-  const cacheRoot = path.join(parent, '..', DOWNLOAD_CACHE_DIRECTORY);
   mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
   const cached = path.join(cacheRoot, source.name);
   if (existsSync(cached) && sha(readFileSync(cached)) === source.sha256) return readFileSync(cached);
   const bytes = await download(source.sourceUrl, `Material download failed (${source.name})`, fetchImpl);
   if (sha(bytes) !== source.sha256) throw new Error(`Downloaded material digest mismatch: ${source.name}`);
-  writeFileSync(cached, bytes, { mode: 0o600 });
+  writeCached(cached, bytes);
   return bytes;
+}
+
+/** An interrupted build never leaves half a file under the final name. */
+function writeCached(cached: string, bytes: Buffer): void {
+  const pending = `${cached}.${process.pid}`;
+  writeFileSync(pending, bytes, { mode: 0o600 });
+  renameSync(pending, cached);
+}
+
+/** Undefined when the mirror is down, slow or serves anything but the reviewed archive. */
+async function fetchMirrored(url: string, sha256: string, fetchImpl: typeof fetch): Promise<Buffer | undefined> {
+  try {
+    const response = await fetchImpl(url, { redirect: 'follow', signal: AbortSignal.timeout(MIRROR_TIMEOUT_MS) });
+    const bytes = response.ok ? Buffer.from(await response.arrayBuffer()) : undefined;
+    if (bytes && sha(bytes) === sha256) return bytes;
+  } catch { /* the official URL is asked next */ }
+  console.error('[init-runtime-input] The mirror did not serve the reviewed archive; using the official URL');
+  return undefined;
 }
 
 /** Fetch the reviewed official archive when no local copy is supplied. The
  * digest is verified here, so a substituted response cannot be used. */
-async function fetchOfficial(pin: ReviewedPin, fetchImpl: typeof fetch): Promise<Buffer> {
+async function fetchOfficial(pin: ReviewedPin, options: RuntimeInputOptions, fetchImpl: typeof fetch): Promise<Buffer> {
+  const mirrored = options.archiveMirror && await fetchMirrored(
+    new URL(path.posix.basename(pin.provenance.compiler.officialArchiveUrl), options.archiveMirror).href,
+    pin.provenance.compiler.officialArchiveSha256, fetchImpl);
+  if (mirrored) return mirrored;
   const bytes = await download(pin.provenance.compiler.officialArchiveUrl, 'Official Bun archive download failed', fetchImpl);
   if (sha(bytes) !== pin.provenance.compiler.officialArchiveSha256) {
     throw new Error('Downloaded official Bun archive does not match the reviewed digest');
@@ -225,13 +258,19 @@ export async function initializeRuntimeInput(options: RuntimeInputOptions): Prom
       throw new Error('Supplied archive is not the reviewed official Bun 1.4.2 asset');
     }
   } else {
-    const cached = path.join(output, 'bun-darwin-aarch64.zip');
-    if (existsSync(cached) && sha(readFileSync(cached)) === compiler.officialArchiveSha256) {
+    const kept = options.downloadCache && path.join(options.downloadCache, `bun-${BUN_VERSION}-darwin-aarch64.zip`);
+    const cached = [ path.join(output, 'bun-darwin-aarch64.zip'), ...kept ? [ kept ] : [] ]
+      .find(file => existsSync(file) && sha(readFileSync(file)) === compiler.officialArchiveSha256);
+    if (cached) {
       archiveBytes = readFileSync(cached);
       archiveSource = 'cache';
     } else {
-      archiveBytes = await fetchOfficial(pin, options.fetchImpl ?? fetch);
+      archiveBytes = await fetchOfficial(pin, options, options.fetchImpl ?? fetch);
       archiveSource = 'pin-download';
+      if (kept) {
+        mkdirSync(path.dirname(kept), { recursive: true, mode: 0o700 });
+        writeCached(kept, archiveBytes);
+      }
     }
   }
 
@@ -267,8 +306,8 @@ export async function initializeRuntimeInput(options: RuntimeInputOptions): Prom
 
     // The FULL pinned source archive is declared as kind source. It is fetched by
     // URL+digest into the download cache and never committed to the repository.
-    const sourceBytes = await fetchCached(manifest.fullSourceArchive, parent,
-      options.fetchImpl ?? fetch);
+    const sourceBytes = await fetchCached(manifest.fullSourceArchive,
+      options.downloadCache ?? path.join(parent, '..', DOWNLOAD_CACHE_DIRECTORY), options.fetchImpl ?? fetch);
     const sourceRelative = path.join('materials', manifest.fullSourceArchive.name);
     writeFileSync(path.join(staging, sourceRelative), sourceBytes, { mode: 0o600 });
     materials.push({ path: sourceRelative, sha256: manifest.fullSourceArchive.sha256,
@@ -419,6 +458,8 @@ function parseCli(argv: string[]): RuntimeInputOptions {
     archive: values.get('--archive') ? path.resolve(values.get('--archive')!) : undefined,
     output: values.get('--output') ? path.resolve(values.get('--output')!) : undefined,
     mode: mode as RuntimeMode | undefined,
+    downloadCache: path.join(os.homedir(), '.cache', 'xpod', 'release-downloads'),
+    archiveMirror: ARCHIVE_MIRROR,
   };
 }
 
