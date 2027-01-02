@@ -159,6 +159,13 @@ const POSTGRES_RDF_SCHEMA_VERSION = 1;
 const RDF_FENCING_TOKENS_TABLE = 'rdf_fencing_tokens';
 const PG_STRING_ESCAPE = '\u001f';
 const POSTGRES_RDF_WRITE_RETRY_DELAYS_MS = [100, 250, 500, 1000, 2000];
+/**
+ * The native engine reads the facts and their statistics in many statements. With
+ * the default isolation each of them sees the latest commit, so a write in between
+ * makes one query work on two versions of the data: it fails, or reads past the end
+ * of a block and ends the database process, which restarts the whole database.
+ */
+const BEGIN_ONE_SNAPSHOT = 'BEGIN ISOLATION LEVEL REPEATABLE READ';
 const RETRYABLE_POSTGRES_WRITE_ERROR_CODES = new Set(['40P01', '40001']);
 const RDF_QUERY_RESULT_CACHE_TABLE = 'rdf_query_result_cache';
 const RDF_MATERIALIZED_RESULT_CACHE_TABLE = 'rdf_materialized_result_cache';
@@ -611,7 +618,7 @@ interface AsyncSqlExecutor {
   query<T = Record<string, unknown>>(sql: string, params?: unknown[]): Promise<T[]>;
   exec(sql: string, params?: unknown[]): Promise<void>;
   copyFromRows?(input: AsyncSqlCopyFromRowsInput): Promise<boolean>;
-  transaction<T>(fn: (tx: AsyncSqlExecutor) => Promise<T>): Promise<T>;
+  transaction<T>(fn: (tx: AsyncSqlExecutor) => Promise<T>, begin?: string): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -775,8 +782,8 @@ class PgliteExecutor implements AsyncSqlExecutor {
     await this.db.query(sql, params.map((value) => normalizePgValue(value)));
   }
 
-  public async transaction<T>(fn: (tx: AsyncSqlExecutor) => Promise<T>): Promise<T> {
-    await this.db.query('BEGIN');
+  public async transaction<T>(fn: (tx: AsyncSqlExecutor) => Promise<T>, begin = 'BEGIN'): Promise<T> {
+    await this.db.query(begin);
     try {
       const result = await fn(this);
       await this.db.query('COMMIT');
@@ -833,7 +840,7 @@ class PgPoolExecutor implements AsyncSqlExecutor {
     }
   }
 
-  public async transaction<T>(fn: (tx: AsyncSqlExecutor) => Promise<T>): Promise<T> {
+  public async transaction<T>(fn: (tx: AsyncSqlExecutor) => Promise<T>, begin = 'BEGIN'): Promise<T> {
     if (this.client) {
       const result = await fn(this);
       return result;
@@ -842,7 +849,7 @@ class PgPoolExecutor implements AsyncSqlExecutor {
     const client = await this.pool.connect();
     const tx = new PgPoolExecutor(this.pool, client, this.copyFromRowsStats);
     try {
-      await client.query('BEGIN');
+      await client.query(begin);
       const result = await fn(tx);
       await client.query('COMMIT');
       return result;
@@ -1880,10 +1887,11 @@ export class PostgresRdfEngine implements RdfEngineLike {
 
     let rows: Array<{ result: unknown }>;
     try {
-      rows = await this.requireExecutor().query<{ result: unknown }>(
+      // Every native operation only reads; an update is prepared here and applied elsewhere.
+      rows = await this.withRetryableWrite(() => this.requireExecutor().transaction(tx => tx.query<{ result: unknown }>(
         'SELECT xpod_rdf.native_sparql_query($1, $2::jsonb) AS result',
         [query, JSON.stringify(wireOptions)],
-      );
+      ), BEGIN_ONE_SNAPSHOT));
     } catch (error) {
       throw new NativeSparqlExecutionError(errorMessage(error));
     }
