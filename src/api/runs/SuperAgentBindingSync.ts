@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import path from 'node:path';
 import { drizzle } from '@undefineds.co/drizzle-solid';
 import {
   SuperAgentAlignmentStatus,
@@ -19,9 +21,14 @@ import {
 } from '../service/host-sessions/superagent-promotion';
 import type { AgentWorkerLogin } from './AgentWorkerPodAccess';
 import { PodDocumentChanges } from './PodDocumentChanges';
+import { readJsonState, saveJsonState } from './SuperAgentUpdates';
 
 /** How often bindings are reconciled even when no Pod notification was received. */
 const CHECK_MS = 60_000;
+/** Upper bound on persisted revision ledger entries so local state cannot grow unbounded. */
+const MAX_LEDGER_ENTRIES = 500;
+/** Entries older than this are pruned when the ledger is loaded or updated. */
+const LEDGER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export interface SuperAgentBindingEntry {
   id: string;
@@ -64,6 +71,8 @@ export type SuperAgentBindingContinuationExecutor = (
 export interface SuperAgentBindingSyncOptions {
   login: Pick<AgentWorkerLogin, 'podIri' | 'webId'>;
   deviceId: string;
+  /** Private directory for durable dispatch ledger so writeback retries survive restarts without re-sending prompts. */
+  root?: string;
   podFetch(): Promise<typeof fetch | undefined>;
   report(message: string): void;
   /** Test seam: replaces Pod `drizzle-solid` store reads/writes. */
@@ -78,8 +87,31 @@ interface BindingSnapshot {
   status: string;
   alignmentStatus: string;
   roadmapUrl: string | null;
+  agentsDocUrl: string | null;
+  skillsChecksum: string | null;
   updatedAtMs: number | null;
 }
+
+interface PendingOutcomeRecord {
+  alignmentStatus: typeof SuperAgentAlignmentStatus[keyof typeof SuperAgentAlignmentStatus];
+  alignmentError?: string;
+  lastAlignedAt?: string;
+  skillsChecksum?: string;
+  updatedAt: string;
+}
+
+interface DispatchedBindingRecord {
+  fingerprint: string;
+  recordedAt: number;
+  state: 'dispatching' | 'pending_writeback';
+  outcome?: PendingOutcomeRecord;
+}
+
+interface BindingSyncLedger {
+  entries: Record<string, DispatchedBindingRecord>;
+}
+
+const VALID_ALIGNMENT_STATUSES = new Set<string>(Object.values(SuperAgentAlignmentStatus));
 
 /**
  * Watches `/.data/superagents/` in the owner's Pod (via `WebSocketChannel2023`
@@ -99,11 +131,16 @@ export class SuperAgentBindingSync {
   private readonly execute: SuperAgentBindingContinuationExecutor;
   private readonly now: () => Date;
   private readonly checkMs: number;
+  private readonly ledgerFile?: string;
+  private ledger?: BindingSyncLedger;
+  private ledgerLoad?: Promise<BindingSyncLedger>;
+  private ledgerWrite: Promise<void> = Promise.resolve();
   private running?: Promise<void>;
   private failed = false;
 
   public constructor(private readonly options: SuperAgentBindingSyncOptions) {
-    const containerUrl = new URL('.data/superagents/', normalizePodRoot(options.login.podIri)).href;
+    const podRoot = normalizePodRoot(options.login.podIri);
+    const containerUrl = new URL('.data/superagents/', podRoot).href;
     this.changes = new PodDocumentChanges({
       topic: containerUrl,
       podFetch: options.podFetch,
@@ -112,6 +149,13 @@ export class SuperAgentBindingSync {
     this.execute = options.execute ?? defaultLocalContinuationExecutor();
     this.now = options.now ?? (() => new Date());
     this.checkMs = options.checkMs ?? CHECK_MS;
+    if (options.root) {
+      const ledgerKey = createHash('sha256')
+        .update(`${podRoot}\n${options.deviceId}`)
+        .digest('hex')
+        .slice(0, 32);
+      this.ledgerFile = path.join(options.root, `${ledgerKey}.json`);
+    }
   }
 
   public start(): void {
@@ -123,6 +167,7 @@ export class SuperAgentBindingSync {
     await this.changes.close();
     await this.running;
     await Promise.allSettled(this.inFlight.values());
+    await this.ledgerWrite.catch(() => undefined);
   }
 
   /** Runs a single reconciliation pass over pending bindings for this device. */
@@ -172,13 +217,26 @@ export class SuperAgentBindingSync {
     const resourceId = binding.id?.trim() || superAgentBindingResourceId(binding.sessionKey);
     const podIri = normalizePodRoot(this.options.login.podIri);
     const snapshot = captureSnapshot(binding);
+    const fingerprint = computeBindingFingerprint(resourceId, snapshot);
+    const ledger = await this.ensureLedger();
+    const existing = ledger.entries[resourceId];
 
-    if (binding.status === SuperAgentBindingStatus.DEMOTED) {
-      await this.processDemotion(binding, resourceId, podIri, snapshot);
+    if (existing && existing.fingerprint === fingerprint) {
+      if (existing.state === 'pending_writeback' && existing.outcome) {
+        await this.writeIfUnchanged(resourceId, snapshot, (latest) => buildPatchFromOutcome(existing.outcome!, latest));
+        await this.clearLedgerEntry(resourceId, fingerprint);
+        return;
+      }
+      // This exact revision already began dispatching and never settled; do not risk re-sending into a live session.
       return;
     }
 
-    await this.processPromotion(binding, resourceId, podIri, snapshot);
+    if (binding.status === SuperAgentBindingStatus.DEMOTED) {
+      await this.processDemotion(binding, resourceId, podIri, snapshot, fingerprint);
+      return;
+    }
+
+    await this.processPromotion(binding, resourceId, podIri, snapshot, fingerprint);
   }
 
   private async processPromotion(
@@ -186,11 +244,13 @@ export class SuperAgentBindingSync {
     resourceId: string,
     podIri: string,
     snapshot: BindingSnapshot,
+    fingerprint: string,
   ): Promise<void> {
     const rawRoadmap = typeof binding.roadmapUrl === 'string' ? binding.roadmapUrl : '';
     const hasRoadmap = rawRoadmap.trim().length > 0;
     const validatedRoadmap = hasRoadmap ? validateSameOriginPodUrl(rawRoadmap, podIri) : undefined;
     if (hasRoadmap && !validatedRoadmap) {
+      await this.clearLedgerEntry(resourceId);
       await this.writeIfUnchanged(resourceId, snapshot, () => ({
         alignmentStatus: SuperAgentAlignmentStatus.FAILED,
         alignmentError: 'Invalid roadmapUrl: must be same-origin and inside the owner Pod',
@@ -203,6 +263,7 @@ export class SuperAgentBindingSync {
     const hasAgentsDoc = rawAgentsDoc.trim().length > 0;
     const validatedAgentsDoc = hasAgentsDoc ? validateSameOriginPodUrl(rawAgentsDoc, podIri) : undefined;
     if (hasAgentsDoc && !validatedAgentsDoc) {
+      await this.clearLedgerEntry(resourceId);
       await this.writeIfUnchanged(resourceId, snapshot, () => ({
         alignmentStatus: SuperAgentAlignmentStatus.FAILED,
         alignmentError: 'Invalid agentsDocUrl: must be same-origin and inside the owner Pod',
@@ -226,6 +287,7 @@ export class SuperAgentBindingSync {
         ...(validatedAgentsDoc ? { agentsDocUrl: validatedAgentsDoc } : {}),
       });
     } catch (error) {
+      await this.clearLedgerEntry(resourceId);
       await this.writeIfUnchanged(resourceId, snapshot, () => ({
         alignmentStatus: SuperAgentAlignmentStatus.FAILED,
         alignmentError: redactShortError(error),
@@ -234,7 +296,7 @@ export class SuperAgentBindingSync {
       return;
     }
 
-    await this.runAndWriteOutcome(binding, resourceId, snapshot, 'promote', envelope.prompt, envelope.skillsChecksum);
+    await this.runAndWriteOutcome(binding, resourceId, snapshot, fingerprint, 'promote', envelope.prompt, envelope.skillsChecksum);
   }
 
   private async processDemotion(
@@ -242,6 +304,7 @@ export class SuperAgentBindingSync {
     resourceId: string,
     podIri: string,
     snapshot: BindingSnapshot,
+    fingerprint: string,
   ): Promise<void> {
     const prompt = buildDemotionNotice({
       podUrl: podIri,
@@ -250,45 +313,126 @@ export class SuperAgentBindingSync {
       nativeSessionId: binding.nativeSessionId,
       deviceId: binding.deviceId,
     });
-    await this.runAndWriteOutcome(binding, resourceId, snapshot, 'demote', prompt);
+    await this.runAndWriteOutcome(binding, resourceId, snapshot, fingerprint, 'demote', prompt);
   }
 
   private async runAndWriteOutcome(
     binding: SuperAgentBindingEntry,
     resourceId: string,
     snapshot: BindingSnapshot,
+    fingerprint: string,
     kind: 'promote' | 'demote',
     prompt: string,
     skillsChecksum?: string,
   ): Promise<void> {
+    const previousEntry = (await this.ensureLedger()).entries[resourceId];
+    await this.setLedgerEntry(resourceId, {
+      fingerprint,
+      recordedAt: this.now().getTime(),
+      state: 'dispatching',
+    }, previousEntry);
+
+    let result: ContinueExecutionResult;
     try {
-      const result = await this.execute(binding, prompt, this.closed.signal);
-      const now = this.now();
-      if (result.ok) {
-        await this.writeIfUnchanged(resourceId, snapshot, (latest) => ({
-          alignmentStatus: result.queued === true
-            ? SuperAgentAlignmentStatus.QUEUED
-            : SuperAgentAlignmentStatus.ALIGNED,
-          ...(kind === 'promote' ? { lastAlignedAt: now } : {}),
-          ...(skillsChecksum ? { skillsChecksum } : {}),
-          ...(latest.alignmentError != null ? { alignmentError: null } : {}),
-          updatedAt: now,
-        }));
-        return;
-      }
-      await this.writeIfUnchanged(resourceId, snapshot, () => ({
-        alignmentStatus: SuperAgentAlignmentStatus.FAILED,
-        alignmentError: redactShortError(result.message || result.code || 'alignment_failed'),
-        updatedAt: now,
-      }));
+      result = await this.execute(binding, prompt, this.closed.signal);
     } catch (error) {
+      // Pre-delivery failure: clear the dispatching marker so future retries are not suppressed.
+      await this.clearLedgerEntry(resourceId, fingerprint);
       const now = this.now();
       await this.writeIfUnchanged(resourceId, snapshot, () => ({
         alignmentStatus: SuperAgentAlignmentStatus.FAILED,
         alignmentError: redactShortError(error),
         updatedAt: now,
       }));
+      return;
     }
+
+    const now = this.now();
+    const outcome: PendingOutcomeRecord = result.ok
+      ? {
+          alignmentStatus: result.queued === true
+            ? SuperAgentAlignmentStatus.QUEUED
+            : SuperAgentAlignmentStatus.ALIGNED,
+          ...(kind === 'promote' ? { lastAlignedAt: now.toISOString() } : {}),
+          ...(skillsChecksum ? { skillsChecksum } : {}),
+          updatedAt: now.toISOString(),
+        }
+      : {
+          alignmentStatus: SuperAgentAlignmentStatus.FAILED,
+          alignmentError: redactShortError(result.message || result.code || 'alignment_failed'),
+          updatedAt: now.toISOString(),
+        };
+
+    const record: DispatchedBindingRecord = {
+      fingerprint,
+      recordedAt: now.getTime(),
+      state: 'pending_writeback',
+      outcome,
+    };
+    const ledger = await this.ensureLedger();
+    ledger.entries[resourceId] = record;
+    pruneLedger(ledger.entries, record.recordedAt);
+    await this.saveLedger().catch((error) => {
+      if (!this.closed.signal.aborted) {
+        this.options.report(`SuperAgent binding ledger could not be persisted for ${binding.sessionKey}: ${redactShortError(error)}`);
+      }
+    });
+    await this.writeIfUnchanged(resourceId, snapshot, (latest) => buildPatchFromOutcome(outcome, latest));
+    await this.clearLedgerEntry(resourceId, fingerprint);
+  }
+
+  private async ensureLedger(): Promise<BindingSyncLedger> {
+    if (this.ledger) return this.ledger;
+    if (!this.ledgerLoad) {
+      this.ledgerLoad = (async () => {
+        const loaded = this.ledgerFile ? await readJsonState<unknown>(this.ledgerFile) : undefined;
+        const parsed = parseLedger(loaded);
+        pruneLedger(parsed.entries, this.now().getTime());
+        this.ledger = parsed;
+        return parsed;
+      })();
+    }
+    return this.ledgerLoad;
+  }
+
+  private async setLedgerEntry(
+    resourceId: string,
+    record: DispatchedBindingRecord,
+    rollbackEntry?: DispatchedBindingRecord,
+  ): Promise<void> {
+    const ledger = await this.ensureLedger();
+    ledger.entries[resourceId] = record;
+    pruneLedger(ledger.entries, record.recordedAt);
+    try {
+      await this.saveLedger();
+    } catch (error) {
+      if (rollbackEntry) {
+        ledger.entries[resourceId] = rollbackEntry;
+      } else if (ledger.entries[resourceId] === record) {
+        delete ledger.entries[resourceId];
+      }
+      throw error;
+    }
+  }
+
+  private async clearLedgerEntry(resourceId: string, onlyFingerprint?: string): Promise<void> {
+    const ledger = await this.ensureLedger();
+    const existing = ledger.entries[resourceId];
+    if (!existing) return;
+    if (onlyFingerprint !== undefined && existing.fingerprint !== onlyFingerprint) return;
+    delete ledger.entries[resourceId];
+    await this.saveLedger();
+  }
+
+  private async saveLedger(): Promise<void> {
+    if (!this.ledgerFile || !this.ledger) return;
+    const file = this.ledgerFile;
+    const snapshot = JSON.stringify(this.ledger);
+    const write = this.ledgerWrite
+      .catch(() => undefined)
+      .then(() => saveJsonState(file, JSON.parse(snapshot)));
+    this.ledgerWrite = write;
+    await write;
   }
 
   /** Re-reads the binding before writing so stale outcomes never swallow concurrent changes. */
@@ -296,12 +440,13 @@ export class SuperAgentBindingSync {
     resourceId: string,
     snapshot: BindingSnapshot,
     buildPatch: (latest: SuperAgentBindingEntry) => SuperAgentBindingPatch,
-  ): Promise<void> {
+  ): Promise<boolean> {
     const latest = await this.store.findById(resourceId);
     if (!latest || !snapshotMatches(snapshot, latest, this.options.deviceId)) {
-      return;
+      return false;
     }
     await this.store.updateById(resourceId, buildPatch(latest));
+    return true;
   }
 }
 
@@ -310,7 +455,37 @@ function captureSnapshot(binding: SuperAgentBindingEntry): BindingSnapshot {
     status: binding.status,
     alignmentStatus: binding.alignmentStatus,
     roadmapUrl: normalizeOptionalString(binding.roadmapUrl),
+    agentsDocUrl: normalizeOptionalString(binding.agentsDocUrl),
+    skillsChecksum: normalizeOptionalString(binding.skillsChecksum),
     updatedAtMs: toTimestampMs(binding.updatedAt),
+  };
+}
+
+function computeBindingFingerprint(resourceId: string, snapshot: BindingSnapshot): string {
+  const canonical = JSON.stringify([
+    resourceId,
+    snapshot.status,
+    snapshot.updatedAtMs,
+    snapshot.skillsChecksum,
+    snapshot.roadmapUrl,
+    snapshot.agentsDocUrl,
+  ]);
+  return createHash('sha256').update(canonical).digest('hex').slice(0, 32);
+}
+
+function buildPatchFromOutcome(
+  outcome: PendingOutcomeRecord,
+  latest: SuperAgentBindingEntry,
+): SuperAgentBindingPatch {
+  const isSuccess = outcome.alignmentStatus === SuperAgentAlignmentStatus.ALIGNED
+    || outcome.alignmentStatus === SuperAgentAlignmentStatus.QUEUED;
+  return {
+    alignmentStatus: outcome.alignmentStatus,
+    ...(outcome.lastAlignedAt ? { lastAlignedAt: new Date(outcome.lastAlignedAt) } : {}),
+    ...(outcome.skillsChecksum ? { skillsChecksum: outcome.skillsChecksum } : {}),
+    ...(outcome.alignmentError !== undefined ? { alignmentError: outcome.alignmentError } : {}),
+    ...(isSuccess && latest.alignmentError != null ? { alignmentError: null } : {}),
+    updatedAt: new Date(outcome.updatedAt),
   };
 }
 
@@ -323,8 +498,80 @@ function snapshotMatches(
   if (latest.status !== snapshot.status) return false;
   if (latest.alignmentStatus !== SuperAgentAlignmentStatus.PENDING) return false;
   if (normalizeOptionalString(latest.roadmapUrl) !== snapshot.roadmapUrl) return false;
+  if (normalizeOptionalString(latest.agentsDocUrl) !== snapshot.agentsDocUrl) return false;
+  if (normalizeOptionalString(latest.skillsChecksum) !== snapshot.skillsChecksum) return false;
   if (toTimestampMs(latest.updatedAt) !== snapshot.updatedAtMs) return false;
   return true;
+}
+
+function isValidOutcome(value: unknown): value is PendingOutcomeRecord {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const candidate = value as Partial<PendingOutcomeRecord>;
+  if (typeof candidate.alignmentStatus !== 'string' || !VALID_ALIGNMENT_STATUSES.has(candidate.alignmentStatus)) {
+    return false;
+  }
+  if (typeof candidate.updatedAt !== 'string' || Number.isNaN(Date.parse(candidate.updatedAt))) {
+    return false;
+  }
+  if (candidate.lastAlignedAt !== undefined
+    && (typeof candidate.lastAlignedAt !== 'string' || Number.isNaN(Date.parse(candidate.lastAlignedAt)))) {
+    return false;
+  }
+  if (candidate.skillsChecksum !== undefined && typeof candidate.skillsChecksum !== 'string') {
+    return false;
+  }
+  if (candidate.alignmentError !== undefined && typeof candidate.alignmentError !== 'string') {
+    return false;
+  }
+  return true;
+}
+
+function parseLedger(raw: unknown): BindingSyncLedger {
+  if (!raw || typeof raw !== 'object' || !('entries' in raw)) {
+    return { entries: {} };
+  }
+  const rawEntries = (raw as { entries?: unknown }).entries;
+  if (!rawEntries || typeof rawEntries !== 'object' || Array.isArray(rawEntries)) {
+    return { entries: {} };
+  }
+  const entries: Record<string, DispatchedBindingRecord> = {};
+  for (const [id, value] of Object.entries(rawEntries)) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+    const candidate = value as Partial<DispatchedBindingRecord>;
+    if (typeof candidate.fingerprint !== 'string' || !candidate.fingerprint) continue;
+    if (typeof candidate.recordedAt !== 'number' || !Number.isFinite(candidate.recordedAt)) continue;
+    if (candidate.state === 'pending_writeback') {
+      if (!isValidOutcome(candidate.outcome)) continue;
+      entries[id] = {
+        fingerprint: candidate.fingerprint,
+        recordedAt: candidate.recordedAt,
+        state: 'pending_writeback',
+        outcome: candidate.outcome,
+      };
+    } else if (candidate.state === 'dispatching') {
+      entries[id] = {
+        fingerprint: candidate.fingerprint,
+        recordedAt: candidate.recordedAt,
+        state: 'dispatching',
+      };
+    }
+  }
+  return { entries };
+}
+
+function pruneLedger(entries: Record<string, DispatchedBindingRecord>, nowMs: number): void {
+  for (const [key, record] of Object.entries(entries)) {
+    if (!record || nowMs - record.recordedAt > LEDGER_TTL_MS) {
+      delete entries[key];
+    }
+  }
+  const remaining = Object.entries(entries);
+  if (remaining.length <= MAX_LEDGER_ENTRIES) return;
+  remaining.sort((a, b) => a[1].recordedAt - b[1].recordedAt);
+  const excess = remaining.length - MAX_LEDGER_ENTRIES;
+  for (let i = 0; i < excess; i += 1) {
+    delete entries[remaining[i]![0]];
+  }
 }
 
 function normalizeOptionalString(value: string | null | undefined): string | null {
