@@ -51,6 +51,20 @@ describe('DrizzlePodAiConfigStore', () => {
     expect(fixture.queries.every(query => !query.includes('fastModel'))).toBe(true);
   });
 
+  it('round-trips decisionModel through installed RDF schema as a canonical NamedNode', async () => {
+    const fixture = createRdfDatabase();
+    const store = createStore(fixture.database);
+    const relative = aiConfigModelRef('bailian', 'decision-model-stable');
+    const canonical = aiModelResource.buildIri(owner.podUrl, { id: aiModelResource.parseRef(relative)!.resourceId });
+    const inserted = await store.update({ ...owner, patch: { models: { decisionModel: relative } } });
+    expect(fixture.modelTerms('decisionModel')).toEqual([{ termType: 'NamedNode', value: canonical }]);
+    expect(inserted.models.decisionModel).toBe(canonical);
+    expect((await store.read(owner)).models.decisionModel).toBe(canonical);
+    await store.update({ ...owner, patch: { models: { decisionModel: null } } });
+    expect(fixture.modelTerms('decisionModel')).toEqual([]);
+    expect((await store.read(owner)).models.decisionModel).toBeUndefined();
+  });
+
   it('preserves external absolute IRI lexical identity and untouched assignments', async () => {
     const fixture = createRdfDatabase();
     const store = createStore(fixture.database);

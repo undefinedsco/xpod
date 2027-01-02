@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 
-import type { GatewayProtocol } from '../types';
+import type { GatewayDecisionProtocol, GatewayProtocol } from '../types';
 import {
   normalizeRuntimeBaseUrl,
   type ProviderRuntimeCredential,
@@ -152,8 +152,26 @@ export function resolveDispatchOffering(
  */
 export function offeringRuntimeCredential(
   offering: ProviderOfferingDescriptor | undefined,
-  protocol: GatewayProtocol,
+  protocol: GatewayProtocol | GatewayDecisionProtocol,
 ): ProviderRuntimeCredential | undefined {
+  if (protocol === 'decisions') {
+    const decisionCapability = offering?.upstream.find(
+      (candidate) => candidate.capability === 'inference' && candidate.protocol === 'decisions',
+    );
+    const baseUrl = typeof decisionCapability?.options?.baseUrl === 'string'
+      ? decisionCapability.options.baseUrl
+      : undefined;
+    if (!baseUrl) {
+      return undefined;
+    }
+    const wireFormat = decisionCapability?.options?.wireFormat;
+    return {
+      baseUrl,
+      ...(wireFormat === 'decisions' || wireFormat === 'systemone'
+        ? { metadata: { wireFormat } }
+        : {}),
+    };
+  }
   const isLegacyCodingPlan = offering?.id === 'coding-plan';
   const endpointProtocol = isLegacyCodingPlan ? 'anthropic' : protocol;
   const endpoint = offering?.endpoints.find((candidate) => candidate.protocol === endpointProtocol);
@@ -201,7 +219,7 @@ export function credentialRoutingScope(input: {
   provider: ProviderDescriptor | undefined;
   credential: CredentialRoutingCredential;
   /** Protocol the caller will dispatch with; omitted means "any protocol". */
-  protocol?: GatewayProtocol | undefined;
+  protocol?: GatewayProtocol | GatewayDecisionProtocol | undefined;
 }): CredentialRoutingBoundary {
   const { product, provider, credential } = input;
   const boundary = credentialOfferingBoundary(product, {
@@ -263,7 +281,7 @@ function effectiveEndpointIdentity(input: {
   credential: CredentialRoutingCredential;
   provider: ProviderDescriptor | undefined;
   offering: ProviderOfferingDescriptor | undefined;
-  protocol: GatewayProtocol | undefined;
+  protocol: GatewayProtocol | GatewayDecisionProtocol | undefined;
 }): string | undefined {
   const offeringCredential = input.offering && input.protocol
     ? offeringRuntimeCredential(input.offering, input.protocol)

@@ -1,7 +1,7 @@
 import { mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { drizzle } from '@undefineds.co/drizzle-solid';
-import { approvalResource, auditResource, grantResource, type ApprovalRow } from '@undefineds.co/models';
+import { approvalResource, auditResource, evidenceResource, grantResource, runResource, taskResource, type ApprovalRow, type EvidenceRow, type RunRow, type TaskRow } from '@undefineds.co/models';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { buildTaskDispatchSparqlUpdate } from '../../packages/xpod-cli/src/commands/task';
 import type { AgentWorker } from '../../src/api/runs/AgentWorker';
@@ -20,7 +20,7 @@ const judge = vi.fn<Parameters<ApprovalJudge['judge']>, ReturnType<ApprovalJudge
 const ASKS = 'fixture-request-command:npm install jsdom';
 
 const pod = () => drizzle({ info: { webId: fixture.owner.webId, isLoggedIn: true }, fetch: fixture.session.fetch },
-  { podUrl: fixture.owner.podUrl, schema: { approvalResource, auditResource, grantResource } });
+  { podUrl: fixture.owner.podUrl, schema: { approvalResource, auditResource, evidenceResource, grantResource, runResource, taskResource } });
 const assistant = () => new URL('agents/__secretary__/', fixture.owner.podUrl).href;
 const approvals = async () => (await pod().select().from(approvalResource) as ApprovalRow[])
   .map(row => ({ ...row, state: JSON.parse(row.context ?? '{}').assistantDecision as Record<string, unknown> | undefined }));
@@ -41,6 +41,17 @@ async function pollUntil<T>(check: () => Promise<T | undefined | false>, timeout
     if (!found) throw new Error('not yet');
   }, { timeout, interval: 300 });
   return found as T;
+}
+
+/** What the request was decided on, read back the way any client of the owner would. */
+async function materialOf(approvalId: string): Promise<{ run: string; material: Record<string, unknown> }> {
+  const about = pod().resolveRowIri(approvalResource, { id: approvalId });
+  const rows = (await pod().select().from(evidenceResource) as EvidenceRow[]).filter(row => row.about === about);
+  expect(rows).toHaveLength(1);
+  expect(rows[0].evidenceKind).toBe('decision_material');
+  const response = await fixture.session.fetch(rows[0].source!);
+  expect(response.status).toBe(200);
+  return { run: rows[0].run!, material: await response.json() as Record<string, unknown> };
 }
 
 /** The request this task published, once it reached the given phase. */
@@ -97,7 +108,7 @@ it('decides in the assistant\'s name after the countdown, and leaves a record of
 it('takes the owner\'s own answer during the countdown', async () => {
   opinion = {};
   const before = await known();
-  const id = await dispatch('Owner says no', ASKS);
+  const id = await dispatch('Owner says no', `${ASKS} --token hunter2hunter2`);
   const counting = await inPhase(before, 'counting');
   await pod().updateById(approvalResource, counting.id, {
     status: 'rejected', decisionBy: fixture.owner.webId, decisionRole: 'human', resolvedAt: new Date(),
@@ -105,6 +116,17 @@ it('takes the owner\'s own answer during the countdown', async () => {
   await finished(id);
   const decided = (await approvals()).find(row => row.id === counting.id)!;
   expect(decided).toMatchObject({ status: 'rejected', decisionBy: fixture.owner.webId });
+  const { run, material } = await materialOf(counting.id);
+  expect(material).toMatchObject({
+    v: 1, request: { command: { line: expect.stringContaining('npm install jsdom') } }, redacted: true,
+  });
+  expect(JSON.stringify(material)).not.toContain('hunter2');
+  expect(judge.mock.calls.at(-1)![0].material).toEqual(material);
+  // The owner's wording and the offered task are reached through the Run, not copied.
+  const [ { task } ] = (await pod().select().from(runResource) as RunRow[]).filter(row => run.endsWith(row.id));
+  const [ worked ] = (await pod().select().from(taskResource) as TaskRow[]).filter(row => task?.endsWith(row.id));
+  expect(worked.instruction).toContain('npm install jsdom');
+  expect((worked.metadata as Record<string, unknown>).parentTaskId).toBe(id);
   expect(gitIn(source, 'for-each-ref', '--format=%(refname)', 'refs/heads/xpod/owner-says-no')).toBe('');
 }, 90_000);
 

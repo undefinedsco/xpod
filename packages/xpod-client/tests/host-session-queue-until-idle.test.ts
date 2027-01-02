@@ -10,6 +10,7 @@ import {
   executeContinuation,
   HostHarnessContinuationRegistry,
   type ContinueCommandRunner,
+  type HostHarnessSessionContinuationAdapter,
 } from '../src/host-sessions/continue';
 
 const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'xpod-queue-idle-test-'));
@@ -43,12 +44,34 @@ const okRunner = (calls: string[][]): ContinueCommandRunner => async (input) => 
   return { exitCode: 0, stdout: JSON.stringify({ type: 'result', result: 'done', session_id: 'sid-1' }), stderr: '', timedOut: false };
 };
 
-describe('Claude queue-until-idle capability', () => {
-  it('declares canQueueUntilIdle for normal and bridge sessions; bridge keeps canTakeover=false', () => {
+function createQueueOptInRegistry(): HostHarnessContinuationRegistry {
+  const optInAdapter: HostHarnessSessionContinuationAdapter = {
+    harnessId: 'queue-test',
+    supportsResume: true,
+    supportsTakeover: true,
+    supportsFork: true,
+    supportsQueueUntilIdle: true,
+    resolveCapabilities: () => ({ resumable: true, canTakeover: true, canFork: true, canQueueUntilIdle: true }),
+    buildCommand: (input) => ({
+      harnessId: 'queue-test',
+      strategy: 'native-resume',
+      executable: 'queue-test',
+      args: ['--resume', input.nativeSessionId, '--', input.prompt],
+      prompt: input.prompt,
+      usedHandoff: false,
+    }),
+    parseOutput: (stdout) => ({ replyText: stdout }),
+  };
+  return new HostHarnessContinuationRegistry().register(optInAdapter);
+}
+
+describe('Claude single-owner capability disables queue-until-idle', () => {
+  it('disables canQueueUntilIdle for Claude normal and bridge sessions; bridge also disables resumable and canTakeover', () => {
     const adapter = new ClaudeCodeContinuationAdapter();
-    expect(adapter.supportsQueueUntilIdle).toBe(true);
-    expect(adapter.resolveCapabilities({ sourcePath: '/h/.claude/projects/-r/a.jsonl' })).toMatchObject({ canTakeover: true, canQueueUntilIdle: true });
-    expect(adapter.resolveCapabilities({ sourcePath: '/h/.claude/projects/bridge-cse_01Kd/a.jsonl' })).toMatchObject({ canTakeover: false, canQueueUntilIdle: true });
+    expect(adapter.supportsQueueUntilIdle).toBe(false);
+    expect(adapter.requiresExternalOwnerCheckOnResume).toBe(true);
+    expect(adapter.resolveCapabilities({ sourcePath: '/h/.claude/projects/-r/a.jsonl' })).toMatchObject({ resumable: true, canTakeover: true, canQueueUntilIdle: false });
+    expect(adapter.resolveCapabilities({ sourcePath: '/h/.claude/projects/bridge-cse_01Kd/a.jsonl' })).toMatchObject({ resumable: false, canTakeover: false, canQueueUntilIdle: false });
   });
 
   it('puts the prompt after a -- separator so it cannot be parsed as a flag', () => {
@@ -58,18 +81,19 @@ describe('Claude queue-until-idle capability', () => {
   });
 });
 
-describe('executeContinuation queue-until-idle', () => {
+describe('executeContinuation queue-until-idle (generic opt-in contract)', () => {
   it('waits while busy, then runs once idle (never kills anything)', async () => {
     const clock = fakeClock(Date.now());
     const sourcePath = makeSession('wait-idle.jsonl', clock.now() - 5_000);
     const calls: string[][] = [];
     let killed = 0;
     const result = await executeContinuation({
-      harnessId: 'claude-code',
+      harnessId: 'queue-test',
       nativeSessionId: 'wait-idle',
       prompt: 'hello from phone',
       sourcePath,
       activeWithinSeconds: 30,
+      registry: createQueueOptInRegistry(),
       queue: new PerSessionContinuationQueue(),
       runner: okRunner(calls),
       takeover: { killProcess: () => { killed += 1; } },
@@ -88,11 +112,12 @@ describe('executeContinuation queue-until-idle', () => {
     // Session keeps being written: every poll refreshes mtime.
     const sleep = async (ms: number) => { clock.advance(ms); touch(sourcePath, clock.now()); };
     const result = await executeContinuation({
-      harnessId: 'claude-code',
+      harnessId: 'queue-test',
       nativeSessionId: 'timeout',
       prompt: 'never sent',
       sourcePath,
       activeWithinSeconds: 30,
+      registry: createQueueOptInRegistry(),
       queue: new PerSessionContinuationQueue(),
       runner: okRunner(calls),
       queueUntilIdle: { sleep, now: clock.now, maxWaitMs: 20_000, pollIntervalMs: 5_000 },
@@ -119,11 +144,12 @@ describe('executeContinuation queue-until-idle', () => {
       if (polls === 1) touch(sourcePath, clock.now());
     };
     const result = await executeContinuation({
-      harnessId: 'claude-code',
+      harnessId: 'queue-test',
       nativeSessionId: 'rebusy',
       prompt: 'hi',
       sourcePath,
       activeWithinSeconds: 30,
+      registry: createQueueOptInRegistry(),
       queue: new PerSessionContinuationQueue(),
       runner: okRunner(calls),
       queueUntilIdle: { sleep, now: clock.now, pollIntervalMs: 10_000 },
@@ -150,10 +176,11 @@ describe('executeContinuation queue-until-idle', () => {
     };
     const queue = new PerSessionContinuationQueue();
     const base = {
-      harnessId: 'claude-code',
+      harnessId: 'queue-test',
       nativeSessionId: 'serial',
       sourcePath,
       activeWithinSeconds: 30,
+      registry: createQueueOptInRegistry(),
       queue,
       runner,
       queueUntilIdle: { sleep: clock.sleep, now: clock.now, pollIntervalMs: 10_000 },

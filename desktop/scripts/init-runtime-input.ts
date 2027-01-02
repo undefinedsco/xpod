@@ -26,7 +26,9 @@ const sha = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex');
 const BUN_VERSION = '1.4.2';
 const BUN_COMMIT = '744846f844374847c902b5e7fd59b4342a51ef99';
 const TARGET = 'darwin-arm64';
-const DOWNLOAD_TIMEOUT_MS = 300_000;
+/** Long enough for a slow proxy; a stalled connection is given up and made again. */
+const DOWNLOAD_TIMEOUT_MS = 180_000;
+const DOWNLOAD_ATTEMPTS = 4;
 
 /** Where the producer keeps its own output, relative to the desktop package. */
 export const GENERATED_DIRECTORY = path.join('.test-data', 'runtime-input');
@@ -155,6 +157,24 @@ export function readManifest(repoRoot: string): MaterialManifest {
   return manifest;
 }
 
+/** Tries again when the connection breaks or stalls; an answer of the server is final. */
+async function download(url: string, failure: string, fetchImpl: typeof fetch): Promise<Buffer> {
+  for (let attempt = 1; ; attempt += 1) {
+    let response: Response;
+    let bytes: Buffer;
+    try {
+      response = await fetchImpl(url, { redirect: 'follow', signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
+      bytes = response.ok ? Buffer.from(await response.arrayBuffer()) : Buffer.alloc(0);
+    } catch (error) {
+      if (attempt >= DOWNLOAD_ATTEMPTS) throw new Error(`${failure}: ${error instanceof Error ? error.message : String(error)}`);
+      console.error(`[init-runtime-input] ${failure} (attempt ${attempt} of ${DOWNLOAD_ATTEMPTS}); trying again`);
+      continue;
+    }
+    if (!response.ok) throw new Error(`${failure}: HTTP ${response.status}`);
+    return bytes;
+  }
+}
+
 /** Download-by-URL-and-digest with a persistent cache; the archive is a cache
  * artifact and is never written into the repository. */
 async function fetchCached(
@@ -166,10 +186,7 @@ async function fetchCached(
   mkdirSync(cacheRoot, { recursive: true, mode: 0o700 });
   const cached = path.join(cacheRoot, source.name);
   if (existsSync(cached) && sha(readFileSync(cached)) === source.sha256) return readFileSync(cached);
-  const response = await fetchImpl(source.sourceUrl,
-    { redirect: 'follow', signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
-  if (!response.ok) throw new Error(`Material download failed (${source.name}): HTTP ${response.status}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
+  const bytes = await download(source.sourceUrl, `Material download failed (${source.name})`, fetchImpl);
   if (sha(bytes) !== source.sha256) throw new Error(`Downloaded material digest mismatch: ${source.name}`);
   writeFileSync(cached, bytes, { mode: 0o600 });
   return bytes;
@@ -178,10 +195,7 @@ async function fetchCached(
 /** Fetch the reviewed official archive when no local copy is supplied. The
  * digest is verified here, so a substituted response cannot be used. */
 async function fetchOfficial(pin: ReviewedPin, fetchImpl: typeof fetch): Promise<Buffer> {
-  const response = await fetchImpl(pin.provenance.compiler.officialArchiveUrl,
-    { redirect: 'follow', signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) });
-  if (!response.ok) throw new Error(`Official Bun archive download failed: HTTP ${response.status}`);
-  const bytes = Buffer.from(await response.arrayBuffer());
+  const bytes = await download(pin.provenance.compiler.officialArchiveUrl, 'Official Bun archive download failed', fetchImpl);
   if (sha(bytes) !== pin.provenance.compiler.officialArchiveSha256) {
     throw new Error('Downloaded official Bun archive does not match the reviewed digest');
   }

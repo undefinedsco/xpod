@@ -1,6 +1,7 @@
 import { expect, test } from 'bun:test';
 import {
   DEFAULT_HOST_SESSION_SYNC_BATCH_SIZE,
+  HostHarnessContinuationRegistry,
   HostHarnessScannerRegistry,
   MAX_HOST_SESSION_SYNC_BATCH_SIZE,
   createHostSessionWatchTrigger,
@@ -62,6 +63,7 @@ test('runHostSessionSyncLoop skips HTTP POST when session fingerprints are uncha
     deviceId: 'dev-loop-1',
     auth: { type: 'node', nodeToken: 'node-secret' },
     registry,
+    continuationRegistry: new HostHarnessContinuationRegistry(),
     intervalMs: 1,
     maxCycles: 4,
     sleepImpl: async () => undefined,
@@ -107,6 +109,7 @@ test('runHostSessionSyncLoop handles 404 gracefully and stops cleanly on abort',
     deviceId: 'dev-loop-404',
     auth: { type: 'node', nodeToken: 'node-secret' },
     registry,
+    continuationRegistry: new HostHarnessContinuationRegistry(),
     intervalMs: 1,
     signal: controller.signal,
     sleepImpl: async () => { controller.abort(); },
@@ -150,6 +153,7 @@ test('runHostSessionSyncLoop chunks changed sessions and commits fingerprints pe
     deviceId: 'dev-loop-chunk',
     auth: { type: 'node', nodeToken: 'node-secret' },
     registry,
+    continuationRegistry: new HostHarnessContinuationRegistry(),
     fingerprints,
     intervalMs: 1,
     maxCycles: 3,
@@ -198,6 +202,7 @@ test('runHostSessionSyncLoop preserves partial uploaded count when a later chunk
     deviceId: 'dev-loop-throw',
     auth: { type: 'node', nodeToken: 'node-secret' },
     registry,
+    continuationRegistry: new HostHarnessContinuationRegistry(),
     fingerprints,
     batchSize: 5,
     once: true,
@@ -247,6 +252,7 @@ test('runHostSessionSyncLoop re-uploads when only session title changes', async 
     deviceId: 'dev-loop-title',
     auth: { type: 'node', nodeToken: 'node-secret' },
     registry,
+    continuationRegistry: new HostHarnessContinuationRegistry(),
     intervalMs: 1,
     maxCycles: 3,
     sleepImpl: async () => undefined,
@@ -286,6 +292,7 @@ test('runHostSessionSyncLoop defaults to metadata-only (withMessages: false) and
     deviceId: 'dev-loop-meta',
     auth: { type: 'node', nodeToken: 'node-secret' },
     registry,
+    continuationRegistry: new HostHarnessContinuationRegistry(),
     once: true,
     fetchImpl: (async () => new Response(JSON.stringify({ syncedCount: 1 }), { status: 200 })) as typeof fetch,
   });
@@ -313,4 +320,68 @@ test('runHostSessionSyncLoop defaults to metadata-only (withMessages: false) and
   expect(Date.now() - started < 5_000).toBe(true);
   trigger.close();
   expect(closed).toBe(true);
+});
+
+test('runHostSessionSyncLoop discovers and caches harness models and syncs them even with zero sessions', async () => {
+  let discoverCalls = 0;
+  let nowMs = Date.parse('2026-12-26T05:00:00.000Z');
+  const scannerRegistry = new HostHarnessScannerRegistry().register({
+    id: 'mock-harness',
+    displayName: 'Mock Harness',
+    resumable: true,
+    scan: async () => [],
+  });
+  const continuationRegistry = new HostHarnessContinuationRegistry().register({
+    harnessId: 'mock-harness',
+    displayName: 'Mock Harness',
+    supportsResume: true,
+    supportsTakeover: true,
+    supportsFork: false,
+    supportsCreate: true,
+    discoverModels: async () => {
+      discoverCalls += 1;
+      return [{ id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }];
+    },
+    buildCommand: (input) => ({
+      harnessId: 'mock-harness',
+      strategy: 'native-resume',
+      executable: 'mock',
+      args: [input.prompt],
+      prompt: input.prompt,
+      usedHandoff: false,
+    }),
+    parseOutput: (stdout) => ({ replyText: stdout }),
+  });
+
+  const postedBodies: any[] = [];
+  const stats = await runHostSessionSyncLoop({
+    gatewayUrl: 'https://cloud.example.test',
+    deviceId: 'dev-loop-models',
+    auth: { type: 'node', nodeToken: 'node-secret' },
+    registry: scannerRegistry,
+    continuationRegistry,
+    intervalMs: 1,
+    maxCycles: 3,
+    nowImpl: () => {
+      nowMs += 1_000;
+      return new Date(nowMs);
+    },
+    sleepImpl: async () => undefined,
+    fetchImpl: (async (_url, init) => {
+      postedBodies.push(JSON.parse(String(init?.body)));
+      return new Response(JSON.stringify({ syncedCount: 0 }), { status: 200 });
+    }) as typeof fetch,
+  });
+
+  expect(discoverCalls).toBe(1);
+  expect(stats.httpCalls).toBe(1);
+  expect(postedBodies[0].sessions).toEqual([]);
+  expect(postedBodies[0].harnesses).toEqual([
+    {
+      harnessId: 'mock-harness',
+      harnessName: 'Mock Harness',
+      supportsCreate: true,
+      models: [{ id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }],
+    },
+  ]);
 });

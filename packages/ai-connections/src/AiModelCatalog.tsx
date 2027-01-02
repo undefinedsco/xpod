@@ -331,6 +331,7 @@ export function AiModelTile({
 export const MODEL_CLASS_LABELS: Record<AIModelClass, string> = {
   chat: '对话', embedding: '向量', document_understanding: '文档理解', reranking: '重排',
   speech_synthesis: '语音合成', speech_recognition: '语音识别', image_generation: '图像生成', video_generation: '视频生成',
+  decision: '决策',
 }
 
 export function catalogModelClass(model: { modelType?: string; capabilities?: readonly string[] }): AIModelClass {

@@ -1,6 +1,19 @@
+import type { HostHarnessModelOption } from './continue.js';
+
 export type HostHarnessMessageRole = 'user' | 'assistant' | 'system';
 
 export type HostHarnessSessionStatus = 'active' | 'waiting_input' | 'completed';
+
+export type HostHarnessActivityKind = 'command' | 'read' | 'edit' | 'search' | 'tool' | 'subagent';
+
+export interface HostHarnessMessageActivity {
+  id: string;
+  kind: HostHarnessActivityKind;
+  toolName: string;
+  label: string;
+  detail?: string;
+  status?: 'running' | 'completed' | 'failed';
+}
 
 export interface HostHarnessSessionMessage {
   key: string;
@@ -8,6 +21,7 @@ export interface HostHarnessSessionMessage {
   content: string;
   createdAt: string;
   senderName?: string;
+  activities?: HostHarnessMessageActivity[];
 }
 
 export interface HostHarnessSessionSummary {
@@ -56,12 +70,20 @@ export interface HostHarnessSessionScanner {
   scan(options: HostHarnessScanOptions): Promise<HostHarnessSessionSummary[]>;
 }
 
+export interface HostHarnessSyncCapability {
+  harnessId: string;
+  harnessName: string;
+  supportsCreate: boolean;
+  models?: HostHarnessModelOption[];
+}
+
 export interface HostHarnessSyncBatch {
   hostId: string;
   hostName: string;
   deviceId: string;
   syncedAt: string;
   webrtcSupported?: boolean;
+  harnesses?: HostHarnessSyncCapability[];
   sessions: HostHarnessSessionSummary[];
 }
 

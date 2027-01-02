@@ -381,7 +381,7 @@ jobs:
       - run: bun install --frozen-lockfile
 
       - name: Verify the desktop self-update verifier
-        run: node --test tests/scripts/desktop-self-update-acceptance.node-test.cjs tests/scripts/packaged-update-phases.node-test.mjs tests/scripts/desktop-permission-acceptance.node-test.cjs tests/scripts/desktop-permission-workflow.node-test.cjs tests/scripts/rc-cleanup-ownership.node-test.cjs tests/scripts/bun-single-runtime-entry.node-test.cjs tests/scripts/platform-package-budget.node-test.cjs
+        run: node --test tests/scripts/kubectl-retry.node-test.cjs tests/scripts/desktop-self-update-acceptance.node-test.cjs tests/scripts/packaged-update-phases.node-test.mjs tests/scripts/desktop-permission-acceptance.node-test.cjs tests/scripts/desktop-permission-workflow.node-test.cjs tests/scripts/rc-cleanup-ownership.node-test.cjs tests/scripts/bun-single-runtime-entry.node-test.cjs tests/scripts/platform-package-budget.node-test.cjs
 
       - name: Install Chromium for authenticated acceptance
         run: bunx playwright install --with-deps chromium
@@ -396,6 +396,11 @@ jobs:
         id: rc_kubeconfig
         run: |
           set -euo pipefail
+          # A slow cluster API drops connections now and then; see scripts/kubectl-retry.sh.
+          mkdir -p "$RUNNER_TEMP/bin"
+          echo "KUBECTL_REAL=$(command -v kubectl)" >> "$GITHUB_ENV"
+          install -m 755 scripts/kubectl-retry.sh "$RUNNER_TEMP/bin/kubectl"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
           validate_k8s_name() {
             local name="$1"
             local label="$2"

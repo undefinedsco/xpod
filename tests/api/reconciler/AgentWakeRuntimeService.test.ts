@@ -11,7 +11,7 @@ function fixture() {
     recover: vi.fn(async () => undefined),
     loadInput: vi.fn(async () => ({ content: 'task' })),
     commitResult: vi.fn(async () => ({ eventId: '$result', run: 'https://pod/run' })),
-    recordFailure: vi.fn(async () => undefined),
+    speak: vi.fn(async () => ({ eventId: '$said' })), recordFailure: vi.fn(async () => undefined),
   };
   const service = new AgentWakeRuntimeService(queue, backend);
   const request = { roomId: '!room', agent: 'https://pod/agent', runtimeId: 'worker', leaseMs: 1000 };

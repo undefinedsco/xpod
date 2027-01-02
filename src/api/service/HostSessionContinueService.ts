@@ -9,6 +9,7 @@ import {
 import { and, eq } from '@undefineds.co/drizzle-solid';
 import {
   createDefaultContinuationRegistry,
+  validateModelName,
   type ContinueMode,
   type HostSessionCapabilities,
 } from '@undefineds.co/xpod-client';
@@ -56,6 +57,7 @@ export interface HostSessionContinuationRequest {
   hostId: string;
   executorId?: string;
   mode: HostSessionContinueMode;
+  model?: string;
   prompt: string;
   handoffContext?: string;
   cwd?: string;
@@ -137,6 +139,15 @@ function validateContinueInput(raw: unknown): HostSessionContinueInput {
     return trimmed ? trimmed.slice(0, maxLen) : undefined;
   };
 
+  let model: string | undefined;
+  if (raw.model !== undefined) {
+    try {
+      model = validateModelName(raw.model as string);
+    } catch (error) {
+      throw Object.assign(new Error(error instanceof Error ? error.message : 'Invalid model'), { statusCode: 400 });
+    }
+  }
+
   return {
     prompt: raw.prompt,
     mode: modeRaw,
@@ -145,7 +156,7 @@ function validateContinueInput(raw: unknown): HostSessionContinueInput {
     waitMs,
     hostId: optStr(raw.hostId, 128),
     deviceId: optStr(raw.deviceId, 128),
-    model: optStr(raw.model, 160),
+    model,
     newNativeSessionId: optStr(raw.newNativeSessionId, 256),
     messageKeyPrefix: optStr(raw.messageKeyPrefix, 128),
   };
@@ -443,6 +454,7 @@ export class HostSessionContinueService {
       hostId,
       ...(executorId ? { executorId } : {}),
       mode,
+      ...(input.model ? { model: input.model } : {}),
       prompt: sanitizedPrompt,
       ...(handoffContext ? { handoffContext } : {}),
       ...(cwd ? { cwd } : {}),

@@ -15,11 +15,18 @@ import {
   resolveScanLimit,
 } from '../fs-utils.js';
 import type {
+  HostHarnessMessageActivity,
   HostHarnessScanOptions,
   HostHarnessSessionMessage,
   HostHarnessSessionScanner,
   HostHarnessSessionSummary,
 } from '../types.js';
+import {
+  buildActivityLabel,
+  classifyActivityKind,
+  extractActivityDetail,
+  isToolOutputError,
+} from './activity-utils.js';
 
 export class PiSessionScanner implements HostHarnessSessionScanner {
   readonly id = 'pi';
@@ -72,6 +79,7 @@ export class PiSessionScanner implements HostHarnessSessionScanner {
     let updatedAt: string | undefined;
     const messages: HostHarnessSessionMessage[] = [];
     const seenKeys = new Set<string>();
+    const activityById = new Map<string, HostHarnessMessageActivity>();
 
     for (let i = 0; i < records.length; i += 1) {
       const record = records[i]!;
@@ -113,16 +121,74 @@ export class PiSessionScanner implements HostHarnessSessionScanner {
         ? record.message
         : record;
       const role = asNonEmptyString(candidate.role);
+
+      if (role === 'toolResult' || role === 'tool') {
+        const toolCallId = asNonEmptyString(candidate.toolCallId) ?? asNonEmptyString(candidate.tool_use_id);
+        if (toolCallId) {
+          const activity = activityById.get(toolCallId);
+          if (activity) {
+            const explicitIsError = typeof candidate.isError === 'boolean'
+              ? candidate.isError
+              : (typeof candidate.is_error === 'boolean' ? candidate.is_error : undefined);
+            const failed = isToolOutputError(candidate.content, explicitIsError);
+            activity.status = failed ? 'failed' : 'completed';
+            const detail = extractActivityDetail(candidate.content, failed, activity.kind);
+            if (detail) activity.detail = detail;
+          }
+        }
+        continue;
+      }
+
       if (role !== 'user' && role !== 'assistant') continue;
+
+      if (role === 'user' && Array.isArray(candidate.content)) {
+        for (const block of candidate.content) {
+          if (!isRecord(block) || block.type !== 'tool_result') continue;
+          const toolUseId = asNonEmptyString(block.tool_use_id) ?? asNonEmptyString(block.toolCallId);
+          if (!toolUseId) continue;
+          const activity = activityById.get(toolUseId);
+          if (!activity) continue;
+          const explicitIsError = typeof block.is_error === 'boolean'
+            ? block.is_error
+            : (typeof block.isError === 'boolean' ? block.isError : undefined);
+          const failed = isToolOutputError(block.content, explicitIsError);
+          activity.status = failed ? 'failed' : 'completed';
+          const detail = extractActivityDetail(block.content, failed, activity.kind);
+          if (detail) activity.detail = detail;
+        }
+      }
 
       const candidateModel = asNonEmptyString(candidate.model);
       if (candidateModel) model = candidateModel;
 
-      const content = extractTextFromContent(candidate.content, new Set(['text']));
-      if (!content) continue;
-
       const key = asNonEmptyString(record.id) ?? asNonEmptyString(candidate.id) ?? `${role}:${i}`;
       if (seenKeys.has(key)) continue;
+
+      const content = extractTextFromContent(candidate.content, new Set(['text']));
+      const activities: HostHarnessMessageActivity[] = [];
+      if (role === 'assistant' && Array.isArray(candidate.content)) {
+        for (let bIdx = 0; bIdx < candidate.content.length; bIdx += 1) {
+          const block = candidate.content[bIdx];
+          if (!isRecord(block) || (block.type !== 'toolCall' && block.type !== 'tool_use')) continue;
+          const toolName = asNonEmptyString(block.name) ?? 'tool';
+          const explicitId = asNonEmptyString(block.id);
+          const rawId = explicitId ?? `${asNonEmptyString(record.id) ?? asNonEmptyString(candidate.id) ?? i}:tool:${bIdx}`;
+          const input = block.type === 'toolCall' ? (block.arguments ?? block.input) : (block.input ?? block.arguments);
+          const activity: HostHarnessMessageActivity = {
+            id: rawId,
+            kind: classifyActivityKind(toolName),
+            toolName,
+            label: buildActivityLabel(toolName, input),
+            status: 'running',
+          };
+          activities.push(activity);
+          if (explicitId) {
+            activityById.set(explicitId, activity);
+          }
+        }
+      }
+
+      if (!content && activities.length === 0) continue;
       seenKeys.add(key);
 
       messages.push({
@@ -131,6 +197,7 @@ export class PiSessionScanner implements HostHarnessSessionScanner {
         content,
         createdAt: normalizedTs ?? fallbackIso,
         senderName: role === 'user' ? 'User' : this.displayName,
+        ...(activities.length > 0 ? { activities } : {}),
       });
     }
 

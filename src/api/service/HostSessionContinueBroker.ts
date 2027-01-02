@@ -3,7 +3,9 @@ import {
   createDefaultContinuationRegistry,
   defaultPiSessionRoots,
   executeContinuation,
+  sanitizeMessageActivities,
   type ContinueExecutionResult,
+  type HostHarnessMessageActivity,
   type HostSessionActionCapabilities,
 } from '@undefineds.co/xpod-client';
 import { getLoggerFor } from 'global-logger-factory';
@@ -43,7 +45,7 @@ export interface HostSessionStartJobRequest {
   nativeSessionId: string;
   deviceId: string;
   hostId: string;
-  cwd: string;
+  cwd?: string;
   prompt: string;
   model?: string;
 }
@@ -82,12 +84,14 @@ export interface HostSessionReadMessagesItem {
   content: string;
   createdAt: string;
   senderName?: string;
+  activities?: HostHarnessMessageActivity[];
 }
 
 export type HostSessionContinueJobOutcome =
   | {
     ok: true;
     replyText: string;
+    cwd?: string;
     newNativeSessionId?: string;
     model?: string;
     queued?: boolean;
@@ -171,6 +175,7 @@ export interface HostSessionContinueJobPublicView {
 
 export type HostSessionContinueJobCompletionCallback = (outcome: {
   replyText: string;
+  cwd?: string;
   newNativeSessionId?: string;
   model?: string;
   queued?: boolean;
@@ -336,6 +341,7 @@ export class HostSessionContinueBroker {
         nativeSessionId: request.nativeSessionId,
         prompt: request.prompt,
         mode: request.mode,
+        ...(request.model ? { model: request.model } : {}),
         sourcePath: request.sourcePath,
         cwd: request.cwd,
         handoffContext: request.handoffContext,
@@ -642,13 +648,17 @@ export class HostSessionContinueBroker {
       if (input.outcome.ok && 'messages' in input.outcome) {
         const sanitizedMessages = input.outcome.messages
           .slice(0, 200)
-          .map((msg) => ({
-            key: sanitizeHostSessionText(msg.key, 256),
-            role: msg.role,
-            content: sanitizeHostSessionText(msg.content, 4_000),
-            createdAt: msg.createdAt,
-            ...(msg.senderName ? { senderName: sanitizeHostSessionText(msg.senderName, 160) } : {}),
-          }));
+          .map((msg) => {
+            const activities = sanitizeMessageActivities(msg.activities);
+            return {
+              key: sanitizeHostSessionText(msg.key, 256),
+              role: msg.role,
+              content: sanitizeHostSessionText(msg.content, 4_000),
+              createdAt: msg.createdAt,
+              ...(msg.senderName ? { senderName: sanitizeHostSessionText(msg.senderName, 160) } : {}),
+              ...(activities ? { activities } : {}),
+            };
+          });
         record.result = {
           messages: sanitizedMessages,
           nextCursor: typeof input.outcome.nextCursor === 'string' ? input.outcome.nextCursor : null,
@@ -665,6 +675,9 @@ export class HostSessionContinueBroker {
         record.status = 'completed';
       } else if (input.outcome.ok) {
         const sanitizedReply = sanitizeHostSessionText(input.outcome.replyText, 4_000);
+        const sanitizedCwd = typeof input.outcome.cwd === 'string'
+          ? input.outcome.cwd.replace(/[\u0000-\u001f\u007f]/gu, '').trim().slice(0, 1024) || undefined
+          : undefined;
         const queuedFields = {
           ...(input.outcome.queued === true ? { queued: true } : {}),
           ...(typeof input.outcome.queuedMessageId === 'string' && input.outcome.queuedMessageId.trim()
@@ -675,6 +688,7 @@ export class HostSessionContinueBroker {
           try {
             const persisted = await callback({
               replyText: sanitizedReply,
+              ...(sanitizedCwd ? { cwd: sanitizedCwd } : {}),
               ...(input.outcome.newNativeSessionId ? { newNativeSessionId: input.outcome.newNativeSessionId } : {}),
               ...(input.outcome.model ? { model: input.outcome.model } : {}),
               ...queuedFields,
@@ -694,6 +708,7 @@ export class HostSessionContinueBroker {
           record.result = {
             status: 'continued',
             replyText: sanitizedReply,
+            ...(sanitizedCwd ? { cwd: sanitizedCwd } : {}),
             ...(input.outcome.newNativeSessionId ? { newNativeSessionId: input.outcome.newNativeSessionId } : {}),
             ...(input.outcome.model ? { model: input.outcome.model } : {}),
             ...queuedFields,

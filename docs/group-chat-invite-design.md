@@ -2,6 +2,8 @@
 
 > 状态：设计定稿 & 后端/前端首期实现（Branch: `feat/group-chat-verify-and-invite`）
 
+> **2027-01-01 更新**：携带 SuperAgent 的规则改以 [`group-ai-wake.md`](group-ai-wake.md) 为准：由成员自己声明，链接允许即可生效，不再记为 `pending_acl`。§8 里的“SuperAgent 唤醒回复”当时由测试脚本代为领取和回复。
+
 ## 1. 产品原则与成员边界
 
 1. **群聊由「人类 + 各自所属的 SuperAgent（LinX）」组成**：

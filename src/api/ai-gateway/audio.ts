@@ -390,7 +390,7 @@ export async function safeAudioUpstreamError(
 export async function readBoundedResponseBytes(
   response: Response,
   limitBytes: number,
-  options: { failOnTruncate?: boolean } = {},
+  options: { failOnTruncate?: boolean; errorMessage?: string } = {},
 ): Promise<Uint8Array> {
   if (!response.body) {
     return new Uint8Array(0);
@@ -408,7 +408,7 @@ export async function readBoundedResponseBytes(
       }
       if (total + value.byteLength > limitBytes) {
         if (options.failOnTruncate) {
-          throw new GatewayProtocolError('Provider audio response exceeded maximum allowed size', {
+          throw new GatewayProtocolError(options.errorMessage ?? 'Provider audio response exceeded maximum allowed size', {
             code: 'provider_error',
             status: 502,
           });

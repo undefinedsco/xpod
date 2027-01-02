@@ -11,7 +11,11 @@ import {
 } from './continue.js';
 import { redactSecrets } from './redaction.js';
 import { createDefaultScannerRegistry, type HostHarnessScannerRegistry } from './registry.js';
-import type { HostHarnessSessionSummary, HostHarnessSyncBatch } from './types.js';
+import type {
+  HostHarnessSessionSummary,
+  HostHarnessSyncBatch,
+  HostHarnessSyncCapability,
+} from './types.js';
 import { sendHostSessionRequest, type HostSessionWorkerAuth } from './worker.js';
 
 export const HOST_SESSIONS_SYNC_PATH = '/api/host-sessions/sync';
@@ -24,6 +28,7 @@ export const DEFAULT_HOST_SESSION_SYNC_TIMEOUT_MS = 90_000;
 export const DEFAULT_HOST_SESSION_SYNC_BACKOFF_BASE_MS = 5_000;
 export const DEFAULT_HOST_SESSION_SYNC_BACKOFF_MAX_MS = 120_000;
 export const DEFAULT_HOST_SESSION_WATCH_DEBOUNCE_MS = 750;
+export const DEFAULT_HOST_HARNESS_MODELS_REFRESH_MS = 60_000;
 
 export interface HostSessionSyncCycleResult {
   scanned: number;
@@ -151,6 +156,7 @@ export function buildHostSessionSyncPayload(params: {
   hostName?: string;
   syncedAt?: string;
   hostname?: string;
+  harnesses?: HostHarnessSyncCapability[];
   sessions: HostHarnessSessionSummary[];
 }): HostHarnessSyncBatch {
   const hostname = params.hostname?.trim() || os.hostname() || 'localhost';
@@ -163,6 +169,7 @@ export function buildHostSessionSyncPayload(params: {
     hostName,
     deviceId,
     syncedAt,
+    ...(params.harnesses && params.harnesses.length > 0 ? { harnesses: params.harnesses } : {}),
     sessions: params.sessions,
   };
 }
@@ -341,6 +348,46 @@ export async function runHostSessionSyncLoop(
 
   let backoffMs = backoffBaseMs;
   let logged404 = false;
+  let cachedHarnesses: HostHarnessSyncCapability[] = [];
+  let cachedHarnessesExpiresAt = 0;
+  let lastSyncedHarnessesFingerprint = '';
+
+  const harnessFilter = options.harnessIds && options.harnessIds.length > 0
+    ? new Set(options.harnessIds.map((id) => id.trim().toLowerCase()).filter(Boolean))
+    : undefined;
+
+  const resolveHarnesses = async (nowMs: number): Promise<HostHarnessSyncCapability[]> => {
+    if (cachedHarnessesExpiresAt > nowMs) {
+      return cachedHarnesses;
+    }
+    const adapters = continuationRegistry.list().filter(
+      (adapter) => !harnessFilter || harnessFilter.has(adapter.harnessId.toLowerCase()),
+    );
+    const resolved = await Promise.all(
+      adapters.map(async (adapter): Promise<HostHarnessSyncCapability> => {
+        let models: HostHarnessSyncCapability['models'];
+        if (adapter.discoverModels) {
+          try {
+            const discovered = await adapter.discoverModels();
+            if (Array.isArray(discovered) && discovered.length > 0) {
+              models = discovered;
+            }
+          } catch {
+            models = undefined;
+          }
+        }
+        return {
+          harnessId: adapter.harnessId,
+          harnessName: adapter.displayName ?? adapter.harnessId,
+          supportsCreate: adapter.supportsCreate === true,
+          ...(models ? { models } : {}),
+        };
+      }),
+    );
+    cachedHarnesses = resolved;
+    cachedHarnessesExpiresAt = nowMs + DEFAULT_HOST_HARNESS_MODELS_REFRESH_MS;
+    return resolved;
+  };
 
   try {
   while (!options.signal?.aborted) {
@@ -407,7 +454,12 @@ export async function runHostSessionSyncLoop(
       }
       stats.skippedUnchanged += skippedUnchanged;
 
-      if (changed.length === 0) {
+      const harnesses = await resolveHarnesses(nowImpl().getTime());
+      const harnessesFingerprint = JSON.stringify(harnesses);
+      const hasDiscoveredModels = harnesses.some((h) => (h.models?.length ?? 0) > 0);
+      const harnessesChanged = hasDiscoveredModels && harnessesFingerprint !== lastSyncedHarnessesFingerprint;
+
+      if (changed.length === 0 && !harnessesChanged) {
         backoffMs = backoffBaseMs;
         options.onCycle?.({
           scanned: scannedCount,
@@ -417,11 +469,12 @@ export async function runHostSessionSyncLoop(
         });
       } else {
         const hostname = hostnameImpl();
-        const chunks = chunkHostSessions(changed, batchSize);
+        const chunks = changed.length > 0 ? chunkHostSessions(changed, batchSize) : [[]];
         let cycleError: string | undefined;
         let cycleUnsupported404 = false;
 
-        for (const chunk of chunks) {
+        for (let chunkIndex = 0; chunkIndex < chunks.length; chunkIndex += 1) {
+          const chunk = chunks[chunkIndex]!;
           if (options.signal?.aborted) break;
           const payload = buildHostSessionSyncPayload({
             deviceId,
@@ -429,6 +482,7 @@ export async function runHostSessionSyncLoop(
             hostName: options.hostName,
             hostname,
             syncedAt: nowImpl().toISOString(),
+            ...(chunkIndex === 0 && harnesses.length > 0 ? { harnesses } : {}),
             sessions: chunk,
           });
 
@@ -464,6 +518,9 @@ export async function runHostSessionSyncLoop(
             break;
           }
 
+          if (chunkIndex === 0 && harnesses.length > 0) {
+            lastSyncedHarnessesFingerprint = harnessesFingerprint;
+          }
           for (const session of chunk) {
             fingerprints.set(sessionSyncFingerprintKey(session), sessionSyncFingerprint(session));
           }
