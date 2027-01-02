@@ -118,17 +118,61 @@ function matchesFilter(entry: HostSessionCatalogEntry, filter?: HostSessionCatal
   return true;
 }
 
+function compareByUpdatedAtDesc(a: HostSessionCatalogEntry, b: HostSessionCatalogEntry): number {
+  return (Date.parse(b.updatedAt) || 0) - (Date.parse(a.updatedAt) || 0);
+}
+
 function sortAndLimit(
   entries: HostSessionCatalogEntry[],
   filter?: HostSessionCatalogFilter,
 ): HostSessionCatalogEntry[] {
-  const sorted = entries
-    .filter((entry) => matchesFilter(entry, filter))
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+  const filtered = entries.filter((entry) => matchesFilter(entry, filter));
   const limit = filter?.limit && Number.isFinite(filter.limit)
     ? Math.max(1, Math.min(200, Math.floor(filter.limit)))
     : 50;
-  return sorted.slice(0, limit);
+
+  if (filter?.harness || filtered.length <= limit) {
+    return filtered.sort(compareByUpdatedAtDesc).slice(0, limit);
+  }
+
+  const bucketsByHarness = new Map<string, HostSessionCatalogEntry[]>();
+  for (const entry of filtered) {
+    let bucket = bucketsByHarness.get(entry.harnessId);
+    if (!bucket) {
+      bucket = [];
+      bucketsByHarness.set(entry.harnessId, bucket);
+    }
+    bucket.push(entry);
+  }
+
+  if (bucketsByHarness.size <= 1) {
+    return filtered.sort(compareByUpdatedAtDesc).slice(0, limit);
+  }
+
+  const buckets = Array.from(bucketsByHarness.entries(), ([ harnessId, items ]) => ({
+    harnessId,
+    items: items.sort(compareByUpdatedAtDesc),
+  }));
+  buckets.sort((a, b) => {
+    const diff = compareByUpdatedAtDesc(a.items[0]!, b.items[0]!);
+    if (diff !== 0) return diff;
+    return a.harnessId < b.harnessId ? -1 : a.harnessId > b.harnessId ? 1 : 0;
+  });
+
+  const selected: HostSessionCatalogEntry[] = [];
+  for (let round = 0; selected.length < limit; round += 1) {
+    let addedInRound = false;
+    for (const bucket of buckets) {
+      const entry = bucket.items[round];
+      if (!entry) continue;
+      selected.push(entry);
+      addedInRound = true;
+      if (selected.length >= limit) break;
+    }
+    if (!addedInRound) break;
+  }
+
+  return selected.sort(compareByUpdatedAtDesc);
 }
 
 export interface InMemoryHostSessionCatalogStoreOptions {
