@@ -42,7 +42,7 @@ describe('drizzle-solid browser runtime compatibility', () => {
     ['CJS', CjsSelectQueryBuilder],
   ] as const)('%s processes non-empty SELECT results without a Node process', async (_format, SelectQueryBuilder) => {
     const row = { '@id': 'https://local.nodes.example/alice/settings/providers/deepseek.ttl#this' };
-    const session = { execute: async () => [row] } as unknown as ConstructorParameters<typeof SelectQueryBuilder>[0];
+    const session = { execute: async () => [row], getDialect: () => ({}) } as unknown as ConstructorParameters<typeof SelectQueryBuilder>[0];
     const query = new SelectQueryBuilder(session).from(aiProviderResource);
     const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'process')!;
     let result: unknown;
