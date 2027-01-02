@@ -452,7 +452,7 @@ export async function runHostSessionContinueWorkerLoop(
     });
 
     let outcome:
-      | { ok: true; replyText: string; cwd?: string; newNativeSessionId?: string; model?: string; queued?: boolean; queuedMessageId?: string }
+      | { ok: true; replyText: string; cwd?: string; newNativeSessionId?: string; model?: string; queued?: boolean; queuedMessageId?: string; migrated?: boolean }
       | { ok: true; messages: HostHarnessSessionMessage[]; nextCursor: string | null; hasMore: boolean }
       | { ok: true; answer: WebRtcSessionDescriptionPayload }
       | {
@@ -558,6 +558,7 @@ export async function runHostSessionContinueWorkerLoop(
             ...(execResult.model ? { model: execResult.model } : {}),
             ...(execResult.queued ? { queued: true } : {}),
             ...(execResult.queuedMessageId ? { queuedMessageId: execResult.queuedMessageId } : {}),
+            ...(execResult.migrated ? { migrated: true } : {}),
           };
         } else if (execResult.code === 'session_busy' && 'capabilities' in execResult) {
           outcome = {

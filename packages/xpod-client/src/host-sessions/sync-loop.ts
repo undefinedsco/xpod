@@ -119,6 +119,7 @@ function deriveHostIdForSync(hostname: string): string {
 export function sessionSyncFingerprint(
   session: Pick<HostHarnessSessionSummary, 'nativeSessionId' | 'updatedAt' | 'messageCount'> & {
     title?: string;
+    canMigrate?: boolean;
     canContinueWhileActive?: boolean;
     canQueueUntilIdle?: boolean;
   },
@@ -127,9 +128,12 @@ export function sessionSyncFingerprint(
   const withActive = typeof session.canContinueWhileActive === 'boolean'
     ? `${base}\0${session.canContinueWhileActive ? '1' : '0'}`
     : base;
-  return typeof session.canQueueUntilIdle === 'boolean'
+  const withQueue = typeof session.canQueueUntilIdle === 'boolean'
     ? `${withActive}\0q${session.canQueueUntilIdle ? '1' : '0'}`
     : withActive;
+  return typeof session.canMigrate === 'boolean'
+    ? `${withQueue}\0m${session.canMigrate ? '1' : '0'}`
+    : withQueue;
 }
 
 export function sessionSyncFingerprintKey(
@@ -475,6 +479,9 @@ export async function runHostSessionSyncLoop(
           }
           if (typeof caps?.canQueueUntilIdle === 'boolean') {
             extra.canQueueUntilIdle = caps.canQueueUntilIdle;
+          }
+          if (typeof caps?.canMigrate === 'boolean') {
+            extra.canMigrate = caps.canMigrate;
           }
           return Object.keys(extra).length > 0 ? { ...session, ...extra } : session;
         }),

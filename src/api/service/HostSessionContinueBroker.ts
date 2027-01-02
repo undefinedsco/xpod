@@ -96,6 +96,7 @@ export type HostSessionContinueJobOutcome =
     model?: string;
     queued?: boolean;
     queuedMessageId?: string;
+    migrated?: boolean;
   }
   | {
     ok: true;
@@ -180,6 +181,7 @@ export type HostSessionContinueJobCompletionCallback = (outcome: {
   model?: string;
   queued?: boolean;
   queuedMessageId?: string;
+  migrated?: boolean;
 }) => Promise<Record<string, unknown>>;
 
 export interface EnqueueHostSessionContinueJobInput {
@@ -397,6 +399,7 @@ export class HostSessionContinueBroker {
         ...(result.model ? { model: result.model } : {}),
         ...(result.queued ? { queued: true } : {}),
         ...(result.queuedMessageId ? { queuedMessageId: result.queuedMessageId } : {}),
+        ...(result.migrated ? { migrated: true } : {}),
       };
     }
     if (result.code === 'session_busy') {
@@ -683,6 +686,7 @@ export class HostSessionContinueBroker {
           ...(typeof input.outcome.queuedMessageId === 'string' && input.outcome.queuedMessageId.trim()
             ? { queuedMessageId: input.outcome.queuedMessageId.trim() }
             : {}),
+          ...(input.outcome.migrated === true ? { migrated: true } : {}),
         };
         if (callback) {
           try {

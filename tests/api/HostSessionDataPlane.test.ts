@@ -1437,4 +1437,89 @@ describe('Zero-Pod Host Sessions (orthogonal Data Plane ⊥ Network Transport)',
     expect((await redisStore.list(BOB_WEB_ID, { limit: 50 })).map((e) => e.sessionKey)).toEqual([bobSameDevice.sessionKey]);
     expect(await redisStore.listHarnesses(ALICE_WEB_ID, 'dev_1')).toHaveLength(1);
   });
+
+  it('updates catalog entry in place when mode=fork returns migrated=true instead of creating a duplicate hs_fork row', async () => {
+    const now = new Date('2027-01-02T17:40:00.000Z');
+    const catalog = new InMemoryHostSessionCatalogStore({ now: () => now.getTime() });
+    const appSourcePath = '/Users/alice/.gemini/antigravity/brain/agy-app-migrate-1/.system_generated/logs/transcript.jsonl';
+    const sessionKey = deriveHostSessionCatalogKey('dev_agy', 'antigravity', 'agy-app-migrate-1');
+
+    await catalog.upsertBatch(ALICE_WEB_ID, [{
+      sessionKey,
+      ownerWebId: ALICE_WEB_ID,
+      podUrl: ALICE_POD,
+      harnessId: 'antigravity',
+      harnessName: 'Antigravity',
+      nativeSessionId: 'agy-app-migrate-1',
+      title: 'Desktop App Chat',
+      deviceId: 'dev_agy',
+      hostId: 'host_agy',
+      hostName: 'Alice Mac',
+      sourcePath: appSourcePath,
+      status: 'completed',
+      sessionStatus: 'completed',
+      resumable: false,
+      canTakeover: false,
+      canFork: true,
+      canMigrate: true,
+      canContinueWhileActive: false,
+      executorId: 'agy-acp',
+      messageCount: 4,
+      createdAt: '2027-01-02T17:00:00.000Z',
+      updatedAt: '2027-01-02T17:30:00.000Z',
+      syncedAt: '2027-01-02T17:30:00.000Z',
+      surfaceRole: 'worker',
+      hideableAsWorker: true,
+      source: 'host-harness',
+    }]);
+
+    const router = {
+      invoke: async () => ({
+        transportId: 'direct-http',
+        result: {
+          replyText: 'Migrated natively!',
+          migrated: true,
+          model: 'gemini-pro-orchestrator-neon',
+        },
+      }),
+    } as unknown as HostTransportRouter;
+
+    const dataPlane = new HostSessionDataPlane({
+      catalog,
+      router,
+      now: () => now,
+    });
+
+    const res = await dataPlane.continueSession(
+      {
+        auth: { type: 'solid', webId: ALICE_WEB_ID, requestedPodUrl: ALICE_POD },
+        podUrl: ALICE_POD,
+      },
+      sessionKey,
+      { prompt: 'Promote and continue', mode: 'fork' },
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(res.payload.migrated).toBe(true);
+    expect(res.payload.sessionKey).toBe(sessionKey);
+    expect(res.payload.threadId).toBe(sessionKey);
+    expect(res.payload.forkedThreadId).toBeUndefined();
+    expect(res.payload.forkedThreadIri).toBeUndefined();
+    expect(res.payload.nativeSessionId).toBe('agy-app-migrate-1');
+
+    // No duplicate hs_fork_* row should be created.
+    const allEntries = await catalog.list(ALICE_WEB_ID, { limit: 50 });
+    expect(allEntries).toHaveLength(1);
+    const updated = allEntries[0]!;
+    expect(updated.sessionKey).toBe(sessionKey);
+    expect(updated.resumable).toBe(true);
+    expect(updated.canTakeover).toBe(true);
+    expect(updated.canFork).toBe(true);
+    expect(updated.canMigrate).toBe(false);
+    expect(updated.canContinueWhileActive).toBe(true);
+    expect(updated.sourcePath).toBeUndefined();
+    expect(updated.messageCount).toBe(6);
+    expect(updated.model).toBe('gemini-pro-orchestrator-neon');
+    expect(updated.lastMessagePreview).toBe('Migrated natively!');
+  });
 });

@@ -573,6 +573,7 @@ describe('active-write conflict guard & executeContinuation', () => {
       resumable: false,
       canTakeover: false,
       canFork: true,
+      canMigrate: true,
       canContinueWhileActive: false,
     });
 

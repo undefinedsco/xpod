@@ -70,6 +70,7 @@ export interface HostSessionContinuationResponse {
   model?: string;
   queued?: boolean;
   queuedMessageId?: string;
+  migrated?: boolean;
 }
 
 export interface HostSessionContinuationExecutor {
@@ -359,18 +360,23 @@ export class HostSessionContinueService {
     const hasCanContinueWhileActive = typeof protocol.canContinueWhileActive === 'boolean'
       || typeof adapterCapabilities.canContinueWhileActive === 'boolean';
     const canQueueUntilIdle = protocol.canQueueUntilIdle === true || adapterCapabilities.canQueueUntilIdle === true;
+    const canMigrate = protocol.canMigrate === true || adapterCapabilities.canMigrate === true;
+    const hasCanMigrate = typeof protocol.canMigrate === 'boolean'
+      || typeof adapterCapabilities.canMigrate === 'boolean';
     const capabilities: HostSessionCapabilities = {
       resumable: typeof protocol.resumable === 'boolean' ? protocol.resumable : adapterCapabilities.resumable,
       canTakeover: typeof protocol.canTakeover === 'boolean'
         ? protocol.canTakeover
         : (typeof protocol.resumable === 'boolean' ? protocol.resumable && adapterCapabilities.canTakeover : adapterCapabilities.canTakeover),
       canFork: typeof protocol.canFork === 'boolean' ? protocol.canFork : adapterCapabilities.canFork,
+      ...(hasCanMigrate ? { canMigrate } : {}),
       ...(hasCanContinueWhileActive ? { canContinueWhileActive } : {}),
       ...(canQueueUntilIdle ? { canQueueUntilIdle } : {}),
     };
     const actionCapabilities = {
       canTakeover: capabilities.canTakeover,
       canFork: capabilities.canFork,
+      ...(hasCanMigrate ? { canMigrate } : {}),
       ...(hasCanContinueWhileActive ? { canContinueWhileActive } : {}),
       ...(canQueueUntilIdle ? { canQueueUntilIdle } : {}),
     };
@@ -496,7 +502,7 @@ export class HostSessionContinueService {
     }
 
     const buildQueuedPayload = (
-      outcome: { replyText: string; queuedMessageId?: string; newNativeSessionId?: string },
+      outcome: { replyText: string; queuedMessageId?: string; newNativeSessionId?: string; migrated?: boolean },
       finalReplyText: string,
     ): Record<string, unknown> => {
       if ((mode === 'resume' || mode === 'takeover')
@@ -514,6 +520,7 @@ export class HostSessionContinueService {
         delivery: 'queued',
         queued: true,
         ...(queuedMessageId ? { queuedMessageId } : {}),
+        ...(outcome.migrated === true ? { migrated: true } : {}),
         replyText: finalReplyText,
         sessionKey: threadLocalId,
         threadId: threadLocalId,
@@ -540,6 +547,7 @@ export class HostSessionContinueService {
           finalReplyText,
           model: execResult.model ?? input.model,
           newNativeSessionId: execResult.newNativeSessionId ?? (requiresOriginalIdentity ? undefined : input.newNativeSessionId),
+          ...(execResult.migrated === true ? { migrated: true } : {}),
         }),
       };
     }
@@ -563,6 +571,7 @@ export class HostSessionContinueService {
               finalReplyText,
               model: execResult.model ?? input.model,
               newNativeSessionId: execResult.newNativeSessionId ?? (requiresOriginalIdentity ? undefined : input.newNativeSessionId),
+              ...(execResult.migrated === true ? { migrated: true } : {}),
             }),
           };
         } catch (error) {
@@ -602,6 +611,7 @@ export class HostSessionContinueService {
             finalReplyText,
             model: outcome.model ?? input.model,
             newNativeSessionId: outcome.newNativeSessionId ?? (requiresOriginalIdentity ? undefined : input.newNativeSessionId),
+            ...(outcome.migrated === true ? { migrated: true } : {}),
           });
         },
       });
@@ -733,6 +743,7 @@ export class HostSessionContinueService {
     finalReplyText: string;
     model?: string;
     newNativeSessionId?: string;
+    migrated?: boolean;
     messageKeyPrefix?: string;
   }): Promise<Record<string, unknown>> {
     const {
@@ -756,6 +767,7 @@ export class HostSessionContinueService {
       finalReplyText,
       model: nextModel,
       newNativeSessionId,
+      migrated,
       messageKeyPrefix,
     } = params;
 
@@ -962,6 +974,7 @@ export class HostSessionContinueService {
         harnessName,
         nativeSessionId: forkedNativeSessionId,
         ...(newNativeSessionId ? { newNativeSessionId } : {}),
+        ...(migrated === true ? { migrated: true } : {}),
         ...(nextModel ? { model: nextModel } : {}),
         deviceId,
         hostId,
@@ -1129,6 +1142,7 @@ export class HostSessionContinueService {
       harnessName,
       nativeSessionId,
       ...(newNativeSessionId ? { newNativeSessionId } : {}),
+      ...(migrated === true ? { migrated: true } : {}),
       ...(nextModel ? { model: nextModel } : {}),
       deviceId,
       hostId,

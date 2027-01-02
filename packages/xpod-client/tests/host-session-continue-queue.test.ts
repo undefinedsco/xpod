@@ -746,6 +746,7 @@ describe('AntigravityContinuationAdapter serialized continuation', () => {
       resumable: false,
       canTakeover: false,
       canFork: true,
+      canMigrate: true,
       canContinueWhileActive: false,
     });
     // Cross-host remote Desktop App sourcePaths must also resolve as app-only.
@@ -755,6 +756,7 @@ describe('AntigravityContinuationAdapter serialized continuation', () => {
       resumable: false,
       canTakeover: false,
       canFork: true,
+      canMigrate: true,
       canContinueWhileActive: false,
     });
     expect(adapter.resolveCapabilities?.({

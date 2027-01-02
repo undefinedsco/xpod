@@ -369,6 +369,7 @@ export interface FinalizeSessionInput {
   resumable?: boolean;
   canTakeover?: boolean;
   canFork?: boolean;
+  canMigrate?: boolean;
   executorId?: string;
   messages: HostHarnessSessionMessage[];
   fileMtimeMs: number;
@@ -427,6 +428,7 @@ export function finalizeSession(
     resumable: input.resumable === true,
     ...(input.canTakeover !== undefined ? { canTakeover: input.canTakeover } : {}),
     ...(input.canFork !== undefined ? { canFork: input.canFork } : {}),
+    ...(input.canMigrate !== undefined ? { canMigrate: input.canMigrate } : {}),
     ...(input.executorId ? { executorId: input.executorId } : {}),
     createdAt,
     updatedAt,

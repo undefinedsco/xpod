@@ -77,6 +77,7 @@ export type HostRpcDataChannelResponse =
         model?: string;
         queued?: boolean;
         queuedMessageId?: string;
+        migrated?: boolean;
       };
   }
   | {
