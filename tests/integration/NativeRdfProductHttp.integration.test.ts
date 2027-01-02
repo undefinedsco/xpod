@@ -471,7 +471,7 @@ describe.each(backends)('RDF product HTTP path ($name)', ({ requiresDocker }) =>
     }
   });
 
-  it('allows INSERT ... WHERE into a not-yet-existing authorized target while keeping WHERE scoped to the allow-list', async () => {
+  it('allows INSERT ... WHERE into a not-yet-existing authorized target while refusing reads from denied graphs', async () => {
     const newTarget = `${origin}/alice/new-copy.ttl`;
     const deniedTarget = `${origin}/alice/new-copy-denied.ttl`;
     const post = (body: string) => fetch(`${origin}/alice/-/sparql`, {

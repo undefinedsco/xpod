@@ -43,7 +43,7 @@ const OVERALL_RESULT_TERM_RESOLUTION_ERROR_RE =
  * takes an empty list for no condition. So a list is sent alone, cut down to the
  * base path, and where nothing is allowed the base path itself is denied.
  */
-function nativeAccessScope(scope: RdfAccessScope | undefined): RdfNativeSparqlAccessScope | undefined {
+export function nativeAccessScope(scope: RdfAccessScope | undefined): RdfNativeSparqlAccessScope | undefined {
   if (!scope || (scope.allowedGraphUrls === undefined && scope.allowedSourceUrls?.length !== 0)) {
     return scope;
   }

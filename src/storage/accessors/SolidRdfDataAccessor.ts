@@ -23,6 +23,7 @@ import {
   type Representation,
   type ResourceIdentifier,
 } from '@solid/community-server';
+import { nativeAccessScope } from '../rdf/QleverSparqlEngine';
 import {
   applyRdfAccessScope,
   type RdfAccessScope,
@@ -479,11 +480,20 @@ export class SolidRdfDataAccessor implements DataAccessor {
     }
     // basePath is the writable boundary. Keep sourceUri unset so each explicit
     // child graph resolves to its own RDF document source.
+    // Normalize allow-lists through nativeAccessScope so an empty `allowedGraphUrls: []`
+    // (or `allowedSourceUrls: []`) can never be OR'd with `accessScope.basePath` and fail open.
+    const nativeScope = accessScope && (accessScope.allowedGraphUrls !== undefined || accessScope.allowedSourceUrls?.length === 0)
+      ? nativeAccessScope({
+          ...accessScope,
+          basePath: accessScope.basePath ?? baseIri,
+          mode: accessScope.mode as RdfAccessScope['mode'],
+        })
+      : accessScope;
     const result = await this.rdfEngine.sparqlQuery(query, {
       basePath: baseIri,
       operation: 'prepareUpdate',
       acceptMediaType: PREPARED_UPDATE_MEDIA_TYPE,
-      ...(accessScope ? { accessScope } : {}),
+      ...(nativeScope ? { accessScope: nativeScope } : {}),
       ...(options?.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       ...(options?.signal ? { signal: options.signal } : {}),
     });

@@ -1008,6 +1008,7 @@ describe('SubgraphSparqlHttpHandler', () => {
         expect.objectContaining({
           basePath: 'http://localhost:3000/alice/',
           mode: 'read',
+          allowedGraphUrls: [],
         }),
       );
       expect(mockQueryEngine.queryVoid).toHaveBeenCalledWith(
@@ -1019,6 +1020,7 @@ describe('SubgraphSparqlHttpHandler', () => {
         }),
         undefined,
       );
+      expect(mockQueryEngine.queryVoid.mock.calls.at(-1)![2].allowedGraphUrls).toBeUndefined();
     });
 
     it('should pass ACL/ACR read scope into UPDATE WHERE execution', async () => {
@@ -1048,11 +1050,10 @@ describe('SubgraphSparqlHttpHandler', () => {
         expect.objectContaining({
           basePath: 'http://localhost:3000/alice/',
           mode: 'read',
-          allowedGraphUrls: ['http://localhost:3000/alice/public.ttl'],
+          deniedGraphUrls: [privateGraph],
         }),
         undefined,
       );
-      expect(mockQueryEngine.queryVoid.mock.calls.at(-1)![2].deniedGraphUrls).toBeUndefined();
     });
 
     it('passes ACL/ACR read scope into RDF file-authority UPDATE WHERE execution', async () => {
@@ -1092,10 +1093,9 @@ describe('SubgraphSparqlHttpHandler', () => {
         expect.objectContaining({
           basePath: 'http://localhost:3000/alice/',
           mode: 'read',
-          allowedGraphUrls: ['http://localhost:3000/alice/public.ttl'],
+          deniedGraphUrls: [privateGraph],
         }),
       );
-      expect(updateAuthority.executeSparqlUpdate.mock.calls.at(-1)![2].deniedGraphUrls).toBeUndefined();
       expect(mockQueryEngine.queryVoid).not.toHaveBeenCalled();
     });
   });

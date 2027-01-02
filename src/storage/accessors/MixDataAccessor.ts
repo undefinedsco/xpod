@@ -585,13 +585,7 @@ export class MixDataAccessor implements DataAccessor, LocalRdfIndexAccessor {
           'Native prepared update cannot write outside the server-owned Pod scope',
         );
       }
-      // A read-mode allow-list snapshots existing readable graphs for WHERE evaluation;
-      // newly created or write-only update targets are authorized separately by the caller
-      // and must not be rejected here just because they were absent from the read snapshot.
-      const writeScope = accessScope?.mode === 'read' && accessScope.allowedGraphUrls !== undefined
-        ? { ...accessScope, allowedGraphUrls: undefined }
-        : accessScope;
-      if (writeScope && !rdfAccessGraphAllowed(graphDelta.graphIri, writeScope)) {
+      if (accessScope && !rdfAccessGraphAllowed(graphDelta.graphIri, accessScope)) {
         throw new UnsupportedSparqlQueryError(
           'Native prepared update cannot write an RDF graph denied by the current access scope',
         );

@@ -1018,10 +1018,19 @@ export class SubgraphSparqlHttpHandler extends HttpHandler {
       }
     }
 
+    const authorizedSnapshot = accessPlan.needsReadScope && !trusted
+      ? await this.resolveAuthorizedGraphSnapshot(queryRequest.baseUrl, credentials!, authMemo)
+      : undefined;
+    // ABI v1 native prepareUpdate carries a single `access_scope` shared by both WHERE
+    // reads and target writes (XpodQleverBridge.cpp / xpod_rdf_sqlite_backend.cpp), so
+    // an allow-list here would reject writes to new/write-only targets and an empty
+    // allow-list would fail open without nativeAccessScope. Keep UPDATE on the deny-list
+    // scope until the native ABI separates read and write scopes; pure reads (including
+    // LOAD's source read below) use the positive allow-list.
     const readAccessScope = accessPlan.needsReadScope
       ? trusted
         ? this.trustedReadAccessScope(queryRequest.baseUrl)
-        : await this.resolveReadAccessScopeForCredentials(queryRequest.baseUrl, credentials!, authMemo)
+        : this.buildUpdateReadDenyListScope(queryRequest.baseUrl, credentials!, authorizedSnapshot!)
       : undefined;
 
     const loadDocumentPlan = accessPlan.loadDocuments[0];
@@ -1030,7 +1039,10 @@ export class SubgraphSparqlHttpHandler extends HttpHandler {
     let nativeOptions: SparqlVoidOptions | undefined;
     if (loadDocumentPlan) {
       try {
-        nativeOptions = { loadDocument: await this.readLoadDocument(loadDocumentPlan, queryRequest.baseUrl, readAccessScope) };
+        const loadReadScope = trusted
+          ? this.trustedReadAccessScope(queryRequest.baseUrl)
+          : this.buildReadAllowListScope(queryRequest.baseUrl, credentials!, authorizedSnapshot!);
+        nativeOptions = { loadDocument: await this.readLoadDocument(loadDocumentPlan, queryRequest.baseUrl, loadReadScope) };
       } catch (error) {
         if (!loadDocumentPlan.silent) {
           throw error;
@@ -1305,6 +1317,15 @@ export class SubgraphSparqlHttpHandler extends HttpHandler {
     credentials: Credentials,
     memo?: AuthorizationMemo,
   ): Promise<RdfAccessScope> {
+    const snapshot = await this.resolveAuthorizedGraphSnapshot(baseUrl, credentials, memo);
+    return this.buildReadAllowListScope(baseUrl, credentials, snapshot);
+  }
+
+  private async resolveAuthorizedGraphSnapshot(
+    baseUrl: string,
+    credentials: Credentials,
+    memo?: AuthorizationMemo,
+  ): Promise<{ totalGraphs: number; allowedGraphUrls: string[]; deniedGraphUrls: string[] }> {
     const listStartedAt = Date.now();
     const graphs = await this.engine.listGraphs(baseUrl);
     const listMs = Date.now() - listStartedAt;
@@ -1336,11 +1357,8 @@ export class SubgraphSparqlHttpHandler extends HttpHandler {
     this.logger.debug(
       `Subgraph read access scope for ${baseUrl}: graphs=${graphs.size} checked=${entries.length} listMs=${listMs} checkMs=${Date.now() - authStartedAt}`,
     );
-    // Pin the scope to a positive allow-list of graphs that were actually authorized.
-    // A graph created between listing/authorization and query execution is therefore
-    // denied by default, and an empty allow-list fails closed across engines.
-    // Metadata facet graphs (`meta:...`) are never exposed through ordinary read scopes.
     const allowedGraphUrls: string[] = [];
+    const deniedGraphUrls: string[] = [];
     entries.forEach(([ , resourceGraphs ], index) => {
       if (allowed[index]) {
         for (const graph of resourceGraphs) {
@@ -1348,18 +1366,50 @@ export class SubgraphSparqlHttpHandler extends HttpHandler {
             allowedGraphUrls.push(graph);
           }
         }
+      } else {
+        deniedGraphUrls.push(...resourceGraphs);
       }
     });
     allowedGraphUrls.sort();
+    deniedGraphUrls.sort();
+    return { totalGraphs: graphs.size, allowedGraphUrls, deniedGraphUrls };
+  }
 
+  private buildReadAllowListScope(
+    baseUrl: string,
+    credentials: Credentials,
+    snapshot: { totalGraphs: number; allowedGraphUrls: string[] },
+  ): RdfAccessScope {
+    // Pin the scope to a positive allow-list of graphs that were actually authorized.
+    // A graph created between listing/authorization and query execution is therefore
+    // denied by default, and an empty allow-list fails closed across engines.
+    // Metadata facet graphs (`meta:...`) are never exposed through ordinary read scopes.
+    const { totalGraphs, allowedGraphUrls } = snapshot;
     return {
       basePath: baseUrl,
       mode: 'read',
       principal: credentials.agent?.webId ?? credentials.client?.clientId ?? 'anonymous',
       allowedGraphUrls,
       version: allowedGraphUrls.length > 0
-        ? `graphs:${graphs.size}:allowed:${allowedGraphUrls.length}:${createHash('sha256').update(JSON.stringify(allowedGraphUrls)).digest('hex')}`
-        : `graphs:${graphs.size}:allowed:none`,
+        ? `graphs:${totalGraphs}:allowed:${allowedGraphUrls.length}:${createHash('sha256').update(JSON.stringify(allowedGraphUrls)).digest('hex')}`
+        : `graphs:${totalGraphs}:allowed:none`,
+    };
+  }
+
+  private buildUpdateReadDenyListScope(
+    baseUrl: string,
+    credentials: Credentials,
+    snapshot: { totalGraphs: number; deniedGraphUrls: string[] },
+  ): RdfAccessScope {
+    const { totalGraphs, deniedGraphUrls } = snapshot;
+    return {
+      basePath: baseUrl,
+      mode: 'read',
+      principal: credentials.agent?.webId ?? credentials.client?.clientId ?? 'anonymous',
+      ...(deniedGraphUrls.length > 0 ? { deniedGraphUrls } : {}),
+      version: deniedGraphUrls.length > 0
+        ? `graphs:${totalGraphs}:denied:${deniedGraphUrls.join(',')}`
+        : `graphs:${totalGraphs}:inherited`,
     };
   }
 
